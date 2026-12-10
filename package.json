@@ -1,0 +1,25 @@
+{
+  "name": "orbit-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "App",
+    "Panel",
+    "Trade",
+    "Worker"
+  ],
+  "devDependencies": {
+    "rollup": "npm:@rollup/wasm-node@^4.34.0"
+  },
+  "scripts": {
+    "dev:app": "npm run dev -w App",
+    "dev:panel": "npm run dev -w Panel",
+    "dev:trade": "npm run dev -w Trade",
+    "dev:worker": "npm run dev -w Worker",
+    "build:app": "npm run build -w App",
+    "build:panel": "npm run build -w Panel",
+    "build:trade": "npm run build -w Trade",
+    "build:all": "npm run build:app && npm run build:panel && npm run build:trade",
+    "deploy:worker": "npm run deploy -w Worker"
+  }
+}

@@ -1,0 +1,2534 @@
+import { getAuthToken, getOrCreateSessionId, type SessionUser } from "./session";
+
+const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export async function apiFetch<T = unknown>(
+  path: string,
+  options: RequestInit & { tokenOverride?: string } = {}
+): Promise<T> {
+  const { tokenOverride, headers: customHeaders, ...rest } = options;
+  const token = tokenOverride ?? getAuthToken();
+  const sessionId = getOrCreateSessionId();
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Session-ID": sessionId,
+    ...(customHeaders as Record<string, string> | undefined),
+  };
+
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...rest,
+    headers,
+  });
+
+  const data = await res.json().catch(() => ({}));
+
+  if (!res.ok) {
+    const message =
+      (typeof data?.message === "string" && data.message) ||
+      (typeof data?.error === "string" && data.error) ||
+      `Request failed (${res.status})`;
+    throw new ApiError(message, res.status, data?.error);
+  }
+
+  return data as T;
+}
+
+export interface PinLoginResponse {
+  error?: string;
+  message?: string;
+  email?: string;
+  name?: string;
+  user?: SessionUser;
+  token?: string;
+}
+
+export interface SyncUserResponse extends SessionUser {
+  error?: string;
+  message?: string;
+}
+
+export function syncGoogleUser(
+  token: string,
+  payload: { email: string; name: string; force?: boolean }
+) {
+  return apiFetch<SyncUserResponse>("/api/users/sync", {
+    method: "POST",
+    tokenOverride: token,
+    body: JSON.stringify({
+      ...payload,
+      session_id: getOrCreateSessionId(),
+    }),
+  });
+}
+
+export function loginWithPin(payload: { pin: string; force?: boolean }) {
+  return apiFetch<PinLoginResponse>("/api/users/pin-login", {
+    method: "POST",
+    body: JSON.stringify({
+      ...payload,
+      session_id: getOrCreateSessionId(),
+    }),
+  });
+}
+
+export function logoutUser(email?: string) {
+  return apiFetch<{ success: boolean }>("/api/auth/logout", {
+    method: "POST",
+    body: JSON.stringify({ email }),
+  });
+}
+
+export function loginWithEmailPassword(payload: { email: string; password: string }) {
+  return apiFetch<{ token: string; user: SessionUser }>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function loginWithQuickTap(payload: { color: string; shape: string; pin: string }) {
+  return apiFetch<{ token: string; user: SessionUser }>("/api/auth/quick-tap", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function verifyOwnPassword(currentPassword: string) {
+  return apiFetch<{ verified: boolean }>("/api/auth/account/verify-password", {
+    method: "POST",
+    body: JSON.stringify({ current_password: currentPassword }),
+  });
+}
+
+export function changeOwnPassword(payload: { current_password: string; new_password: string }) {
+  return apiFetch<{ success: boolean; user?: SessionUser }>("/api/auth/account/password", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateOwnQuickTap(payload: {
+  current_password?: string;
+  quick_access_enabled?: boolean;
+  quick_color: string;
+  quick_shape: string;
+  pin: string;
+}) {
+  return apiFetch<{ user: SessionUser }>("/api/auth/account/quick-tap", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateOwnProfile(payload: {
+  name?: string;
+  phone?: string;
+  paynow_name?: string;
+  paynow_number?: string;
+  notification_email?: string;
+  emergency_email?: string;
+  emergency_contact_name?: string;
+  emergency_contact_phone?: string;
+  department?: string;
+}) {
+  return apiFetch<{ user: SessionUser }>("/api/auth/account/profile", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function uploadOwnPhoto(photoBase64: string) {
+  return apiFetch<{ user: SessionUser }>("/api/auth/account/photo", {
+    method: "POST",
+    body: JSON.stringify({ photo_base64: photoBase64 }),
+  });
+}
+
+export interface AuthAccountRecord {
+  id: string;
+  name: string;
+  email: string;
+  role: "Director" | "Manager" | "Operator" | "Worker";
+  quick_color: string;
+  quick_shape: string;
+  pin: string;
+  permissions: Record<string, "none" | "view" | "edit">;
+  active: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export function fetchAuthAccounts() {
+  return apiFetch<{ accounts: AuthAccountRecord[] }>("/api/auth/accounts");
+}
+
+export function createAuthAccount(payload: {
+  name: string;
+  email?: string;
+  password?: string;
+  role: string;
+  quick_color: string;
+  quick_shape: string;
+  pin: string;
+  permissions?: Record<string, "none" | "view" | "edit">;
+  active?: boolean;
+}) {
+  return apiFetch<{ account: AuthAccountRecord }>("/api/auth/accounts", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateAuthAccount(
+  id: string,
+  payload: Partial<{
+    name: string;
+    email: string;
+    password: string;
+    role: string;
+    quick_color: string;
+    quick_shape: string;
+    pin: string;
+    permissions: Record<string, "none" | "view" | "edit">;
+    active: boolean;
+  }>
+) {
+  return apiFetch<{ account: AuthAccountRecord }>(
+    `/api/auth/accounts/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteAuthAccount(id: string) {
+  return apiFetch<{ deleted: boolean; id: string }>(
+    `/api/auth/accounts/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export interface OrderLineItem {
+  sku: string;
+  buyer_sku?: string;
+  product_name: string;
+  uom: string;
+  unit_price: number;
+  qty: number;
+  exclude_from_do?: boolean;
+  tax_type?: "SR9" | "SR9i" | "ZR";
+  packing?: number;
+  remark?: string;
+}
+
+export interface OrderLogEntry {
+  action: string;
+  actionBy: string;
+  remark?: string;
+  timestamp: number;
+  photoUrl?: string;
+}
+
+export interface OrderRecord {
+  doc_number: string;
+  po_number: string;
+  channel: "B2B" | "B2C" | string;
+  source: "direct" | "upload_po" | string;
+  status: "Pending" | "In Progress" | "Complete" | "Issue" | string;
+  create_date: number;
+  delivery_date: number;
+  buyer_details: {
+    buyer_id?: string;
+    address_id?: string;
+    buyer_code?: string;
+    buyer_name?: string;
+    chain_name?: string;
+    channel?: string;
+    location_name?: string;
+    billing_address?: string;
+    delivery_address?: string;
+    postal_code?: string;
+    payment_terms_days?: number;
+  };
+  order_items: {
+    po_items: OrderLineItem[];
+    do_items: OrderLineItem[];
+    gdn_items: OrderLineItem[];
+  };
+  ref_document: {
+    do_number?: string;
+    do_date?: number;
+    appointment_at?: number;
+    deliver_method?: "Company Delivery" | "Self Pickup" | "Outsource Delivery" | string;
+    gdn_number?: string;
+    inv_number?: string;
+    million_inv_number?: string;
+    million_recorded_by?: string;
+    million_recorded_at?: number;
+    inv_tally_ok?: boolean;
+    inv_tally_mismatches?: string[];
+    gdn_resolution?: "revoke" | "counter_cn" | string;
+    po_file_url?: string;
+    do_file_url?: string;
+    do_img_url?: string;
+    gdn_file_url?: string;
+    inv_file_url?: string;
+  };
+  final_invoice: {
+    inv_date?: number;
+    tax_type?: "SR9" | "SR9i" | "ZR";
+    items?: OrderLineItem[];
+    total_taxable?: number;
+    total_zero_tax?: number;
+    subtotal?: number;
+    tax_amount?: number;
+    total?: number;
+  };
+  issue_remark?: string;
+  lat_lng?: string;
+  fulfillment_status?:
+    | "Ready to Pick"
+    | "Picking"
+    | "Ready to Delivery"
+    | "Loaded"
+    | "Out for Delivery"
+    | "Delivered"
+    | string;
+  fulfillment_type?: "Normal" | "Urgent" | "Appointment" | string;
+  last_handled_by?: string;
+  pod_details?: {
+    signed_paper_img?: string;
+    supporting_images?: string[];
+    delivered_at?: number;
+    delete_reason?: string;
+    deleted_by?: string;
+    deleted_at?: number;
+    discrepancies?: Array<{
+      sku: string;
+      qty_ordered: number;
+      qty_delivered: number;
+      remark?: string;
+    }>;
+    buyer_grn?: {
+      submitted_at: number;
+      submitted_by: string;
+      contact_id?: string;
+      remark?: string;
+      status?: string;
+      images: string[];
+      items: Array<{
+        sku: string;
+        product_name: string;
+        uom: string;
+        gdn_qty: number;
+        buyer_received_qty: number;
+        remark?: string;
+      }>;
+    };
+  };
+  logs: OrderLogEntry[];
+  created_by: string;
+  updated_at: number;
+}
+
+export interface PagedOrdersResponse {
+  orders: OrderRecord[];
+  total: number;
+  page: number;
+  limit: number;
+  total_pages: number;
+}
+
+export function fetchOrderPendingCounts() {
+  return apiFetch<{
+    b2b_pending: number;
+    b2b_issue: number;
+    manage_pending: number;
+  }>("/api/orders/pending-counts");
+}
+
+export function fetchOrderLogs(docNumber: string) {
+  return apiFetch<{ logs: OrderLogEntry[] }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/logs`
+  );
+}
+
+export function fetchOrders(params: {
+  channel?: "B2B" | "B2C";
+  status?: string;
+  fulfillment_tab?: "Pending" | "Delivered";
+  search?: string;
+  page?: number;
+  limit?: number;
+} = {}) {
+  const qs = new URLSearchParams();
+  qs.set("channel", params.channel || "B2B");
+  if (params.status && params.status !== "All") qs.set("status", params.status);
+  if (params.fulfillment_tab) qs.set("fulfillment_tab", params.fulfillment_tab);
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  if (params.page) qs.set("page", String(params.page));
+  if (params.limit) qs.set("limit", String(params.limit));
+  return apiFetch<PagedOrdersResponse>(`/api/orders?${qs.toString()}`);
+}
+
+export function updateOrderFulfillment(
+  docNumber: string,
+  payload: {
+    fulfillment_status?:
+      | "Ready to Pick"
+      | "Picking"
+      | "Ready to Delivery"
+      | "Loaded"
+      | "Out for Delivery"
+      | "Delivered";
+    fulfillment_type?: "Normal" | "Urgent" | "Appointment";
+    deliver_method?: "Company Delivery" | "Self Pickup" | "Outsource Delivery";
+    appointment_at?: number | null;
+    last_handled_by?: string;
+    buyer_details?: {
+      address_id?: string;
+      chain_name?: string;
+      location_name?: string;
+      delivery_address?: string;
+      postal_code?: string;
+    };
+    lat_lng?: string;
+    sync_to_buyer_registry?: boolean;
+    action_by?: string;
+    proof_photo_base64?: string;
+    proof_photos_base64?: string[];
+    current_password?: string;
+    item_deliveries?: Array<{
+      sku: string;
+      ordered_qty: number;
+      delivered_qty: number;
+      remark?: string;
+    }>;
+  }
+) {
+  return apiFetch<{ order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/fulfillment`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function createOrder(payload: {
+  channel: "B2B" | "B2C";
+  source: "direct" | "upload_po";
+  po_number?: string;
+  create_date?: number;
+  delivery_date?: number;
+  buyer_details: OrderRecord["buyer_details"];
+  po_items: OrderLineItem[];
+  created_by?: string;
+}) {
+  return apiFetch<{ order: OrderRecord }>("/api/orders", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function saveDeliveryOrder(
+  docNumber: string,
+  payload: {
+    do_number: string;
+    do_items: OrderLineItem[];
+    buyer_details?: OrderRecord["buyer_details"];
+    action_by?: string;
+  }
+) {
+  return apiFetch<{ order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/delivery-order`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function uploadOrderDoImage(docNumber: string, imageBase64: string) {
+  return apiFetch<{ do_img_url: string; order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/do-image`,
+    {
+      method: "POST",
+      body: JSON.stringify({ image_base64: imageBase64 }),
+    }
+  );
+}
+
+export function saveOrderInvoice(
+  docNumber: string,
+  payload: {
+    inv_number: string;
+    tax_type?: "SR9" | "SR9i" | "ZR";
+    inv_date?: number;
+    billing_address?: string;
+    items: OrderLineItem[];
+    action_by?: string;
+  }
+) {
+  return apiFetch<{ order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/invoice`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function revokeDeliveryOrder(docNumber: string, actionBy?: string) {
+  return apiFetch<{ order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/do`,
+    {
+      method: "DELETE",
+      body: JSON.stringify({ action_by: actionBy }),
+    }
+  );
+}
+
+export function revokeOrderInvoice(docNumber: string, actionBy?: string) {
+  return apiFetch<{ order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/invoice`,
+    {
+      method: "DELETE",
+      body: JSON.stringify({ action_by: actionBy }),
+    }
+  );
+}
+
+export function deleteOrder(
+  docNumber: string,
+  reason: string,
+  actionBy?: string
+) {
+  return apiFetch<{ success: boolean }>(
+    `/api/orders/${encodeURIComponent(docNumber)}`,
+    {
+      method: "DELETE",
+      body: JSON.stringify({ reason, action_by: actionBy }),
+    }
+  );
+}
+
+export function recordMillionInvoices(payload: {
+  items: Array<{ doc_number: string; million_inv_number: string }>;
+  action_by?: string;
+}) {
+  return apiFetch<{ orders: OrderRecord[] }>("/api/orders/million-invoice", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+// ============================================================================
+// Return Orders (RTV -> GRTN -> CN)
+// ============================================================================
+
+export interface ReturnOrderRecord {
+  doc_number: string;
+  rtv_number: string;
+  channel: string;
+  source: string;
+  status: "Pending" | "Processing" | "Completed" | string;
+  create_date: number;
+  pickup_date: number;
+  buyer_details: {
+    buyer_id?: string;
+    address_id?: string;
+    buyer_code?: string;
+    buyer_name?: string;
+    chain_name?: string;
+    location_name?: string;
+    billing_address?: string;
+    delivery_address?: string;
+    postal_code?: string;
+    payment_terms_days?: number;
+  };
+  return_items: {
+    rtv_items: OrderLineItem[];
+    grtn_items: OrderLineItem[];
+  };
+  ref_document: {
+    grtn_number?: string;
+    grtn_date?: number;
+    appointment_at?: number;
+    deliver_method?: "Company Delivery" | "Self Pickup" | "Outsource Delivery" | string;
+    cn_number?: string;
+    cn_date?: number;
+    rtv_file_url?: string;
+    grtn_file_url?: string;
+    cn_file_url?: string;
+  };
+  final_cn: {
+    cn_date?: number;
+    tax_type?: "SR9" | "SR9i" | "ZR";
+    items?: OrderLineItem[];
+    total_taxable?: number;
+    total_zero_tax?: number;
+    subtotal?: number;
+    tax_amount?: number;
+    total?: number;
+  };
+  issue_remark?: string;
+  lat_lng?: string;
+  fulfillment_status?: "Ready to Collect" | "Out for Collection" | "Collected" | string;
+  fulfillment_type?: "Normal" | "Urgent" | "Appointment" | string;
+  last_handled_by?: string;
+  pod_details?: {
+    signed_paper_img?: string;
+    supporting_images?: string[];
+    picked_up_at?: number;
+    remark?: string;
+  };
+  logs: OrderLogEntry[];
+  created_by: string;
+  updated_at: number;
+}
+
+export interface ParsedRtvEntry {
+  rtv_number: string;
+  page_numbers: number[];
+  rtv_buyer_name?: string;
+  pickup_date?: string;
+  matched_address_id?: string;
+  chain_name?: string;
+  location_name?: string;
+  delivery_address?: string;
+  postal_code?: string;
+  items: Array<OrderLineItem & { matched?: boolean }>;
+}
+
+export function fetchReturnOrders(params: {
+  status?: string;
+  fulfillment_tab?: "Pending" | "Collected";
+  search?: string;
+  page?: number;
+  limit?: number;
+}) {
+  const sp = new URLSearchParams();
+  if (params.status) sp.set("status", params.status);
+  if (params.fulfillment_tab) sp.set("fulfillment_tab", params.fulfillment_tab);
+  if (params.search) sp.set("search", params.search);
+  if (params.page) sp.set("page", String(params.page));
+  if (params.limit) sp.set("limit", String(params.limit));
+  return apiFetch<{
+    return_orders: ReturnOrderRecord[];
+    total: number;
+    page: number;
+    limit: number;
+    total_pages: number;
+  }>(`/api/return-orders?${sp.toString()}`);
+}
+
+export function updateReturnFulfillment(
+  docNumber: string,
+  payload: {
+    fulfillment_status?: string;
+    fulfillment_type?: string;
+    appointment_at?: number;
+    deliver_method?: string;
+    last_handled_by?: string;
+    buyer_details?: ReturnOrderRecord["buyer_details"];
+    lat_lng?: string;
+    sync_to_buyer_registry?: boolean;
+    action_by?: string;
+  }
+) {
+  return apiFetch<{ return_order: ReturnOrderRecord }>(
+    `/api/return-orders/${encodeURIComponent(docNumber)}/fulfillment`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function parseRtvPdf(payload: {
+  pdf: string;
+  mime_type?: string;
+  buyer_id: string;
+  buyer_name?: string;
+}) {
+  return apiFetch<{ return_orders: ParsedRtvEntry[] }>("/api/return-orders/parse-rtv", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createReturnOrder(payload: {
+  rtv_number: string;
+  create_date?: number;
+  pickup_date?: number;
+  buyer_details: ReturnOrderRecord["buyer_details"];
+  rtv_items: OrderLineItem[];
+  ref_document?: ReturnOrderRecord["ref_document"];
+  created_by?: string;
+}) {
+  return apiFetch<{ return_order: ReturnOrderRecord }>("/api/return-orders", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function recordReturnGrtn(
+  docNumber: string,
+  payload: {
+    grtn_number: string;
+    grtn_date?: number;
+    grtn_items: OrderLineItem[];
+    action_by?: string;
+  }
+) {
+  return apiFetch<{ return_order: ReturnOrderRecord }>(
+    `/api/return-orders/${encodeURIComponent(docNumber)}/grtn`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function generateReturnCn(
+  docNumber: string,
+  payload: {
+    cn_number: string;
+    cn_date?: number;
+    tax_type?: "SR9" | "SR9i" | "ZR";
+    billing_address?: string;
+    items: OrderLineItem[];
+    action_by?: string;
+  }
+) {
+  return apiFetch<{ return_order: ReturnOrderRecord }>(
+    `/api/return-orders/${encodeURIComponent(docNumber)}/cn`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteReturnOrder(docNumber: string) {
+  return apiFetch<{ success: boolean }>(
+    `/api/return-orders/${encodeURIComponent(docNumber)}`,
+    {
+      method: "DELETE",
+    }
+  );
+}
+
+export function sendOrdersToMillionBatch(docNumbers: string[], actionBy?: string) {
+  return apiFetch<{
+    batch_id: string;
+    orders: OrderRecord[];
+    skipped: Array<{ doc_number: string; reason: string }>;
+    million_json: Array<{
+      purchase_order_number: string;
+      customer: string;
+      items: Array<{ sku: string; qty: number; unit_amount: number; total_amount: number }>;
+    }>;
+  }>("/api/orders/send-million-batch", {
+    method: "POST",
+    body: JSON.stringify({ doc_numbers: docNumbers, action_by: actionBy }),
+  });
+}
+
+export interface MillionDoQueueMatch {
+  order: OrderRecord;
+  do_number: string;
+  do_date?: string;
+  million_items: Array<{
+    sku: string;
+    product_name: string;
+    qty: number;
+    uom: string;
+  }>;
+}
+
+export interface MillionDoQueueResponse {
+  uploaded_at: number | null;
+  file_hash: string;
+  source_file: string;
+  matches: MillionDoQueueMatch[];
+}
+
+export function fetchMillionDoQueue() {
+  return apiFetch<MillionDoQueueResponse>("/api/orders/million-do-queue");
+}
+
+export interface ParsedPoLineItem {
+  buyer_sku: string;
+  ean13: string;
+  description: string;
+  raw_qty: number;
+  raw_uom: string;
+  packing: number;
+  qty: number;
+  is_carton_converted: boolean;
+  total_amount: number;
+  matched: boolean;
+  matched_via?: "buyer_sku" | "ean13_listing" | "ean13_product";
+  sku: string | null;
+  product_name: string;
+  unit_price: number;
+  exclude_from_do: boolean;
+}
+
+export interface ParsedPoEntry {
+  purchase_order_number: string;
+  page_numbers: number[];
+  already_exists?: boolean;
+  po_buyer_name?: string;
+  buyer_mismatch?: boolean;
+  detected_buyer_id?: string | null;
+  detected_buyer_name?: string | null;
+  delivery_to?: string;
+  delivery_address?: string;
+  postal_code?: string;
+  delivery_date?: string;
+  matched_address_id?: string | null;
+  matched_chain_name?: string | null;
+  location_name?: string;
+  items: ParsedPoLineItem[];
+}
+
+export interface ParsePoResponse {
+  pos: ParsedPoEntry[];
+  catalog_products: Array<{
+    sku: string;
+    product_name: string;
+    uom: string;
+    pack_size: string;
+  }>;
+  has_listing_sheet?: boolean;
+  sheet_count?: number;
+}
+
+export function parsePoPdf(payload: {
+  pdf: string;
+  mime_type?: string;
+  buyer_id: string;
+  buyer_name?: string;
+}) {
+  return apiFetch<ParsePoResponse>("/api/orders/parse-po", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function batchCreatePoOrders(payload: {
+  orders: Array<{
+    po_number: string;
+    delivery_date?: number;
+    buyer_details: OrderRecord["buyer_details"];
+    po_items: OrderLineItem[];
+  }>;
+  created_by?: string;
+}) {
+  return apiFetch<{
+    orders: OrderRecord[];
+    errors: Array<{ po_number: string; error: string }>;
+  }>("/api/orders/batch-po", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface CompanyDetails {
+  company_name: string;
+  co_reg_num: string;
+  tax_num: string;
+  email: string;
+  phone: string;
+}
+
+export interface BuyerRecord {
+  id: string;
+  company_code: string;
+  buyer_name: string;
+  channel: string;
+  payment_terms_days?: number;
+  company_details?: CompanyDetails;
+}
+
+export interface BuyerChainRecord {
+  id: string;
+  buyer_id: string;
+  chain_name: string;
+  qty_outlet: number;
+}
+
+export interface BuyerAddressRecord {
+  id: string;
+  buyer_id: string;
+  chain_id: string | null;
+  location_type: "Outlet" | "DC" | string;
+  outlet_id: string;
+  location_name: string;
+  address_type: string;
+  address: string;
+  postal_code: string;
+  lat_lng: string;
+  address_status: "Open" | "Temporary Close" | "Permanent Closed" | string;
+  carry_status: "Carry" | "Not Carry" | string | null;
+  contact_person: string;
+  contact_phone: string;
+}
+
+export function fetchBuyers() {
+  return apiFetch<{ buyers: BuyerRecord[] }>("/api/buyers");
+}
+
+export interface PagedBuyersResponse {
+  buyers: BuyerRecord[];
+  total: number;
+  page: number;
+  limit: number;
+  total_pages: number;
+}
+
+export function fetchPagedBuyers(params: {
+  search?: string;
+  page?: number;
+  limit?: number;
+} = {}) {
+  const qs = new URLSearchParams();
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  qs.set("page", String(params.page || 1));
+  qs.set("limit", String(params.limit || 10));
+  return apiFetch<PagedBuyersResponse>(`/api/buyers?${qs.toString()}`);
+}
+
+export function fetchBuyerLocations(buyerId: string) {
+  return apiFetch<{ chains: BuyerChainRecord[]; addresses: BuyerAddressRecord[] }>(
+    `/api/buyers/${encodeURIComponent(buyerId)}/locations`
+  );
+}
+
+export function fetchAllBuyerLocations(buyerId?: string) {
+  const qs = buyerId ? `?buyer_id=${encodeURIComponent(buyerId)}` : "";
+  return apiFetch<{ chains: BuyerChainRecord[]; addresses: BuyerAddressRecord[] }>(
+    `/api/buyers/locations/all${qs}`
+  );
+}
+
+export function fetchBuyerChains(buyerId?: string) {
+  const qs = buyerId ? `?buyer_id=${encodeURIComponent(buyerId)}` : "";
+  return apiFetch<{ chains: BuyerChainRecord[] }>(`/api/buyers/chains${qs}`);
+}
+
+export interface PagedBuyerAddressesResponse {
+  addresses: BuyerAddressRecord[];
+  total: number;
+  page: number;
+  limit: number;
+  total_pages: number;
+}
+
+export function fetchPagedBuyerAddresses(params: {
+  buyerId?: string | null;
+  chainId?: string | null;
+  search?: string;
+  page?: number;
+  limit?: number;
+} = {}) {
+  const qs = new URLSearchParams();
+  if (params.buyerId) qs.set("buyer_id", params.buyerId);
+  if (params.chainId) qs.set("chain_id", params.chainId);
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  if (params.page) qs.set("page", String(params.page));
+  if (params.limit) qs.set("limit", String(params.limit));
+  return apiFetch<PagedBuyerAddressesResponse>(`/api/buyers/addresses?${qs.toString()}`);
+}
+
+export function createBuyer(payload: {
+  company_code: string;
+  buyer_name: string;
+  channel: string;
+  payment_terms_days?: number;
+  company_details?: CompanyDetails;
+}) {
+  return apiFetch<{ buyer: BuyerRecord }>("/api/buyers", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateBuyer(
+  id: string,
+  payload: {
+    company_code?: string;
+    buyer_name: string;
+    channel: string;
+    payment_terms_days?: number;
+    company_details?: CompanyDetails;
+  }
+) {
+  return apiFetch<{ buyer: BuyerRecord }>(`/api/buyers/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteBuyer(id: string) {
+  return apiFetch<{ success: boolean }>(`/api/buyers/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function createBuyerChain(payload: { buyer_id: string; chain_name: string }) {
+  return apiFetch<{ chain: BuyerChainRecord }>("/api/buyers/chains", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateBuyerChain(id: string, payload: { chain_name: string }) {
+  return apiFetch<{ chain: BuyerChainRecord }>(
+    `/api/buyers/chains/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteBuyerChain(id: string) {
+  return apiFetch<{ success: boolean }>(
+    `/api/buyers/chains/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function createBuyerAddress(payload: {
+  buyer_id: string;
+  chain_id?: string | null;
+  location_type: "Outlet" | "DC";
+  outlet_id?: string;
+  location_name: string;
+  address_type?: string;
+  address: string;
+  postal_code?: string;
+  lat_lng?: string;
+  address_status?: "Open" | "Temporary Close" | "Permanent Closed";
+  carry_status?: "Carry" | "Not Carry" | null;
+  contact_person?: string;
+  contact_phone?: string;
+}) {
+  return apiFetch<{ address: BuyerAddressRecord }>("/api/buyers/addresses", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateBuyerAddress(
+  id: string,
+  payload: {
+    chain_id?: string | null;
+    location_type: "Outlet" | "DC";
+    outlet_id?: string;
+    location_name: string;
+    address_type?: string;
+    address: string;
+    postal_code?: string;
+    lat_lng?: string;
+    address_status?: "Open" | "Temporary Close" | "Permanent Closed";
+    carry_status?: "Carry" | "Not Carry" | null;
+    contact_person?: string;
+    contact_phone?: string;
+  }
+) {
+  return apiFetch<{ address: BuyerAddressRecord }>(
+    `/api/buyers/addresses/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteBuyerAddress(id: string) {
+  return apiFetch<{ success: boolean }>(
+    `/api/buyers/addresses/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export interface BuyerContactRecord {
+  id: string;
+  buyer_id: string;
+  address_id: string | null;
+  contact_name: string;
+  role: string;
+  description: string;
+  phone: string;
+  email: string;
+  is_active: boolean;
+  portal_status?: "none" | "pending" | "approved" | "revoked" | string;
+  portal_requested_at?: number | null;
+  portal_approved_by?: string;
+  portal_approved_at?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export function updateBuyerContactPortalAccess(
+  contactId: string,
+  action: "approve" | "revoke",
+  actionBy?: string
+) {
+  return apiFetch<{ contact: BuyerContactRecord }>(
+    `/api/buyers/contacts/${encodeURIComponent(contactId)}/portal-access`,
+    {
+      method: "POST",
+      body: JSON.stringify({ action, action_by: actionBy || "Admin" }),
+    }
+  );
+}
+
+export function fetchBuyerContacts(buyerId?: string) {
+  const qs = buyerId ? `?buyer_id=${encodeURIComponent(buyerId)}` : "";
+  return apiFetch<{ contacts: BuyerContactRecord[] }>(`/api/buyers/contacts${qs}`);
+}
+
+export function createBuyerContact(payload: {
+  buyer_id: string;
+  address_id?: string | null;
+  contact_name: string;
+  role?: string;
+  description?: string;
+  phone?: string;
+  email?: string;
+}) {
+  return apiFetch<{ contact: BuyerContactRecord }>("/api/buyers/contacts", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateBuyerContact(
+  id: string,
+  payload: {
+    address_id?: string | null;
+    contact_name?: string;
+    role?: string;
+    description?: string;
+    phone?: string;
+    email?: string;
+    is_active?: boolean;
+  }
+) {
+  return apiFetch<{ contact: BuyerContactRecord }>(
+    `/api/buyers/contacts/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteBuyerContact(id: string) {
+  return apiFetch<{ success: boolean }>(
+    `/api/buyers/contacts/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export interface B2bPortalSettings {
+  id: string;
+  notification_emails: string[];
+  updated_by: string;
+  updated_at: number;
+}
+
+export function fetchB2bPortalSettings() {
+  return apiFetch<{ settings: B2bPortalSettings }>("/api/b2b-portal/settings");
+}
+
+export function updateB2bPortalSettings(payload: {
+  notification_emails: string[];
+  updated_by?: string;
+}) {
+  return apiFetch<{ settings: B2bPortalSettings }>("/api/b2b-portal/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface BuyerPriceSheetRecord {
+  id: string;
+  name: string;
+  buyer_ids: string[];
+  description: string;
+  created_at: number;
+  updated_at: number;
+  buyer_id: string | null;
+}
+
+export interface PriceLogEntry {
+  action: string;
+  cost_price?: number | null;
+  buyer_price?: number | null;
+  market_price?: number | null;
+  action_by?: string;
+  timestamp: number;
+}
+
+export interface BuyerPriceSheetItemRecord {
+  id: string;
+  sheet_id: string;
+  product_sku: string;
+  product_name: string;
+  buyer_sku: string;
+  cost_price: number | null;
+  market_price: number | null;
+  promo_price: number | null;
+  promo_name: string | null;
+  promo_start: string | null;
+  promo_end: string | null;
+  uom: string;
+  pack_size: string;
+  status: string;
+  price_logs: PriceLogEntry[];
+  created_at: number;
+  updated_at: number;
+  buyer_price: number | null;
+  listing_type: string;
+  is_custom: boolean;
+}
+
+export interface PagedBuyerListingItemsResponse {
+  items: BuyerPriceSheetItemRecord[];
+  total: number;
+  page: number;
+  limit: number;
+  total_pages: number;
+}
+
+export function fetchBuyerPriceSheets() {
+  return apiFetch<{ sheets: BuyerPriceSheetRecord[] }>("/api/buyer-listing/sheets");
+}
+
+export function createBuyerPriceSheet(payload: {
+  name: string;
+  buyer_id?: string | null;
+  buyer_ids?: string[];
+  description?: string;
+}) {
+  return apiFetch<{ sheet: BuyerPriceSheetRecord }>("/api/buyer-listing/sheets", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateBuyerPriceSheet(
+  id: string,
+  payload: {
+    name: string;
+    buyer_id?: string | null;
+    buyer_ids?: string[];
+    description?: string;
+  }
+) {
+  return apiFetch<{ sheet: BuyerPriceSheetRecord }>(
+    `/api/buyer-listing/sheets/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteBuyerPriceSheet(id: string) {
+  return apiFetch<{ success: boolean }>(
+    `/api/buyer-listing/sheets/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function fetchPagedBuyerListingItems(params: {
+  sheetId?: string | null;
+  status?: string;
+  search?: string;
+  page?: number;
+  limit?: number;
+} = {}) {
+  const qs = new URLSearchParams();
+  if (params.sheetId) qs.set("sheet_id", params.sheetId);
+  if (params.status && params.status !== "All") qs.set("status", params.status);
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  qs.set("page", String(params.page || 1));
+  qs.set("limit", String(params.limit || 10));
+  return apiFetch<PagedBuyerListingItemsResponse>(
+    `/api/buyer-listing/items?${qs.toString()}`
+  );
+}
+
+export function createBuyerListingItem(payload: {
+  sheet_id: string;
+  product_sku: string;
+  product_name: string;
+  buyer_sku?: string;
+  cost_price?: number | null;
+  buyer_price?: number | null;
+  market_price?: number | null;
+  uom?: string;
+  pack_size?: string;
+  listing_type?: string;
+  status?: string;
+  action_by?: string;
+}) {
+  return apiFetch<{ item: BuyerPriceSheetItemRecord }>("/api/buyer-listing/items", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateBuyerListingItem(
+  id: string,
+  payload: {
+    product_sku?: string;
+    product_name?: string;
+    buyer_sku?: string;
+    cost_price?: number | null;
+    buyer_price?: number | null;
+    market_price?: number | null;
+    uom?: string;
+    pack_size?: string;
+    listing_type?: string;
+    status?: string;
+    action_by?: string;
+  }
+) {
+  return apiFetch<{ item: BuyerPriceSheetItemRecord }>(
+    `/api/buyer-listing/items/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export interface CatalogProduct {
+  id?: string;
+  sku: string;
+  product_name: string;
+  brand: string;
+  uom: string;
+  pack_size: string;
+  cost_price: number | null;
+  market_price: number | null;
+}
+
+export function fetchCatalogProducts() {
+  return apiFetch<{ products: CatalogProduct[]; brands: string[] }>(
+    "/api/buyer-listing/catalog"
+  );
+}
+
+export function quickRegisterBuyerListingItem(payload: {
+  buyer_id: string;
+  buyer_name?: string;
+  product_sku: string;
+  product_name?: string;
+  buyer_sku?: string;
+  buyer_price?: number | null;
+  uom?: string;
+  pack_size?: string;
+  action_by?: string;
+}) {
+  return apiFetch<{
+    sheet_id: string;
+    sheet_name: string;
+    created_sheet: boolean;
+    already_registered: boolean;
+    item: BuyerPriceSheetItemRecord;
+  }>("/api/buyer-listing/quick-register", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function batchCreateBuyerListingItems(payload: {
+  sheet_id: string;
+  items: Array<{
+    product_sku: string;
+    product_name: string;
+    buyer_sku?: string;
+    cost_price?: number | null;
+    buyer_price?: number | null;
+    market_price?: number | null;
+    uom?: string;
+    pack_size?: string;
+    listing_type?: string;
+    is_custom?: boolean;
+    bundle_components?: Array<{ sku: string; product_name: string; qty: number }>;
+  }>;
+  action_by?: string;
+}) {
+  return apiFetch<{ items: BuyerPriceSheetItemRecord[] }>("/api/buyer-listing/items/batch", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function bulkUpdateBuyerListingItems(payload: {
+  updates: Array<{
+    id: string;
+    buyer_sku?: string;
+    cost_price?: number | null;
+    buyer_price?: number | null;
+    market_price?: number | null;
+    listing_type?: string;
+  }>;
+  remark?: string;
+  action_by?: string;
+}) {
+  return apiFetch<{ success: boolean; count: number }>("/api/buyer-listing/items/bulk", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteBuyerListingItem(id: string) {
+  return apiFetch<{ success: boolean }>(
+    `/api/buyer-listing/items/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function sendOrderToMillion(docNumber: string, actionBy?: string) {
+  return apiFetch<{ order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/send-million`,
+    {
+      method: "POST",
+      body: JSON.stringify({ action_by: actionBy }),
+    }
+  );
+}
+
+export function saveDraftDo(
+  docNumber: string,
+  payload: {
+    do_items: OrderLineItem[];
+    buyer_details?: OrderRecord["buyer_details"];
+    action_by?: string;
+  }
+) {
+  return apiFetch<{ order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/do-draft`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export interface MillionSyncPollRow {
+  doc_number: string;
+  po_number: string;
+  has_do: boolean;
+  has_inv: boolean;
+  do_synced_now: boolean;
+  inv_synced_now: boolean;
+  do_number?: string;
+  inv_number?: string;
+  tally_ok?: boolean;
+  tally_source?: "GDN" | "DO" | "PO";
+  tally_mismatches?: string[];
+  completed: boolean;
+}
+
+export function pollMillionSync(payload?: {
+  doc_numbers?: string[];
+  action_by?: string;
+}) {
+  return apiFetch<{ results: MillionSyncPollRow[]; remaining_count: number }>(
+    "/api/orders/million-sync-poll",
+    {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }
+  );
+}
+
+export interface MillionSyncSettings {
+  id: string;
+  auto_sync_enabled: boolean;
+  last_synced_at: number;
+  last_synced_pos: string[];
+  updated_at: number;
+}
+
+export function fetchMillionSyncSettings() {
+  return apiFetch<MillionSyncSettings>("/api/orders/million-sync-settings");
+}
+
+export function updateMillionSyncSettings(autoSyncEnabled: boolean) {
+  return apiFetch<MillionSyncSettings>("/api/orders/million-sync-settings", {
+    method: "PUT",
+    body: JSON.stringify({ auto_sync_enabled: autoSyncEnabled }),
+  });
+}
+
+export function counterGdnWithCn(docNumber: string, actionBy?: string) {
+  return apiFetch<{ order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/gdn-counter-cn`,
+    {
+      method: "POST",
+      body: JSON.stringify({ action_by: actionBy }),
+    }
+  );
+}
+
+export interface SupplierRecord {
+  id: string;
+  company_code: string;
+  supplier_name: string;
+  brands: string[];
+  channel: string;
+  company_details?: CompanyDetails;
+  contact_person: string;
+  phone: string;
+  email: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SupplierBrandRecord {
+  id: string;
+  supplier_id: string;
+  brand_name: string;
+  qty_address: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SupplierAddressRecord {
+  id: string;
+  supplier_id: string;
+  brand_id: string;
+  brand_name?: string;
+  supplier_name?: string;
+  company_code?: string;
+  address_type: "Manufacture" | "Billing" | "Warehouse" | string;
+  brands: string[];
+  location_name: string;
+  address: string;
+  postal_code: string;
+  country: string;
+  contact_person: string;
+  phone: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function fetchSuppliers() {
+  return apiFetch<{ suppliers: SupplierRecord[] }>("/api/suppliers");
+}
+
+export function fetchSupplierBrands(supplierId?: string) {
+  const qs = supplierId ? `?supplier_id=${encodeURIComponent(supplierId)}` : "";
+  return apiFetch<{ brands: SupplierBrandRecord[] }>(`/api/suppliers/brands${qs}`);
+}
+
+export function createSupplierBrand(payload: { supplier_id: string; brand_name: string }) {
+  return apiFetch<{ brand: SupplierBrandRecord }>("/api/suppliers/brands", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSupplierBrand(id: string, payload: { brand_name: string }) {
+  return apiFetch<{ brand: SupplierBrandRecord }>(
+    `/api/suppliers/brands/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteSupplierBrand(id: string) {
+  return apiFetch<{ deleted: boolean; id: string }>(
+    `/api/suppliers/brands/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function fetchPagedSuppliers(params: {
+  search?: string;
+  page?: number;
+  limit?: number;
+} = {}) {
+  const qs = new URLSearchParams();
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  qs.set("page", String(params.page || 1));
+  qs.set("limit", String(params.limit || 10));
+  return apiFetch<{
+    suppliers: SupplierRecord[];
+    total: number;
+    page: number;
+    limit: number;
+    total_pages: number;
+  }>(`/api/suppliers?${qs.toString()}`);
+}
+
+export function createSupplier(payload: {
+  company_code: string;
+  supplier_name: string;
+  brands?: string[];
+  channel: string;
+  company_details?: CompanyDetails;
+  contact_person?: string;
+  phone?: string;
+  email?: string;
+}) {
+  return apiFetch<{ supplier: SupplierRecord }>("/api/suppliers", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSupplier(
+  id: string,
+  payload: Partial<{
+    company_code: string;
+    supplier_name: string;
+    brands: string[];
+    channel: string;
+    company_details: CompanyDetails;
+    contact_person: string;
+    phone: string;
+    email: string;
+  }>
+) {
+  return apiFetch<{ supplier: SupplierRecord }>(
+    `/api/suppliers/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteSupplier(id: string) {
+  return apiFetch<{ deleted: boolean; id: string }>(
+    `/api/suppliers/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function fetchPagedSupplierAddresses(params: {
+  supplierId?: string | null;
+  brandId?: string | null;
+  search?: string;
+  page?: number;
+  limit?: number;
+} = {}) {
+  const qs = new URLSearchParams();
+  if (params.supplierId) qs.set("supplier_id", params.supplierId);
+  if (params.brandId) qs.set("brand_id", params.brandId);
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  qs.set("page", String(params.page || 1));
+  qs.set("limit", String(params.limit || 10));
+  return apiFetch<{
+    addresses: SupplierAddressRecord[];
+    total: number;
+    page: number;
+    limit: number;
+    total_pages: number;
+  }>(`/api/suppliers/addresses?${qs.toString()}`);
+}
+
+export function createSupplierAddress(payload: {
+  supplier_id: string;
+  brand_id?: string;
+  address_type: string;
+  brands?: string[];
+  location_name?: string;
+  address: string;
+  postal_code?: string;
+  country?: string;
+  contact_person?: string;
+  phone?: string;
+}) {
+  return apiFetch<{ address: SupplierAddressRecord }>("/api/suppliers/addresses", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSupplierAddress(
+  id: string,
+  payload: Partial<{
+    supplier_id: string;
+    brand_id: string;
+    address_type: string;
+    brands: string[];
+    location_name: string;
+    address: string;
+    postal_code: string;
+    country: string;
+    contact_person: string;
+    phone: string;
+  }>
+) {
+  return apiFetch<{ address: SupplierAddressRecord }>(
+    `/api/suppliers/addresses/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteSupplierAddress(id: string) {
+  return apiFetch<{ deleted: boolean; id: string }>(
+    `/api/suppliers/addresses/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+
+export type CatalogProductStatus = "Active" | "Dormant" | "Delist";
+
+export interface CatalogProductRecord {
+  id: string;
+  sku: string;
+  product_name: string;
+  brand: string;
+  category: string;
+  uom: string;
+  pack_size: string;
+  single_barcode: string;
+  carton_barcode: string;
+  image_url: string;
+  image_front_url: string;
+  image_side_url: string;
+  image_back_url: string;
+  image_nutrition_url: string;
+  description: string;
+  status: CatalogProductStatus | string;
+  is_salable: boolean;
+  sell_b2b: boolean;
+  sell_b2c: boolean;
+  sell_tiktok: boolean;
+  sell_shopee: boolean;
+  carton_weight: string;
+  single_weight_g: number | null;
+  volume_ml: string;
+  pallet_size: number | null;
+  carton_l_mm: number | null;
+  carton_w_mm: number | null;
+  carton_h_mm: number | null;
+  ea_facing_mm: number | null;
+  ea_depth_mm: number | null;
+  ea_height_mm: number | null;
+  has_display_box: boolean;
+  display_box_same_as_carton: boolean;
+  display_box_l_mm: number | null;
+  display_box_w_mm: number | null;
+  display_box_h_mm: number | null;
+  ea_unit_type: string;
+  packaging_material: string;
+  handling_flags: string[];
+  shelf_life: string;
+  storage_condition: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function fetchCatalogProductList(params: {
+  status?: string;
+  salable?: string;
+  channel?: string;
+  brand?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+} = {}) {
+  const qs = new URLSearchParams();
+  if (params.status) qs.set("status", params.status);
+  if (params.salable) qs.set("salable", params.salable);
+  if (params.channel) qs.set("channel", params.channel);
+  if (params.brand) qs.set("brand", params.brand);
+  if (params.search) qs.set("search", params.search);
+  if (params.page) qs.set("page", String(params.page));
+  if (params.pageSize) qs.set("page_size", String(params.pageSize));
+  const query = qs.toString();
+  return apiFetch<{
+    products: CatalogProductRecord[];
+    brands: string[];
+    total: number;
+    page: number;
+    page_size: number;
+    total_pages: number;
+  }>(`/api/catalog-products${query ? `?${query}` : ""}`);
+}
+
+export function createCatalogProduct(payload: Partial<CatalogProductRecord> & { sku: string; product_name: string }) {
+  return apiFetch<{ product: CatalogProductRecord }>("/api/catalog-products", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateCatalogProduct(id: string, payload: Partial<CatalogProductRecord>) {
+  return apiFetch<{ product: CatalogProductRecord }>(
+    `/api/catalog-products/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteCatalogProduct(id: string) {
+  return apiFetch<{ deleted: boolean; id: string }>(
+    `/api/catalog-products/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function uploadCatalogProductImage(imageBase64: string, sku?: string, slot = "display") {
+  return apiFetch<{ image_url: string }>("/api/catalog-products/upload-image", {
+    method: "POST",
+    body: JSON.stringify({ image_base64: imageBase64, sku, slot }),
+  });
+}
+
+export interface SupplierPriceSheetRecord {
+  id: string;
+  name: string;
+  supplier_id: string;
+  brand_id: string | null;
+  address_id: string | null;
+  origin: string;
+  currency: string;
+  description: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SupplierPriceLogEntry {
+  action: string;
+  cost_price?: number | null;
+  action_by?: string;
+  timestamp: number;
+}
+
+export interface SupplierPriceSheetItemRecord {
+  id: string;
+  sheet_id: string;
+  product_id: string | null;
+  product_sku: string | null;
+  supplier_sku: string;
+  supplier_product_name: string;
+  cost_price: number | null;
+  uom: string;
+  pack_size: string;
+  moq: number | null;
+  lead_time_days: number | null;
+  status: string;
+  price_logs: SupplierPriceLogEntry[];
+  created_at: number;
+  updated_at: number;
+}
+
+export function fetchSupplierPriceSheets(supplierId?: string) {
+  const qs = supplierId ? `?supplier_id=${encodeURIComponent(supplierId)}` : "";
+  return apiFetch<{ sheets: SupplierPriceSheetRecord[] }>(`/api/supplier-listing/sheets${qs}`);
+}
+
+export function createSupplierPriceSheet(payload: {
+  name: string;
+  supplier_id: string;
+  brand_id?: string | null;
+  address_id?: string | null;
+  origin?: string;
+  currency?: string;
+  description?: string;
+}) {
+  return apiFetch<{ sheet: SupplierPriceSheetRecord }>("/api/supplier-listing/sheets", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSupplierPriceSheet(
+  id: string,
+  payload: Partial<{
+    name: string;
+    supplier_id: string;
+    brand_id: string | null;
+    address_id: string | null;
+    origin: string;
+    currency: string;
+    description: string;
+  }>
+) {
+  return apiFetch<{ sheet: SupplierPriceSheetRecord }>(
+    `/api/supplier-listing/sheets/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteSupplierPriceSheet(id: string) {
+  return apiFetch<{ deleted: boolean; id: string }>(
+    `/api/supplier-listing/sheets/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function fetchSupplierPriceSheetItems(params: {
+  sheetId?: string;
+  linked?: string;
+  search?: string;
+} = {}) {
+  const qs = new URLSearchParams();
+  if (params.sheetId) qs.set("sheet_id", params.sheetId);
+  if (params.linked) qs.set("linked", params.linked);
+  if (params.search) qs.set("search", params.search);
+  const query = qs.toString();
+  return apiFetch<{ items: SupplierPriceSheetItemRecord[] }>(
+    `/api/supplier-listing/items${query ? `?${query}` : ""}`
+  );
+}
+
+export function createSupplierPriceSheetItem(payload: {
+  sheet_id: string;
+  supplier_sku: string;
+  supplier_product_name: string;
+  product_id?: string | null;
+  product_sku?: string | null;
+  cost_price?: number | null;
+  uom?: string;
+  pack_size?: string;
+  moq?: number | null;
+  lead_time_days?: number | null;
+  status?: string;
+  action_by?: string;
+}) {
+  return apiFetch<{ item: SupplierPriceSheetItemRecord }>("/api/supplier-listing/items", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSupplierPriceSheetItem(
+  id: string,
+  payload: Partial<{
+    product_id: string | null;
+    product_sku: string | null;
+    supplier_sku: string;
+    supplier_product_name: string;
+    cost_price: number | null;
+    uom: string;
+    pack_size: string;
+    moq: number | null;
+    lead_time_days: number | null;
+    status: string;
+    action_by: string;
+  }>
+) {
+  return apiFetch<{ item: SupplierPriceSheetItemRecord }>(
+    `/api/supplier-listing/items/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function promoteSupplierItemToCatalog(
+  id: string,
+  payload: {
+    sku?: string;
+    product_name?: string;
+    brand?: string;
+    is_salable?: boolean;
+  } = {}
+) {
+  return apiFetch<{ item: SupplierPriceSheetItemRecord; product: CatalogProductRecord }>(
+    `/api/supplier-listing/items/${encodeURIComponent(id)}/promote`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteSupplierPriceSheetItem(id: string) {
+  return apiFetch<{ deleted: boolean; id: string }>(
+    `/api/supplier-listing/items/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export interface NonSalesDoItem {
+  sku: string;
+  product_name: string;
+  qty: number;
+  delivered_qty?: number;
+  returned_qty?: number;
+  uom: string;
+  unit_price?: number;
+  total_price?: number;
+  pack_size?: string;
+  image_url?: string;
+}
+
+export interface NonSalesBillParticular {
+  party_type: "HSG Global" | "Recipient" | "3rd Party" | "Company";
+  party_source: "supplier" | "buyer" | "custom";
+  company_code: string;
+  party_name: string;
+  particulars: string;
+  share_pct: number | null;
+  amount: number | null;
+  ref_number: string;
+}
+
+export interface OrderNonSalesRecord {
+  id: string;
+  do_number: string;
+  purpose: string;
+  sov_number: string;
+  status: string;
+  fulfillment_type?: string;
+  appointment_at?: number | null;
+  recipient_name: string;
+  recipient_phone: string;
+  delivery_address: string;
+  postal_code: string;
+  delivery_instruction: string;
+  remark: string;
+  items: NonSalesDoItem[];
+  is_chargeable: boolean;
+  charge_split_mode: "single" | "split";
+  bill_to: string;
+  bill_particulars: NonSalesBillParticular[];
+  do_snapshot_url: string;
+  picker_name: string;
+  picked_at: number | null;
+  picking_proof_url: string;
+  driver_name: string;
+  delivered_at: number | null;
+  delivery_proof_url: string;
+  logs: Array<{
+    action: string;
+    actionBy: string;
+    remark?: string;
+    timestamp: number;
+    photoUrl?: string;
+  }>;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function fetchNonSalesDos(params: { status?: string; search?: string } = {}) {
+  const qs = new URLSearchParams();
+  if (params.status && params.status !== "All") qs.set("status", params.status);
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  const q = qs.toString();
+  return apiFetch<{ items: OrderNonSalesRecord[] }>(`/api/orders-non-sales${q ? `?${q}` : ""}`);
+}
+
+export function createNonSalesDo(payload: {
+  purpose: string;
+  sov_number?: string;
+  recipient_name: string;
+  recipient_phone?: string;
+  delivery_address: string;
+  postal_code?: string;
+  delivery_instruction?: string;
+  remark?: string;
+  items: NonSalesDoItem[];
+  is_chargeable: boolean;
+  charge_split_mode: "single" | "split";
+  bill_to?: string;
+  bill_particulars?: NonSalesBillParticular[];
+  created_by?: string;
+}) {
+  return apiFetch<{ item: OrderNonSalesRecord }>("/api/orders-non-sales", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateNonSalesDo(
+  id: string,
+  payload: Partial<{
+    purpose: string;
+    sov_number: string;
+    recipient_name: string;
+    recipient_phone: string;
+    delivery_address: string;
+    postal_code: string;
+    delivery_instruction: string;
+    remark: string;
+    items: NonSalesDoItem[];
+    is_chargeable: boolean;
+    charge_split_mode: "single" | "split";
+    bill_to: string;
+    bill_particulars: NonSalesBillParticular[];
+    updated_by: string;
+  }>
+) {
+  return apiFetch<{ item: OrderNonSalesRecord }>(
+    `/api/orders-non-sales/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function uploadNonSalesDoSnapshot(id: string, imageBase64: string) {
+  return apiFetch<{ do_snapshot_url: string; item: OrderNonSalesRecord }>(
+    `/api/orders-non-sales/${encodeURIComponent(id)}/snapshot`,
+    {
+      method: "POST",
+      body: JSON.stringify({ image_base64: imageBase64 }),
+    }
+  );
+}
+
+export function cancelNonSalesDo(id: string, actionBy?: string) {
+  return apiFetch<{ item: OrderNonSalesRecord }>(
+    `/api/orders-non-sales/${encodeURIComponent(id)}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify({ action_by: actionBy || "Admin" }),
+    }
+  );
+}
+
+export function deleteNonSalesDo(id: string) {
+  return apiFetch<{ ok: boolean }>(`/api/orders-non-sales/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export type B2BFlowMode = "finance_first" | "final_to_finance";
+
+export interface OrdersSettingRecord {
+  id: string;
+  b2b_flow_mode: B2BFlowMode;
+  logs?: Array<{
+    from: string;
+    to: string;
+    changedBy: string;
+    role?: string;
+    timestamp: number;
+  }>;
+  updated_by: string;
+  updated_at: number;
+}
+
+export function fetchOrdersSetting() {
+  return apiFetch<{ setting: OrdersSettingRecord }>("/api/orders/settings");
+}
+
+export function updateOrdersSetting(payload: {
+  b2b_flow_mode: B2BFlowMode;
+  current_password: string;
+}) {
+  return apiFetch<{ setting: OrdersSettingRecord }>("/api/orders/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export type DocumentCategory = "company" | "personal" | "buyer" | "supplier";
+
+export interface DocumentRecord {
+  id: string;
+  category: DocumentCategory;
+  file_name: string;
+  description: string;
+  physical_location?: string;
+  buyer_id: string | null;
+  supplier_id: string | null;
+  staff_name: string | null;
+  allowed_roles: string[];
+  allowed_user_ids: string[];
+  r2_key: string;
+  file_size: number;
+  uploaded_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function fetchDocuments(category: DocumentCategory) {
+  return apiFetch<{ documents: DocumentRecord[] }>(
+    `/api/documents?category=${encodeURIComponent(category)}`
+  );
+}
+
+export async function uploadDocument(formData: FormData): Promise<{
+  document: DocumentRecord;
+}> {
+  const token = getAuthToken();
+  const sessionId = getOrCreateSessionId();
+  const res = await fetch(`${API_BASE}/api/documents`, {
+    method: "POST",
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      "X-Session-ID": sessionId,
+    },
+    body: formData,
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    document?: DocumentRecord;
+    error?: string;
+  };
+  if (!res.ok || !data.document) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return { document: data.document };
+}
+
+export function updateDocument(
+  id: string,
+  payload: {
+    file_name?: string;
+    description?: string;
+    physical_location?: string;
+    buyer_id?: string | null;
+    supplier_id?: string | null;
+    staff_name?: string | null;
+    allowed_roles?: string[];
+    allowed_user_ids?: string[];
+  }
+) {
+  return apiFetch<{ document: DocumentRecord }>(
+    `/api/documents/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteDocument(id: string) {
+  return apiFetch<{ ok: boolean }>(
+    `/api/documents/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+    }
+  );
+}
+
+export async function fetchDocumentPdfBlobUrl(id: string): Promise<string> {
+  const token = getAuthToken();
+  const sessionId = getOrCreateSessionId();
+  const res = await fetch(
+    `${API_BASE}/api/documents/${encodeURIComponent(id)}/file`,
+    {
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        "X-Session-ID": sessionId,
+      },
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+// ─── TikTok Orders & Settings ───────────────────────────────────────────────
+
+export interface TiktokShop {
+  id: string;
+  name: string;
+  seller_id: string;
+  sync_start_date: number | null;
+}
+
+export interface TiktokOrderItem {
+  product_name?: string;
+  sku_name?: string;
+  seller_sku?: string;
+  sku_image?: string;
+  quantity?: number;
+  sale_price?: string;
+  currency?: string;
+}
+
+export interface TiktokOrderRecord {
+  id: string;
+  shop_id: string;
+  shop_name: string;
+  create_time: number;
+  actual_status: string;
+  system_status: string;
+  tab: "pending" | "awaiting_collection" | "in_transit" | "complete" | "cancel";
+  recipient_name: string;
+  shipping_provider: string;
+  tracking_number: string;
+  total_amount: string;
+  currency: string;
+  items: TiktokOrderItem[];
+  packed_by: string;
+  packed_at: number;
+  proof_photo: string;
+  before_pack_photo: string;
+  is_printed: boolean;
+  issues: Array<{ id?: string; title?: string; note?: string; done?: boolean }>;
+  logs?: Array<{ action?: string; actionBy?: string; remark?: string; timestamp?: number }>;
+  problem_report: {
+    reason?: string;
+    remark?: string;
+    do_number?: string;
+    reported_at?: number;
+    reported_by?: string;
+  } | null;
+}
+
+export interface TiktokOrdersResponse {
+  orders: TiktokOrderRecord[];
+  total: number;
+  page: number;
+  limit: number;
+  range_start: number | null;
+  range_end: number | null;
+}
+
+export interface TiktokSettingsRecord {
+  id: string;
+  sync_interval: string;
+  sync_working_days: string;
+  sync_time_from: string;
+  sync_time_to: string;
+  awb_print_scale: number;
+  webhook_auto_awb: boolean;
+  updated_at?: number;
+}
+
+export interface TiktokSettingsResponse {
+  settings: TiktokSettingsRecord;
+  shops: Array<{
+    id: string;
+    name: string;
+    seller_id: string;
+    sync_start_date: number | null;
+    updated_at: number | null;
+  }>;
+  terminals: Array<{
+    ip: string;
+    name: string;
+    allowed_pages?: string;
+    auto_print?: boolean;
+    created_at?: number;
+  }>;
+}
+
+export function fetchTiktokShops() {
+  return apiFetch<{ shops: TiktokShop[] }>("/api/tiktok/shops");
+}
+
+export function fetchTiktokOrders(params: {
+  tab: "pending" | "awaiting_collection" | "in_transit" | "complete" | "cancel" | "all";
+  shop_id: string;
+  search?: string;
+  page?: number;
+  limit?: number;
+  range_start?: number;
+  range_end?: number;
+}) {
+  const qs = new URLSearchParams({
+    tab: params.tab,
+    shop_id: params.shop_id || "all",
+    page: String(params.page || 1),
+    limit: String(params.limit || 50),
+  });
+  if (params.search) qs.set("search", params.search);
+  if (params.range_start) qs.set("range_start", String(params.range_start));
+  if (params.range_end) qs.set("range_end", String(params.range_end));
+  return apiFetch<TiktokOrdersResponse>(`/api/tiktok/orders?${qs.toString()}`);
+}
+
+export function reportTiktokOrderProblem(
+  orderId: string,
+  payload: {
+    reason: string;
+    remark: string;
+    reported_by: string;
+  }
+) {
+  return apiFetch<{ ok: boolean; order: TiktokOrderRecord | null }>(
+    `/api/tiktok/orders/${encodeURIComponent(orderId)}/report-problem`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function generateTiktokDeliveryOrder(
+  orderId: string,
+  payload: {
+    remark: string;
+    recipient_name: string;
+    recipient_phone: string;
+    delivery_address: string;
+    postal_code: string;
+    created_by: string;
+    items: Array<{ sku: string; product_name: string; qty: number; uom: string }>;
+  }
+) {
+  return apiFetch<{ ok: boolean; do_number: string; order: TiktokOrderRecord | null }>(
+    `/api/tiktok/orders/${encodeURIComponent(orderId)}/generate-do`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function fetchTiktokSettings() {
+  return apiFetch<TiktokSettingsResponse>("/api/tiktok/settings");
+}
+
+export function updateTiktokSettings(payload: Partial<TiktokSettingsRecord>) {
+  return apiFetch<{ ok: boolean; settings: TiktokSettingsRecord }>(
+    "/api/tiktok/settings",
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+// ─── App Version Labels (OP / OT / OA) ──────────────────────────────────────
+
+export interface AppVersionsRecord {
+  op_version: string;
+  ot_version: string;
+  oa_version: string;
+  updated_at?: number | null;
+}
+
+export function fetchAppVersions() {
+  return apiFetch<AppVersionsRecord>("/api/app-versions");
+}
+
+export function updateAppVersions(payload: Partial<AppVersionsRecord>) {
+  return apiFetch<{ ok: boolean } & AppVersionsRecord>("/api/app-versions", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchTiktokAwbBlobUrl(orderId: string): Promise<string> {
+  const token = getAuthToken();
+  const sessionId = getOrCreateSessionId();
+  const res = await fetch(
+    `${API_BASE}/api/tiktok/orders/${encodeURIComponent(orderId)}/awb-pdf`,
+    {
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        "X-Session-ID": sessionId,
+      },
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Failed to load AWB PDF (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export interface TiktokSkuMappingItem {
+  sku: string;
+  name: string;
+  qty: number;
+}
+
+export interface TiktokSkuMappingRecord {
+  id: string;
+  seller_sku: string;
+  tiktok_product_name: string;
+  shop_id: string;
+  shop_name: string;
+  items: TiktokSkuMappingItem[];
+  is_assigned: boolean;
+  updated_at?: number | null;
+  updated_by?: string | null;
+}
+
+export function editTiktokOrderSellerSku(
+  orderId: string,
+  payload: {
+    edits: Array<{ index: number; seller_sku: string }>;
+    apply_same_product?: boolean;
+    updated_by?: string;
+  }
+) {
+  return apiFetch<{
+    ok: boolean;
+    bulk_updated_count: number;
+    order: TiktokOrderRecord | null;
+  }>(`/api/tiktok/orders/${encodeURIComponent(orderId)}/edit-seller-sku`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchTiktokSkuMappings() {
+  return apiFetch<{ mappings: TiktokSkuMappingRecord[] }>("/api/tiktok/sku-mappings");
+}
+
+export function saveTiktokSkuMapping(payload: {
+  seller_sku: string;
+  tiktok_product_name: string;
+  shop_id: string;
+  shop_name: string;
+  items: TiktokSkuMappingItem[];
+  updated_by?: string;
+}) {
+  return apiFetch<{ ok: boolean; mapping: TiktokSkuMappingRecord }>(
+    "/api/tiktok/sku-mappings",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteTiktokSkuMapping(id: string) {
+  return apiFetch<{ ok: boolean }>(
+    `/api/tiktok/sku-mappings/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}

@@ -1,0 +1,60 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: #F8FAFC;
+    --foreground: #1C2818;
+    --header-bg: #1C2818;
+    --header-text: #FFFFFF;
+    --card-bg: #FFFFFF;
+    --border-color: #E2E8F0;
+    --text-muted: #64748B;
+    --text-primary: #1C2818;
+    --text-secondary: #334155;
+    --radius-lg: 8px;
+    --radius-full: 9999px;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    font-family: 'Outfit', sans-serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html {
+    background-color: #1C2818;
+  }
+
+  body {
+    overflow: hidden;
+    height: 100dvh;
+    width: 100%;
+    position: fixed;
+    overscroll-behavior: none;
+    touch-action: manipulation;
+    background-color: #1C2818;
+    color: var(--foreground);
+  }
+}
+
+/* Micro-animations */
+@keyframes shake {
+  0%, 100% { transform: translateX(0); }
+  20%, 60% { transform: translateX(-8px); }
+  40%, 80% { transform: translateX(8px); }
+}
+
+.animate-shake {
+  animation: shake 0.35s ease-in-out;
+}
+
+.leaflet-container,
+.leaflet-pane,
+.leaflet-top,
+.leaflet-bottom {
+  z-index: 1 !important;
+}

@@ -1,0 +1,30 @@
+{
+  "name": "project11-b2b-portal",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@mantine/core": "^9.8.3",
+    "@mantine/hooks": "^9.8.3",
+    "@mantine/notifications": "^9.8.3",
+    "@tabler/icons-react": "^3.55.0",
+    "@types/qrcode": "^1.5.6",
+    "jspdf": "^2.5.2",
+    "jspdf-autotable": "^5.0.9",
+    "qrcode": "^1.5.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "~7.0.2",
+    "vite": "^6.4.6"
+  }
+}

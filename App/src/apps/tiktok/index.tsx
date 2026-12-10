@@ -1,0 +1,1599 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActionIcon,
+  Box,
+  Button,
+  Center,
+  Divider,
+  Group,
+  Image,
+  Loader,
+  Modal,
+  ScrollArea,
+  Stack,
+  Text,
+  TextInput,
+} from '@mantine/core';
+import {
+  IconAlertTriangle,
+  IconCamera,
+  IconCheck,
+  IconListCheck,
+  IconMenu2,
+  IconPackage,
+  IconQrcode,
+  IconReportAnalytics,
+  IconX,
+} from '@tabler/icons-react';
+import { AlertCircle, Flashlight, FlashlightOff } from 'lucide-react';
+import Quagga from '@ericblade/quagga2';
+import { useAuth } from '../../core/context/AuthContext';
+import { AppDrawer, type AppDrawerItem } from '../../core/ui/AppDrawer';
+import { Footer } from '../../core/ui/Footer';
+import { Header } from '../../core/ui/Header';
+import { OrderItemCard } from '../../core/ui/OrderItemCard';
+import { WORKER_URL } from '../../core/api/client';
+import { cacheFirstFetch } from '../../../../shared/local-cache';
+
+interface CatalogExpandedItem {
+  sku: string;
+  name: string;
+  qty: number;
+  image_url?: string;
+  unmapped?: boolean;
+}
+
+interface TiktokOaOrder {
+  id: string;
+  tracking_number: string;
+  shop_id: string;
+  shop_name: string;
+  shipping_provider: string;
+  actual_status: string;
+  tab: 'pending' | 'awaiting_collection' | 'in_transit' | 'complete' | 'cancel';
+  packed_by?: string;
+  packed_at?: number;
+  before_pack_photo?: string;
+  proof_photo?: string;
+  create_time?: number;
+  catalog_items: CatalogExpandedItem[];
+}
+
+interface TiktokShopStat {
+  id: string;
+  name: string;
+  pending: number;
+  packed: number;
+  cancelled: number;
+}
+
+function toAlphaMark(index: number): string {
+  let n = index;
+  let res = '';
+  while (n >= 0) {
+    res = String.fromCharCode(65 + (n % 26)) + res;
+    n = Math.floor(n / 26) - 1;
+  }
+  return res;
+}
+
+interface SummaryPayload {
+  shops: TiktokShopStat[];
+  orders: TiktokOaOrder[];
+}
+
+type TiktokView = 'pack' | 'packed_list' | 'summary';
+type ScanStage = 'before_pack' | 'after_pack';
+type CameraStep = 'snap' | 'scan';
+
+function playBeep(ok: boolean) {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = ok ? 'sine' : 'sawtooth';
+    osc.frequency.value = ok ? 880 : 220;
+    gain.gain.value = 0.15;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + (ok ? 0.12 : 0.35));
+  } catch {
+    // Ignore audio errors
+  }
+}
+
+export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
+  const { currentUser } = useAuth();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [view, setView] = useState<TiktokView>('pack');
+
+  const [loading, setLoading] = useState(true);
+  const [shops, setShops] = useState<TiktokShopStat[]>([]);
+  const [orders, setOrders] = useState<TiktokOaOrder[]>([]);
+
+  // Always-on Live Camera state
+  const [activeMode, setActiveMode] = useState<ScanStage | null>(null);
+  const [cameraStep, setCameraStep] = useState<CameraStep>('snap');
+  const [cameraError, setCameraError] = useState<string>('');
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+
+  // Photo + Scan state
+  const [snappedPhoto, setSnappedPhoto] = useState<string>('');
+  const [manualCode, setManualCode] = useState<string>('');
+  const [submitting, setSubmitting] = useState(false);
+  const [statusBanner, setStatusBanner] = useState<{
+    type: 'ok' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Popups
+  const [verifyOrder, setVerifyOrder] = useState<TiktokOaOrder | null>(null);
+  const [cancelledOrder, setCancelledOrder] = useState<TiktokOaOrder | null>(null);
+  const [photoOrder, setPhotoOrder] = useState<TiktokOaOrder | null>(null);
+  const [selectedCourier, setSelectedCourier] = useState<string>('ALL');
+
+  // Shop Summary AWB Check
+  const [awbQuery, setAwbQuery] = useState('');
+  const [awbSubmittedQuery, setAwbSubmittedQuery] = useState('');
+  const [summaryScanOpen, setSummaryScanOpen] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const summaryVideoRef = useRef<HTMLVideoElement | null>(null);
+  const summaryStreamRef = useRef<MediaStream | null>(null);
+  const snappedPhotoRef = useRef<string>('');
+  const scanLockRef = useRef<boolean>(false);
+
+  const loadSummary = useCallback(async (forceNetwork = false) => {
+    try {
+      const fetcher = async (): Promise<SummaryPayload> => {
+        const res = await fetch(`${WORKER_URL}/api/tiktok/summary?_t=${Date.now()}`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as SummaryPayload;
+      };
+
+      const data = forceNetwork
+        ? await fetcher()
+        : await cacheFirstFetch<SummaryPayload>('oa_tiktok_summary', fetcher, (fresh) => {
+            setShops(fresh.shops || []);
+            setOrders(fresh.orders || []);
+          });
+
+      setShops(data.shops || []);
+      setOrders(data.orders || []);
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to load TikTok orders.',
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSummary(false);
+  }, [loadSummary]);
+
+  const stopLiveCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    setTorchOn(false);
+    setTorchSupported(false);
+  }, []);
+
+  useEffect(() => {
+    if (!activeMode) {
+      stopLiveCamera();
+      return;
+    }
+
+    let cancelled = false;
+    setCameraError('');
+
+    const startStream = async () => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        if (!cancelled) {
+          setCameraError(
+            'Camera requires HTTPS (or localhost on the same device). Open over HTTPS to use the live camera.'
+          );
+        }
+        return;
+      }
+
+      try {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        }
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        const track = stream.getVideoTracks()[0];
+        const caps = track?.getCapabilities?.() as { torch?: boolean } | undefined;
+        setTorchSupported(Boolean(caps?.torch));
+
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+      } catch (err) {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : 'Permission denied or no camera found';
+          setCameraError(`Camera unavailable (${msg}). You can still enter AWB manually below.`);
+        }
+      }
+    };
+
+    void startStream();
+
+    return () => {
+      cancelled = true;
+      stopLiveCamera();
+    };
+  }, [activeMode, stopLiveCamera]);
+
+  const toggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      const next = !torchOn;
+      await track.applyConstraints({
+        advanced: [{ torch: next }] as unknown as MediaTrackConstraintSet[],
+      });
+      setTorchOn(next);
+    } catch {
+      // Ignore unsupported torch runtime error
+    }
+  };
+
+  const openCameraMode = (mode: ScanStage) => {
+    snappedPhotoRef.current = '';
+    setSnappedPhoto('');
+    setManualCode('');
+    setStatusBanner(null);
+    setCameraStep('snap');
+    setActiveMode(mode);
+  };
+
+  const closeCameraMode = () => {
+    setActiveMode(null);
+    snappedPhotoRef.current = '';
+    setSnappedPhoto('');
+    setManualCode('');
+    setCameraStep('snap');
+  };
+
+  const resetToSnap = useCallback(() => {
+    snappedPhotoRef.current = '';
+    setSnappedPhoto('');
+    setManualCode('');
+    setCameraStep('snap');
+  }, []);
+
+  const orderLookup = useMemo(() => {
+    const map = new Map<string, TiktokOaOrder>();
+    for (const o of orders) {
+      if (o.id) map.set(o.id.trim().toUpperCase(), o);
+      if (o.tracking_number && o.tracking_number !== 'N/A') {
+        map.set(o.tracking_number.trim().toUpperCase(), o);
+      }
+    }
+    return map;
+  }, [orders]);
+
+  const snapFromLiveVideo = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setStatusBanner({ type: 'error', text: 'Camera not ready yet.' });
+      return;
+    }
+    const side = Math.min(video.videoWidth, video.videoHeight);
+    const sx = Math.round((video.videoWidth - side) / 2);
+    const sy = Math.round((video.videoHeight - side) / 2);
+    const outSize = Math.min(side, 1024);
+    const canvas = document.createElement('canvas');
+    canvas.width = outSize;
+    canvas.height = outSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, sx, sy, side, side, 0, 0, outSize, outSize);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+    snappedPhotoRef.current = dataUrl;
+    setSnappedPhoto(dataUrl);
+    setManualCode('');
+    setStatusBanner(null);
+    setCameraStep('scan');
+  };
+
+  const submitAfterPack = useCallback(
+    async (ord: TiktokOaOrder, photo: string) => {
+      setSubmitting(true);
+      try {
+        const res = await fetch(`${WORKER_URL}/api/tiktok/pack`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tracking_or_order_id: ord.tracking_number || ord.id,
+            stage: 'after_pack',
+            operator: currentUser?.name || 'Staff',
+            photo_base64: photo,
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          message?: string;
+        };
+        if (!res.ok) {
+          if (json.error === 'ORDER_CANCELLED') {
+            playBeep(false);
+            setCancelledOrder(ord);
+            return;
+          }
+          throw new Error(json.message || json.error || `HTTP ${res.status}`);
+        }
+        playBeep(true);
+        navigator.vibrate?.(60);
+        setStatusBanner({
+          type: 'ok',
+          text: `Packed: ${ord.tracking_number || ord.id}`,
+        });
+        resetToSnap();
+        void loadSummary(true);
+      } catch (err) {
+        playBeep(false);
+        setStatusBanner({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Failed to mark packed.',
+        });
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [currentUser?.name, loadSummary, resetToSnap]
+  );
+
+  const handleScannedCode = useCallback(
+    async (rawCode: string) => {
+      const code = rawCode.trim().toUpperCase();
+      if (!code || !activeMode) return;
+
+      const matched = orderLookup.get(code);
+      if (!matched) {
+        playBeep(false);
+        setStatusBanner({
+          type: 'error',
+          text: `Tracking / Order "${code}" not found in Orbit.`,
+        });
+        return;
+      }
+
+      if (matched.tab === 'cancel') {
+        playBeep(false);
+        navigator.vibrate?.([120, 60, 120]);
+        setCancelledOrder(matched);
+        return;
+      }
+
+      const photo = snappedPhotoRef.current || snappedPhoto;
+      if (!photo) {
+        playBeep(false);
+        setStatusBanner({
+          type: 'error',
+          text:
+            activeMode === 'before_pack'
+              ? 'Snap photo of the picked items first.'
+              : 'Snap photo of the sealed parcel first.',
+        });
+        setCameraStep('snap');
+        return;
+      }
+
+      if (activeMode === 'before_pack') {
+        playBeep(true);
+        navigator.vibrate?.(50);
+        setVerifyOrder(matched);
+      } else {
+        await submitAfterPack(matched, photo);
+      }
+    },
+    [activeMode, orderLookup, snappedPhoto, submitAfterPack]
+  );
+
+  // Continuous AWB Barcode Scanner while in cameraStep === 'scan'
+  useEffect(() => {
+    if (!activeMode || cameraStep !== 'scan' || verifyOrder || cancelledOrder || submitting) {
+      return;
+    }
+
+    let stopped = false;
+    let timerId: number | null = null;
+
+    const Detector = (
+      window as unknown as {
+        BarcodeDetector?: new (opts?: { formats?: string[] }) => {
+          detect: (source: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>>;
+        };
+      }
+    ).BarcodeDetector;
+    const nativeDetector = Detector
+      ? new Detector({
+          formats: ['code_128', 'code_39', 'ean_13', 'upc_a', 'qr_code', 'itf', 'codabar'],
+        })
+      : null;
+
+    const scanCanvas = document.createElement('canvas');
+
+    const scanOnce = async () => {
+      if (stopped) return;
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || !video.videoWidth || scanLockRef.current) {
+        if (!stopped) timerId = window.setTimeout(scanOnce, 220);
+        return;
+      }
+
+      let foundCode = '';
+      try {
+        if (nativeDetector) {
+          const codes = await nativeDetector.detect(video);
+          foundCode = codes.find((c) => c.rawValue)?.rawValue?.trim() || '';
+        }
+
+        if (!foundCode) {
+          scanCanvas.width = video.videoWidth || 640;
+          scanCanvas.height = video.videoHeight || 480;
+          const ctx = scanCanvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, scanCanvas.width, scanCanvas.height);
+            const dataURL = scanCanvas.toDataURL('image/jpeg', 0.8);
+            foundCode = await new Promise<string>((resolve) => {
+              Quagga.decodeSingle(
+                {
+                  src: dataURL,
+                  numOfWorkers: 0,
+                  inputStream: { size: 800 },
+                  decoder: {
+                    readers: ['code_128_reader', 'code_39_reader', 'ean_reader', 'upc_reader'],
+                  },
+                  locate: true,
+                },
+                (result) => {
+                  resolve(result?.codeResult?.code?.trim() || '');
+                }
+              );
+            });
+          }
+        }
+      } catch {
+        // Ignore transient decode frame errors
+      }
+
+      if (foundCode && !stopped) {
+        scanLockRef.current = true;
+        await handleScannedCode(foundCode);
+        window.setTimeout(() => {
+          scanLockRef.current = false;
+        }, 1200);
+        return;
+      }
+
+      if (!stopped) {
+        timerId = window.setTimeout(scanOnce, 250);
+      }
+    };
+
+    timerId = window.setTimeout(scanOnce, 200);
+
+    return () => {
+      stopped = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [activeMode, cameraStep, verifyOrder, cancelledOrder, submitting, handleScannedCode]);
+
+  const confirmBeforePack = async () => {
+    if (!verifyOrder) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch(`${WORKER_URL}/api/tiktok/pack`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tracking_or_order_id: verifyOrder.tracking_number || verifyOrder.id,
+          stage: 'before_pack',
+          operator: currentUser?.name || 'Staff',
+          photo_base64: snappedPhotoRef.current || snappedPhoto,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        message?: string;
+      };
+      if (!res.ok) {
+        if (json.error === 'ORDER_CANCELLED') {
+          setVerifyOrder(null);
+          setCancelledOrder(verifyOrder);
+          return;
+        }
+        throw new Error(json.message || json.error || `HTTP ${res.status}`);
+      }
+      playBeep(true);
+      setVerifyOrder(null);
+      setStatusBanner({
+        type: 'ok',
+        text: `Verified: ${verifyOrder.tracking_number || verifyOrder.id}. Ready for next!`,
+      });
+      resetToSnap();
+      void loadSummary(true);
+    } catch (err) {
+      playBeep(false);
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to confirm picking.',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const totalPendingPack = useMemo(
+    () => shops.reduce((sum, s) => sum + (s.pending || 0), 0),
+    [shops]
+  );
+
+  const totalPacked = useMemo(
+    () => shops.reduce((sum, s) => sum + (s.packed || 0), 0),
+    [shops]
+  );
+
+  const awbResults = useMemo(() => {
+    const q = awbSubmittedQuery.trim().toUpperCase();
+    if (!q) return [];
+    return orders
+      .filter(
+        (o) =>
+          (o.id && o.id.toUpperCase().includes(q)) ||
+          (o.tracking_number &&
+            o.tracking_number !== 'N/A' &&
+            o.tracking_number.toUpperCase().includes(q))
+      )
+      .slice(0, 30);
+  }, [orders, awbSubmittedQuery]);
+
+  // Quick AWB Scanner for Shop Summary Check
+  useEffect(() => {
+    if (!summaryScanOpen) {
+      if (summaryStreamRef.current) {
+        summaryStreamRef.current.getTracks().forEach((t) => t.stop());
+        summaryStreamRef.current = null;
+      }
+      return;
+    }
+
+    let stopped = false;
+    let timerId: number | null = null;
+
+    const runScanner = async () => {
+      if (!navigator.mediaDevices?.getUserMedia) return;
+      try {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        }
+        if (stopped) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        summaryStreamRef.current = stream;
+        if (summaryVideoRef.current) {
+          summaryVideoRef.current.srcObject = stream;
+          await summaryVideoRef.current.play().catch(() => {});
+        }
+
+        const Detector = (
+          window as unknown as {
+            BarcodeDetector?: new (opts?: { formats?: string[] }) => {
+              detect: (source: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>>;
+            };
+          }
+        ).BarcodeDetector;
+        const nativeDetector = Detector
+          ? new Detector({
+              formats: ['code_128', 'code_39', 'ean_13', 'upc_a', 'qr_code', 'itf', 'codabar'],
+            })
+          : null;
+        const scanCanvas = document.createElement('canvas');
+
+        const scanOnce = async () => {
+          if (stopped) return;
+          const video = summaryVideoRef.current;
+          if (!video || video.readyState < 2 || !video.videoWidth) {
+            if (!stopped) timerId = window.setTimeout(scanOnce, 220);
+            return;
+          }
+          let found = '';
+          try {
+            if (nativeDetector) {
+              const codes = await nativeDetector.detect(video);
+              found = codes.find((c) => c.rawValue)?.rawValue?.trim() || '';
+            }
+            if (!found) {
+              scanCanvas.width = video.videoWidth || 640;
+              scanCanvas.height = video.videoHeight || 480;
+              const ctx = scanCanvas.getContext('2d');
+              if (ctx) {
+                ctx.drawImage(video, 0, 0, scanCanvas.width, scanCanvas.height);
+                const dataURL = scanCanvas.toDataURL('image/jpeg', 0.8);
+                found = await new Promise<string>((resolve) => {
+                  Quagga.decodeSingle(
+                    {
+                      src: dataURL,
+                      numOfWorkers: 0,
+                      inputStream: { size: 800 },
+                      decoder: {
+                        readers: ['code_128_reader', 'code_39_reader', 'ean_reader', 'upc_reader'],
+                      },
+                      locate: true,
+                    },
+                    (result) => resolve(result?.codeResult?.code?.trim() || '')
+                  );
+                });
+              }
+            }
+          } catch {
+            // Ignore frame errors
+          }
+
+          if (found && !stopped) {
+            playBeep(true);
+            navigator.vibrate?.(50);
+            setAwbQuery(found);
+            setAwbSubmittedQuery(found);
+            setSummaryScanOpen(false);
+            return;
+          }
+          if (!stopped) timerId = window.setTimeout(scanOnce, 250);
+        };
+
+        timerId = window.setTimeout(scanOnce, 200);
+      } catch {
+        // Ignore camera unavailable
+      }
+    };
+
+    void runScanner();
+
+    return () => {
+      stopped = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (summaryStreamRef.current) {
+        summaryStreamRef.current.getTracks().forEach((t) => t.stop());
+        summaryStreamRef.current = null;
+      }
+    };
+  }, [summaryScanOpen]);
+
+  const packedOrders = useMemo(
+    () => orders.filter((o) => o.tab === 'awaiting_collection'),
+    [orders]
+  );
+
+  const couriers = useMemo(() => {
+    const set = new Set<string>();
+    for (const o of packedOrders) {
+      if (o.shipping_provider && o.shipping_provider !== 'N/A') {
+        set.add(o.shipping_provider);
+      }
+    }
+    return ['ALL', ...Array.from(set)];
+  }, [packedOrders]);
+
+  const filteredPacked = useMemo(
+    () =>
+      selectedCourier === 'ALL'
+        ? packedOrders
+        : packedOrders.filter((o) => o.shipping_provider === selectedCourier),
+    [packedOrders, selectedCourier]
+  );
+
+  const drawerItems: AppDrawerItem[] = [
+    {
+      id: 'pack',
+      label: 'Pick & Pack',
+      icon: <IconPackage size={20} />,
+      active: view === 'pack',
+      onClick: () => setView('pack'),
+    },
+    {
+      id: 'packed_list',
+      label: 'Packed List',
+      icon: <IconListCheck size={20} />,
+      active: view === 'packed_list',
+      onClick: () => setView('packed_list'),
+    },
+    {
+      id: 'summary',
+      label: 'Shop Summary',
+      icon: <IconReportAnalytics size={20} />,
+      active: view === 'summary',
+      onClick: () => setView('summary'),
+    },
+  ];
+
+  if (photoOrder) {
+    return (
+      <Box
+        bg="#F8FAFC"
+        style={{
+          height: '100dvh',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+        }}
+      >
+        <Header
+          title={photoOrder.tracking_number || photoOrder.id}
+          showBack
+          backLabel="Back"
+          onBack={() => setPhotoOrder(null)}
+          showRefresh
+          onRefresh={() => loadSummary(true)}
+        />
+
+        <ScrollArea flex={1} p="md">
+          <Stack gap="lg">
+            <Box>
+              <Text size="xs" fw={700} c="dimmed" tt="uppercase" mb={6}>
+                Before Pack
+              </Text>
+              {photoOrder.before_pack_photo ? (
+                <Image
+                  src={photoOrder.before_pack_photo}
+                  radius="sm"
+                  fit="cover"
+                  bg="#F8FAFC"
+                  style={{ width: '100%', aspectRatio: '1 / 1' }}
+                />
+              ) : (
+                <Center
+                  bg="#F8FAFC"
+                  style={{
+                    width: '100%',
+                    aspectRatio: '1 / 1',
+                    borderRadius: 6,
+                    border: '1px solid #E2E8F0',
+                  }}
+                >
+                  <Text size="xs" c="dimmed">
+                    No before-pack photo
+                  </Text>
+                </Center>
+              )}
+            </Box>
+
+            <Box>
+              <Text size="xs" fw={700} c="dimmed" tt="uppercase" mb={6}>
+                After Pack
+              </Text>
+              {photoOrder.proof_photo ? (
+                <Image
+                  src={photoOrder.proof_photo}
+                  radius="sm"
+                  fit="cover"
+                  bg="#F8FAFC"
+                  style={{ width: '100%', aspectRatio: '1 / 1' }}
+                />
+              ) : (
+                <Center
+                  bg="#F8FAFC"
+                  style={{
+                    width: '100%',
+                    aspectRatio: '1 / 1',
+                    borderRadius: 6,
+                    border: '1px solid #E2E8F0',
+                  }}
+                >
+                  <Text size="xs" c="dimmed">
+                    No after-pack photo
+                  </Text>
+                </Center>
+              )}
+            </Box>
+          </Stack>
+        </ScrollArea>
+
+        <Footer showWelcome={false} showLogout={false} compact />
+      </Box>
+    );
+  }
+
+  return (
+    <Box
+      bg="#F8FAFC"
+      style={{
+        height: '100dvh',
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+      }}
+    >
+      {/* Universal Mobile Header */}
+      <Header
+        title="Orbit Tiktok App"
+        showRefresh
+        onRefresh={() => loadSummary(true)}
+        leftAction={
+          <ActionIcon
+            variant="transparent"
+            color="white"
+            onClick={() => setDrawerOpen(true)}
+            aria-label="Open menu"
+          >
+            <IconMenu2 size={20} stroke={2} />
+          </ActionIcon>
+        }
+      />
+
+      <AppDrawer
+        opened={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        items={drawerItems}
+        exitLabel="Exit Tiktok App"
+        onExit={onBack}
+      />
+
+      {/* Main Content */}
+      <ScrollArea flex={1}>
+        {loading ? (
+          <Center py="xl">
+            <Loader size="sm" />
+          </Center>
+        ) : view === 'pack' ? (
+          <Stack gap={0}>
+            {/* Two Big Action Buttons: Left Before Pack, Right After Pack */}
+            <Group
+              grow
+              gap="sm"
+              p="md"
+              style={{ borderBottom: '1px solid #E2E8F0' }}
+            >
+              <Button
+                size="lg"
+                h={88}
+                fz="lg"
+                fw={800}
+                color="green"
+                onClick={() => openCameraMode('before_pack')}
+              >
+                Before Pack
+              </Button>
+              <Button
+                size="lg"
+                h={88}
+                fz="lg"
+                fw={800}
+                color="dark"
+                onClick={() => openCameraMode('after_pack')}
+              >
+                After Pack
+              </Button>
+            </Group>
+
+            {/* Stacked Big Numbers: Top Pending Pack, Bottom Packed (sized for up to 999) */}
+            <Box
+              px="md"
+              py="lg"
+              ta="center"
+              style={{ borderBottom: '1px solid #E2E8F0' }}
+            >
+              <Text size="sm" fw={700} c="dimmed" tt="uppercase" lts={0.8}>
+                Total Pending Pack
+              </Text>
+              <Text
+                fz="clamp(72px, 22vw, 112px)"
+                fw={900}
+                c="orange.7"
+                lh={1}
+                mt={6}
+                style={{ fontVariantNumeric: 'tabular-nums' }}
+              >
+                {totalPendingPack}
+              </Text>
+            </Box>
+
+            <Box
+              px="md"
+              py="lg"
+              ta="center"
+              style={{ borderBottom: '1px solid #E2E8F0' }}
+            >
+              <Text size="sm" fw={700} c="dimmed" tt="uppercase" lts={0.8}>
+                Total Packed
+              </Text>
+              <Text
+                fz="clamp(72px, 22vw, 112px)"
+                fw={900}
+                c="#166534"
+                lh={1}
+                mt={6}
+                style={{ fontVariantNumeric: 'tabular-nums' }}
+              >
+                {totalPacked}
+              </Text>
+            </Box>
+          </Stack>
+        ) : view === 'packed_list' ? (
+          <Stack gap={0}>
+            <ScrollArea
+              type="never"
+              px="sm"
+              py="xs"
+              style={{ borderBottom: '1px solid #E2E8F0' }}
+            >
+              <Group gap="xs" wrap="nowrap">
+                {couriers.map((cName) => (
+                  <Button
+                    key={cName}
+                    size="xs"
+                    variant={selectedCourier === cName ? 'filled' : 'default'}
+                    onClick={() => setSelectedCourier(cName)}
+                    style={{ whiteSpace: 'nowrap' }}
+                  >
+                    {cName}
+                  </Button>
+                ))}
+              </Group>
+            </ScrollArea>
+
+            {filteredPacked.length === 0 ? (
+              <Text size="xs" c="dimmed" ta="center" py="xl">
+                No packed orders awaiting collection.
+              </Text>
+            ) : (
+              filteredPacked.map((ord) => (
+                <Box
+                  key={ord.id}
+                  px="md"
+                  py="sm"
+                  style={{ borderBottom: '1px solid #E2E8F0' }}
+                >
+                  <Group justify="space-between" wrap="nowrap">
+                    <Box miw={0} flex={1}>
+                      <Text size="xs" fw={700} truncate>
+                        {ord.tracking_number || ord.id}
+                      </Text>
+                      <Text size="xs" c="dimmed" truncate>
+                        {ord.shop_name} · {ord.shipping_provider}
+                      </Text>
+                    </Box>
+                    <Group gap="xs" wrap="nowrap" style={{ flexShrink: 0 }}>
+                      <Text size="xs" c="#166534" fw={600}>
+                        {ord.packed_by || 'Packed'}
+                      </Text>
+                      <ActionIcon
+                        variant="transparent"
+                        color="gray"
+                        size="md"
+                        onClick={() => setPhotoOrder(ord)}
+                        aria-label="View pack photos"
+                      >
+                        <AlertCircle size={18} />
+                      </ActionIcon>
+                    </Group>
+                  </Group>
+                </Box>
+              ))
+            )}
+          </Stack>
+        ) : (
+          <Stack gap={0}>
+            {shops.map((s) => (
+              <Box
+                key={s.id}
+                px="md"
+                py="md"
+                style={{ borderBottom: '1px solid #E2E8F0' }}
+              >
+                <Text size="sm" fw={700} c="dark">
+                  {s.name}
+                </Text>
+                <Group gap="lg" mt={6}>
+                  <Text size="xs" c="orange" fw={600}>
+                    Pending: {s.pending}
+                  </Text>
+                  <Text size="xs" c="#166534" fw={600}>
+                    Packed: {s.packed}
+                  </Text>
+                </Group>
+              </Box>
+            ))}
+
+            {/* Check AWB / Order Status */}
+            <Box px="md" py="md" style={{ borderBottom: '1px solid #E2E8F0' }}>
+              <Text size="xs" fw={700} c="dark" tt="uppercase" mb="xs">
+                Check AWB / Order Status
+              </Text>
+              <Group gap="xs" wrap="nowrap">
+                <TextInput
+                  flex={1}
+                  size="md"
+                  placeholder="Last 5 digits or full AWB / Order ID..."
+                  value={awbQuery}
+                  onChange={(e) => setAwbQuery(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') setAwbSubmittedQuery(awbQuery.trim());
+                  }}
+                />
+                <Button
+                  size="md"
+                  color="green"
+                  onClick={() => setAwbSubmittedQuery(awbQuery.trim())}
+                >
+                  Search
+                </Button>
+                <ActionIcon
+                  size={42}
+                  variant="light"
+                  color="dark"
+                  onClick={() => setSummaryScanOpen(true)}
+                  aria-label="Scan AWB barcode"
+                >
+                  <IconQrcode size={20} />
+                </ActionIcon>
+              </Group>
+            </Box>
+
+            {awbSubmittedQuery.trim() && (
+              awbResults.length === 0 ? (
+                <Text size="xs" c="dimmed" ta="center" py="lg">
+                  No orders matching "{awbSubmittedQuery}".
+                </Text>
+              ) : (
+                awbResults.map((ord) => {
+                  const statusInfo =
+                    ord.tab === 'cancel'
+                      ? { label: 'CANCELLED', color: 'red' }
+                      : ord.tab === 'pending'
+                        ? { label: 'Pending Pack', color: 'orange' }
+                        : ord.tab === 'awaiting_collection'
+                          ? { label: 'Packed (Awaiting Collection)', color: '#166534' }
+                          : ord.tab === 'in_transit'
+                            ? { label: 'In Transit', color: 'blue' }
+                            : { label: 'Completed', color: 'teal' };
+
+                  return (
+                    <Box
+                      key={ord.id}
+                      px="md"
+                      py="sm"
+                      style={{ borderBottom: '1px solid #E2E8F0' }}
+                    >
+                      <Group justify="space-between" wrap="nowrap" align="flex-start">
+                        <Box miw={0} flex={1}>
+                          <Text size="xs" fw={700} truncate>
+                            {ord.tracking_number && ord.tracking_number !== 'N/A'
+                              ? ord.tracking_number
+                              : ord.id}
+                          </Text>
+                          <Text size="xs" c="dimmed" truncate>
+                            {ord.shop_name} · {ord.shipping_provider}
+                          </Text>
+                          <Text size="11px" c="dimmed" truncate mt={2}>
+                            {ord.id}
+                          </Text>
+                        </Box>
+                        <Text size="xs" fw={700} c={statusInfo.color} ta="right">
+                          {statusInfo.label}
+                        </Text>
+                      </Group>
+                      {ord.catalog_items.length > 0 && (
+                        <Stack gap={2} mt={6}>
+                          {ord.catalog_items.map((it, idx) => (
+                            <Text key={idx} size="11px" c="dark.6" truncate>
+                              {it.sku} × {it.qty} EA — {it.name}
+                            </Text>
+                          ))}
+                        </Stack>
+                      )}
+                    </Box>
+                  );
+                })
+              )
+            )}
+          </Stack>
+        )}
+      </ScrollArea>
+
+      <Footer showWelcome={false} showLogout={false} compact />
+
+      {/* Full-Screen Always-On Live Camera Modal (Before Pack / After Pack) */}
+      <Modal
+        opened={Boolean(activeMode)}
+        onClose={closeCameraMode}
+        fullScreen
+        withCloseButton={false}
+        padding={0}
+      >
+        {activeMode && (
+          <Stack h="100dvh" gap={0} bg="#000000">
+            {/* Camera Top Bar */}
+            <Group
+              px="md"
+              py="xs"
+              justify="space-between"
+              wrap="nowrap"
+              bg="#0F172A"
+              style={{ flexShrink: 0 }}
+            >
+              <Box miw={0} flex={1}>
+                <Text size="sm" fw={700} c="white">
+                  {activeMode === 'before_pack' ? 'Before Pack' : 'After Pack'}
+                </Text>
+                <Text size="xs" c="#94A3B8" truncate>
+                  {cameraStep === 'snap'
+                    ? activeMode === 'before_pack'
+                      ? 'Step 1: Snap picking goods'
+                      : 'Step 1: Snap sealed parcel'
+                    : 'Step 2: Scan AWB barcode'}
+                </Text>
+              </Box>
+
+              <Group gap="sm" wrap="nowrap">
+                {torchSupported && (
+                  <ActionIcon
+                    variant={torchOn ? 'filled' : 'white'}
+                    color={torchOn ? 'yellow' : 'dark'}
+                    size={44}
+                    radius="md"
+                    onClick={() => void toggleTorch()}
+                    aria-label="Toggle flashlight"
+                  >
+                    {torchOn ? <Flashlight size={22} /> : <FlashlightOff size={22} />}
+                  </ActionIcon>
+                )}
+                <ActionIcon
+                  variant="white"
+                  color="dark"
+                  size={44}
+                  radius="md"
+                  onClick={closeCameraMode}
+                  aria-label="Close camera"
+                >
+                  <IconX size={24} />
+                </ActionIcon>
+              </Group>
+            </Group>
+
+            {/* Live Camera Viewfinder (1:1 Square) */}
+            <Box
+              pos="relative"
+              flex={1}
+              bg="#000"
+              style={{ overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+            >
+              {cameraError ? (
+                <Text size="sm" c="red.4" ta="center" px="lg">
+                  {cameraError}
+                </Text>
+              ) : (
+                <Box
+                  style={{
+                    width: 'min(100vw, 480px)',
+                    maxHeight: '100%',
+                    aspectRatio: '1 / 1',
+                    position: 'relative',
+                    overflow: 'hidden',
+                    backgroundColor: '#000',
+                  }}
+                >
+                  <video
+                    ref={(el) => {
+                      videoRef.current = el;
+                      if (el && streamRef.current && el.srcObject !== streamRef.current) {
+                        el.srcObject = streamRef.current;
+                        void el.play().catch(() => {});
+                      }
+                    }}
+                    autoPlay
+                    playsInline
+                    muted
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      display: 'block',
+                    }}
+                  />
+                </Box>
+              )}
+
+              {/* Snapped Photo Thumbnail + Retake when in Step 2 (Scan) */}
+              {cameraStep === 'scan' && snappedPhoto && (
+                <Group
+                  gap="xs"
+                  p={6}
+                  bg="rgba(15, 23, 42, 0.85)"
+                  style={{
+                    position: 'absolute',
+                    top: 12,
+                    left: 12,
+                    borderRadius: 8,
+                    border: '1px solid rgba(255,255,255,0.2)',
+                  }}
+                >
+                  <Image
+                    src={snappedPhoto}
+                    w={44}
+                    h={44}
+                    radius="xs"
+                    fit="cover"
+                  />
+                  <Button
+                    size="md"
+                    h={44}
+                    px="md"
+                    variant="white"
+                    color="dark"
+                    fw={700}
+                    onClick={resetToSnap}
+                  >
+                    Retake
+                  </Button>
+                </Group>
+              )}
+
+              {/* Scan Reticle when in Step 2 */}
+              {cameraStep === 'scan' && !cameraError && (
+                <Box
+                  style={{
+                    position: 'absolute',
+                    width: '78%',
+                    maxWidth: 320,
+                    height: 110,
+                    border: '2px solid #22C55E',
+                    borderRadius: 10,
+                    boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.35)',
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
+
+              {/* Status Banner Overlay */}
+              {statusBanner && (
+                <Box
+                  px="md"
+                  py="xs"
+                  bg={statusBanner.type === 'ok' ? 'rgba(22, 101, 52, 0.94)' : 'rgba(185, 28, 28, 0.94)'}
+                  style={{
+                    position: 'absolute',
+                    bottom: 12,
+                    left: 12,
+                    right: 12,
+                    borderRadius: 8,
+                  }}
+                >
+                  <Text size="xs" fw={700} c="white" ta="center">
+                    {statusBanner.text}
+                  </Text>
+                </Box>
+              )}
+            </Box>
+
+            {/* Bottom Controls */}
+            <Box p="md" bg="#0F172A" style={{ flexShrink: 0 }}>
+              {cameraStep === 'snap' ? (
+                <Button
+                  fullWidth
+                  size="lg"
+                  h={64}
+                  fz="lg"
+                  fw={800}
+                  color="green"
+                  leftSection={<IconCamera size={24} />}
+                  onClick={snapFromLiveVideo}
+                >
+                  Snap Photo
+                </Button>
+              ) : (
+                <Stack gap="xs">
+                  <Group gap="xs" wrap="nowrap">
+                    <TextInput
+                      flex={1}
+                      size="md"
+                      placeholder="Manual AWB / Order ID..."
+                      value={manualCode}
+                      onChange={(e) => setManualCode(e.currentTarget.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleScannedCode(manualCode);
+                      }}
+                    />
+                    <Button
+                      size="md"
+                      h={48}
+                      px="lg"
+                      fw={800}
+                      color="green"
+                      leftSection={<IconQrcode size={18} />}
+                      onClick={() => void handleScannedCode(manualCode)}
+                      loading={submitting}
+                    >
+                      Go
+                    </Button>
+                  </Group>
+                </Stack>
+              )}
+            </Box>
+
+            <Footer showWelcome={false} showLogout={false} compact variant="dark" />
+          </Stack>
+        )}
+      </Modal>
+
+      {/* Full-Screen Picking Items Verification Modal (Before Pack) */}
+      <Modal
+        opened={Boolean(verifyOrder)}
+        onClose={() => setVerifyOrder(null)}
+        fullScreen
+        withCloseButton={false}
+        padding={0}
+      >
+        {verifyOrder && (
+          <Stack h="100dvh" gap={0}>
+            <Box
+              px="md"
+              py="sm"
+              style={{ borderBottom: '1px solid #E2E8F0', flexShrink: 0 }}
+            >
+              <Text size="sm" fw={700}>
+                Verify Picking Items
+              </Text>
+              <Text size="xs" c="dimmed">
+                {verifyOrder.shop_name} · {verifyOrder.tracking_number || verifyOrder.id}
+              </Text>
+            </Box>
+
+            <ScrollArea flex={1} p="md">
+              <Stack gap="sm">
+                {verifyOrder.catalog_items.map((it, idx) => (
+                  <OrderItemCard
+                    key={`${it.sku}-${idx}`}
+                    sku={it.unmapped ? `UNMAPPED (${it.sku})` : it.sku}
+                    productName={it.name}
+                    imageUrl={it.image_url}
+                    itemMark={toAlphaMark(idx)}
+                    orderedQty={it.qty}
+                    mode="picking"
+                    checked={false}
+                    showCheckbox={false}
+                  />
+                ))}
+
+                <Divider label="Photo Snapped" labelPosition="center" my="xs" />
+
+                {snappedPhoto && (
+                  <Image
+                    src={snappedPhoto}
+                    radius="sm"
+                    fit="cover"
+                    bg="#F8FAFC"
+                    style={{
+                      width: '100%',
+                      maxWidth: 320,
+                      aspectRatio: '1 / 1',
+                      margin: '0 auto',
+                    }}
+                  />
+                )}
+              </Stack>
+            </ScrollArea>
+
+            <Stack
+              p="md"
+              gap="xs"
+              style={{ borderTop: '1px solid #E2E8F0', flexShrink: 0 }}
+            >
+              <Button
+                fullWidth
+                size="lg"
+                h={58}
+                fw={800}
+                color="green"
+                leftSection={<IconCheck size={20} />}
+                loading={submitting}
+                onClick={() => void confirmBeforePack()}
+              >
+                Confirm
+              </Button>
+              <Group grow gap="xs">
+                <Button
+                  size="md"
+                  h={48}
+                  fw={700}
+                  variant="default"
+                  leftSection={<IconCamera size={18} />}
+                  onClick={() => {
+                    setVerifyOrder(null);
+                    resetToSnap();
+                  }}
+                >
+                  Retake Photo
+                </Button>
+                <Button
+                  size="md"
+                  h={48}
+                  fw={700}
+                  variant="light"
+                  color="red"
+                  onClick={() => {
+                    setVerifyOrder(null);
+                    resetToSnap();
+                  }}
+                >
+                  Cancel
+                </Button>
+              </Group>
+            </Stack>
+
+            <Footer showWelcome={false} showLogout={false} compact />
+          </Stack>
+        )}
+      </Modal>
+
+      {/* Quick AWB Scan Modal for Shop Summary */}
+      <Modal
+        opened={summaryScanOpen}
+        onClose={() => setSummaryScanOpen(false)}
+        fullScreen
+        withCloseButton={false}
+        padding={0}
+      >
+        <Stack h="100dvh" gap={0} bg="#000000">
+          <Group
+            px="md"
+            py="xs"
+            justify="space-between"
+            wrap="nowrap"
+            bg="#0F172A"
+            style={{ flexShrink: 0 }}
+          >
+            <Box>
+              <Text size="sm" fw={700} c="white">
+                Scan AWB to Check Status
+              </Text>
+              <Text size="xs" c="#94A3B8">
+                Point camera at barcode
+              </Text>
+            </Box>
+            <ActionIcon
+              variant="white"
+              color="dark"
+              size={44}
+              radius="md"
+              onClick={() => setSummaryScanOpen(false)}
+              aria-label="Close scanner"
+            >
+              <IconX size={24} />
+            </ActionIcon>
+          </Group>
+
+          <Box
+            pos="relative"
+            flex={1}
+            bg="#000"
+            style={{ overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+          >
+            <Box
+              style={{
+                width: 'min(100vw, 480px)',
+                maxHeight: '100%',
+                aspectRatio: '1 / 1',
+                position: 'relative',
+                overflow: 'hidden',
+                backgroundColor: '#000',
+              }}
+            >
+              <video
+                ref={(el) => {
+                  summaryVideoRef.current = el;
+                  if (el && summaryStreamRef.current && el.srcObject !== summaryStreamRef.current) {
+                    el.srcObject = summaryStreamRef.current;
+                    void el.play().catch(() => {});
+                  }
+                }}
+                autoPlay
+                playsInline
+                muted
+                style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+              />
+            </Box>
+            <Box
+              style={{
+                position: 'absolute',
+                width: '78%',
+                maxWidth: 320,
+                height: 110,
+                border: '2px solid #22C55E',
+                borderRadius: 10,
+                boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.35)',
+                pointerEvents: 'none',
+              }}
+            />
+          </Box>
+
+          <Footer showWelcome={false} showLogout={false} compact variant="dark" />
+        </Stack>
+      </Modal>
+
+      {/* Full-Screen CANCELLED ORDER Alert Modal */}
+      <Modal
+        opened={Boolean(cancelledOrder)}
+        onClose={() => setCancelledOrder(null)}
+        fullScreen
+        withCloseButton={false}
+        styles={{
+          content: { backgroundColor: '#991B1B', color: '#FFFFFF' },
+          body: { height: '100dvh', display: 'flex', flexDirection: 'column', justifyContent: 'center' },
+        }}
+      >
+        {cancelledOrder && (
+          <Stack align="center" gap="md" p="lg" ta="center">
+            <IconAlertTriangle size={64} color="#FEF08A" />
+            <Text size="xl" fw={800} c="white">
+              ORDER CANCELLED — DO NOT PACK!
+            </Text>
+            <Text size="sm" c="white">
+              {cancelledOrder.shop_name} · Tracking: {cancelledOrder.tracking_number || cancelledOrder.id}
+            </Text>
+            <Stack gap={4} w="100%" mt="sm">
+              {cancelledOrder.catalog_items.map((it, i) => (
+                <Text key={i} size="xs" c="#FEE2E2" fw={600}>
+                  {it.sku} — {it.name} × {it.qty} EA
+                </Text>
+              ))}
+            </Stack>
+            <Button
+              size="lg"
+              color="white"
+              c="dark"
+              mt="lg"
+              fullWidth
+              onClick={() => {
+                setCancelledOrder(null);
+                resetToSnap();
+              }}
+            >
+              OK, Pull Parcel Aside
+            </Button>
+          </Stack>
+        )}
+      </Modal>
+    </Box>
+  );
+};

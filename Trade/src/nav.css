@@ -1,0 +1,75 @@
+.mantine-NavLink-root {
+  border-radius: var(--mantine-radius-default);
+  padding: 8px 12px;
+  background-color: transparent;
+  transition: color 140ms ease;
+}
+
+.mantine-NavLink-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+.mantine-NavLink-root:hover:not([data-active="true"]) {
+  background-color: transparent;
+  color: var(--mantine-color-hsg-6);
+}
+
+.mantine-NavLink-root[data-active="true"] {
+  background-color: var(--mantine-color-hsg-1);
+  color: var(--mantine-color-hsg-8);
+}
+
+.mantine-NavLink-root[data-active="true"] .mantine-NavLink-label {
+  font-weight: 600;
+}
+
+[data-mantine-color-scheme="dark"] .mantine-NavLink-root:hover:not([data-active="true"]) {
+  background-color: transparent;
+  color: var(--mantine-color-hsg-3);
+}
+
+[data-mantine-color-scheme="dark"] .mantine-NavLink-root[data-active="true"] {
+  background-color: rgba(133, 159, 119, 0.22);
+  color: var(--mantine-color-hsg-1);
+}
+
+.p12-rail-btn {
+  width: 42px;
+  height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--mantine-radius-default);
+  background-color: transparent;
+  color: var(--mantine-color-dimmed);
+  transition: color 140ms ease;
+}
+
+.p12-rail-btn:hover:not([data-active="true"]) {
+  background-color: transparent;
+  color: var(--mantine-color-hsg-6);
+}
+
+.p12-rail-btn[data-active="true"] {
+  background-color: var(--mantine-color-hsg-1);
+  color: var(--mantine-color-hsg-8);
+}
+
+[data-mantine-color-scheme="dark"] .p12-rail-btn:hover:not([data-active="true"]) {
+  background-color: transparent;
+  color: var(--mantine-color-hsg-3);
+}
+
+[data-mantine-color-scheme="dark"] .p12-rail-btn[data-active="true"] {
+  background-color: rgba(133, 159, 119, 0.22);
+  color: var(--mantine-color-hsg-1);
+}
+
+@media (max-width: 47.99em) {
+  .p11-page-shell {
+    border: none !important;
+    border-radius: 0 !important;
+  }
+}
