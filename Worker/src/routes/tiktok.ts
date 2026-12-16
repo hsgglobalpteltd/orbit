@@ -76,9 +76,11 @@ function classifyOrderTab(
     return "in_transit";
   }
   const isPacked =
-    sysStatus === "packed" ||
-    packStatus === "packed" ||
-    Boolean(pack.packed_at);
+    packStatus === "unpacked"
+      ? Boolean(pack.packed_at)
+      : sysStatus === "packed" ||
+        packStatus === "packed" ||
+        Boolean(pack.packed_at);
   if (!isPacked) return "pending";
   return "awaiting_collection";
 }
@@ -1655,6 +1657,11 @@ tiktokRoutes.post("/repack", async (c) => {
   }
 
   const now = Date.now();
+  const prevRaw = safeParseJson<Record<string, unknown>>(matchedRow.raw_data, {});
+  const nextRaw: Record<string, unknown> = {
+    ...prevRaw,
+    system_status: "Pending",
+  };
   const prevPack = safeParseJson<Record<string, unknown>>(matchedRow.pack_data, {});
   const nextPack: Record<string, unknown> = {
     ...(prevPack.sku_overrides ? { sku_overrides: prevPack.sku_overrides } : {}),
@@ -1682,6 +1689,7 @@ tiktokRoutes.post("/repack", async (c) => {
       method: "PATCH",
       filters: { id: ord.id },
       body: {
+        raw_data: JSON.stringify(nextRaw),
         pack_data: JSON.stringify(nextPack),
         logs: JSON.stringify(logs),
         updated_at: now,

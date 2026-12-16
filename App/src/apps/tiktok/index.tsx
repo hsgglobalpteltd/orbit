@@ -129,6 +129,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   // Always-on Live Camera state
   const [activeMode, setActiveMode] = useState<ScanStage | null>(null);
   const [cameraStep, setCameraStep] = useState<CameraStep>('snap');
+  const [cameraTargetList, setCameraTargetList] = useState<'pending' | 'scanned' | null>(null);
   const [cameraError, setCameraError] = useState<string>('');
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
@@ -290,12 +291,14 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     setSnappedPhoto('');
     setManualCode('');
     setStatusBanner(null);
+    setCameraTargetList(null);
     setCameraStep('snap');
     setActiveMode(mode);
   };
 
   const closeCameraMode = () => {
     setActiveMode(null);
+    setCameraTargetList(null);
     snappedPhotoRef.current = '';
     setSnappedPhoto('');
     setManualCode('');
@@ -841,6 +844,33 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     }
   };
 
+  const cameraTargetGroups = useMemo(() => {
+    if (!activeMode || !cameraTargetList) return [] as Array<{ courier: string; items: TiktokOaOrder[] }>;
+    const list = orders.filter((o) => {
+      if (activeMode === 'before_pack') {
+        if (cameraTargetList === 'pending') {
+          return o.tab === 'pending' && !o.before_pack_photo;
+        }
+        return (o.tab === 'pending' || o.tab === 'awaiting_collection') && Boolean(o.before_pack_photo);
+      }
+      if (cameraTargetList === 'pending') {
+        return o.tab === 'pending';
+      }
+      return o.tab === 'awaiting_collection';
+    });
+
+    const grouped = new Map<string, TiktokOaOrder[]>();
+    for (const o of list) {
+      const courier = o.shipping_provider || 'Other';
+      const arr = grouped.get(courier);
+      if (arr) arr.push(o);
+      else grouped.set(courier, [o]);
+    }
+    return Array.from(grouped.entries())
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([courier, items]) => ({ courier, items }));
+  }, [activeMode, cameraTargetList, orders]);
+
   const filteredPacked = useMemo(() => {
     const q = packedSearch.trim().toUpperCase();
     return packedOrders.filter((o) => {
@@ -1372,7 +1402,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         padding={0}
       >
         {activeMode && (
-          <Stack h="100dvh" gap={0} bg="#000000">
+          <Stack h="100dvh" gap={0} bg="#000000" pos="relative">
             {/* Camera Top Bar */}
             <Group
               px="md"
@@ -1420,6 +1450,122 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 </ActionIcon>
               </Group>
             </Group>
+
+            {/* Target List Trigger Bar under Header */}
+            <Group
+              px="md"
+              pb="xs"
+              pt={2}
+              gap="xs"
+              grow
+              bg="#0F172A"
+              style={{ flexShrink: 0, borderBottom: '1px solid #1E293B' }}
+            >
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                bg="#1E293B"
+                c="white"
+                leftSection={<IconListCheck size={15} />}
+                onClick={() => setCameraTargetList('pending')}
+                style={{ border: '1px solid #334155' }}
+              >
+                Pending
+              </Button>
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                bg="#1E293B"
+                c="white"
+                leftSection={<IconCheck size={15} />}
+                onClick={() => setCameraTargetList('scanned')}
+                style={{ border: '1px solid #334155' }}
+              >
+                Scanned
+              </Button>
+            </Group>
+
+            {/* Pending / Scanned Targets Overlay */}
+            {cameraTargetList && (
+              <Stack
+                gap={0}
+                bg="#0B1120"
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  zIndex: 30,
+                }}
+              >
+                <Group
+                  px="md"
+                  py="sm"
+                  justify="space-between"
+                  align="center"
+                  style={{ borderBottom: '1px solid #1E293B', flexShrink: 0 }}
+                >
+                  <Text size="md" fw={700} c="white">
+                    {cameraTargetList === 'pending' ? 'Pending Targets' : 'Scanned Targets'}
+                  </Text>
+                  <ActionIcon
+                    variant="subtle"
+                    color="gray"
+                    c="white"
+                    size={36}
+                    onClick={() => setCameraTargetList(null)}
+                    aria-label="Close target list"
+                  >
+                    <IconX size={20} />
+                  </ActionIcon>
+                </Group>
+
+                <ScrollArea flex={1}>
+                  {cameraTargetGroups.length === 0 ? (
+                    <Center py="xl">
+                      <Text size="sm" c="#94A3B8">
+                        {cameraTargetList === 'pending' ? 'No pending orders' : 'No scanned orders'}
+                      </Text>
+                    </Center>
+                  ) : (
+                    <Stack gap={0}>
+                      {cameraTargetGroups.map((grp) => (
+                        <Box key={grp.courier}>
+                          <Box
+                            px="md"
+                            py={8}
+                            bg="#131C2E"
+                            style={{
+                              borderLeft: `3px solid ${cameraTargetList === 'pending' ? '#F97316' : '#22C55E'}`,
+                              borderBottom: '1px solid #1E293B',
+                            }}
+                          >
+                            <Text size="xs" fw={700} c="white">
+                              {grp.courier}
+                            </Text>
+                          </Box>
+                          {grp.items.map((ord) => (
+                            <Box
+                              key={ord.id}
+                              px="md"
+                              py="xs"
+                              style={{ borderBottom: '1px solid #1E293B' }}
+                            >
+                              <Text size="sm" fw={700} ff="monospace" c="white">
+                                {ord.tracking_number || ord.id}
+                              </Text>
+                              <Text size="xs" c="#94A3B8">
+                                ID: {ord.id}
+                              </Text>
+                            </Box>
+                          ))}
+                        </Box>
+                      ))}
+                    </Stack>
+                  )}
+                </ScrollArea>
+              </Stack>
+            )}
 
             {/* Live Camera Viewfinder (1:1 Square) */}
             <Box
