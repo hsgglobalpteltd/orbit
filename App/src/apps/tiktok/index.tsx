@@ -201,6 +201,10 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [verifyOrder, setVerifyOrder] = useState<TiktokOaOrder | null>(null);
   const [beforePackOrder, setBeforePackOrder] = useState<TiktokOaOrder | null>(null);
   const [cancelledOrder, setCancelledOrder] = useState<TiktokOaOrder | null>(null);
+  const [missingBeforePackGate, setMissingBeforePackGate] = useState<{
+    order: TiktokOaOrder;
+    photo: string;
+  } | null>(null);
   const [photoOrder, setPhotoOrder] = useState<TiktokOaOrder | null>(null);
   const [repackOrder, setRepackOrder] = useState<TiktokOaOrder | null>(null);
   const [repackReason, setRepackReason] = useState('');
@@ -280,10 +284,10 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   }, [turnOffTorch]);
 
   useEffect(() => {
-    if (cameraTargetList || verifyOrder || cancelledOrder) {
+    if (cameraTargetList || verifyOrder || cancelledOrder || missingBeforePackGate) {
       turnOffTorch();
     }
-  }, [cameraTargetList, verifyOrder, cancelledOrder, turnOffTorch]);
+  }, [cameraTargetList, verifyOrder, cancelledOrder, missingBeforePackGate, turnOffTorch]);
 
   useEffect(() => {
     const handleHide = () => {
@@ -388,6 +392,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     setCameraTargetList(null);
     setVerifyOrder(null);
     setBeforePackOrder(null);
+    setMissingBeforePackGate(null);
     setCameraStep(mode === 'before_pack' ? 'scan' : 'snap');
     setActiveMode(mode);
   };
@@ -397,6 +402,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     setCameraTargetList(null);
     setVerifyOrder(null);
     setBeforePackOrder(null);
+    setMissingBeforePackGate(null);
     snappedPhotoRef.current = '';
     setSnappedPhoto('');
     setManualCode('');
@@ -528,7 +534,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   };
 
   const submitAfterPack = useCallback(
-    async (ord: TiktokOaOrder, photo: string) => {
+    async (ord: TiktokOaOrder, photo: string, forceWithoutBeforePack = false) => {
       setSubmitting(true);
       try {
         const res = await fetch(`${WORKER_URL}/api/tiktok/pack`, {
@@ -539,6 +545,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             stage: 'after_pack',
             operator: currentUser?.name || 'Staff',
             photo_base64: photo,
+            ...(forceWithoutBeforePack ? { force_without_before_pack: true } : {}),
           }),
         });
         const json = (await res.json().catch(() => ({}))) as {
@@ -547,6 +554,17 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           packed_by?: string;
         };
         if (!res.ok) {
+          if (json.error === 'BEFORE_PACK_REQUIRED') {
+            playBeep(false);
+            navigator.vibrate?.([120, 60, 120]);
+            showToast(
+              'Before Pack not recorded yet — please do Before Pack first!',
+              'warning',
+              4000
+            );
+            setMissingBeforePackGate({ order: ord, photo });
+            return;
+          }
           if (json.error === 'ORDER_CANCELLED') {
             playBeep(false);
             setCancelledOrder(ord);
@@ -670,6 +688,22 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         return;
       }
 
+      if (!matched.before_pack_photo) {
+        playBeep(false);
+        navigator.vibrate?.([120, 60, 120]);
+        showToast(
+          'Before Pack not recorded yet — please do Before Pack first!',
+          'warning',
+          4000
+        );
+        setStatusBanner({
+          type: 'error',
+          text: 'Before Pack not recorded yet — please do Before Pack first!',
+        });
+        setMissingBeforePackGate({ order: matched, photo });
+        return;
+      }
+
       await submitAfterPack(matched, photo);
     },
     [activeMode, orderLookup, showToast, snappedPhoto, submitAfterPack]
@@ -677,7 +711,15 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
 
   // Continuous AWB Barcode Scanner while in cameraStep === 'scan'
   useEffect(() => {
-    if (!activeMode || cameraStep !== 'scan' || verifyOrder || cancelledOrder || submitting || cameraTargetList) {
+    if (
+      !activeMode ||
+      cameraStep !== 'scan' ||
+      verifyOrder ||
+      cancelledOrder ||
+      missingBeforePackGate ||
+      submitting ||
+      cameraTargetList
+    ) {
       return;
     }
 
@@ -714,7 +756,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       stopped = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [activeMode, cameraStep, verifyOrder, cancelledOrder, submitting, handleScannedCode]);
+  }, [activeMode, cameraStep, verifyOrder, cancelledOrder, missingBeforePackGate, cameraTargetList, submitting, handleScannedCode]);
 
   // Continuous AWB Barcode Scanner effect ends above; Before Pack submits directly via submitBeforePack.
 
@@ -1506,14 +1548,14 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               py="xs"
               justify="space-between"
               wrap="nowrap"
-              bg="#0F172A"
+              bg="#1C2818"
               style={{ flexShrink: 0 }}
             >
               <Box miw={0} flex={1}>
                 <Text size="sm" fw={700} c="white">
                   {activeMode === 'before_pack' ? 'Before Pack' : 'After Pack'}
                 </Text>
-                <Text size="xs" c="#94A3B8" truncate>
+                <Text size="xs" c="#A3B899" truncate>
                   {activeMode === 'before_pack'
                     ? cameraStep === 'scan'
                       ? 'Step 1: Scan AWB barcode'
@@ -1524,13 +1566,12 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 </Text>
               </Box>
 
-              <Group gap="sm" wrap="nowrap">
+              <Group gap="xs" wrap="nowrap">
                 {torchSupported && (
                   <ActionIcon
-                    variant={torchOn ? 'filled' : 'white'}
-                    color={torchOn ? 'yellow' : 'dark'}
+                    variant="transparent"
+                    c={torchOn ? 'yellow.4' : 'white'}
                     size={44}
-                    radius="md"
                     onClick={() => void toggleTorch()}
                     aria-label="Toggle flashlight"
                   >
@@ -1538,10 +1579,9 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   </ActionIcon>
                 )}
                 <ActionIcon
-                  variant="white"
-                  color="dark"
+                  variant="transparent"
+                  c="white"
                   size={44}
-                  radius="md"
                   onClick={closeCameraMode}
                   aria-label="Close camera"
                 >
@@ -1557,18 +1597,18 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               pt={2}
               gap="xs"
               grow
-              bg="#0F172A"
-              style={{ flexShrink: 0, borderBottom: '1px solid #1E293B' }}
+              bg="#1C2818"
+              style={{ flexShrink: 0, borderBottom: '1px solid #2D3F27' }}
             >
               <Button
                 size="xs"
                 variant="subtle"
                 color="gray"
-                bg="#1E293B"
+                bg="#253520"
                 c="white"
                 leftSection={<IconListCheck size={15} />}
                 onClick={() => setCameraTargetList('pending')}
-                style={{ border: '1px solid #334155' }}
+                style={{ border: '1px solid #354B2E' }}
               >
                 Pending
               </Button>
@@ -1576,11 +1616,11 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 size="xs"
                 variant="subtle"
                 color="gray"
-                bg="#1E293B"
+                bg="#253520"
                 c="white"
                 leftSection={<IconCheck size={15} />}
                 onClick={() => setCameraTargetList('scanned')}
-                style={{ border: '1px solid #334155' }}
+                style={{ border: '1px solid #354B2E' }}
               >
                 Scanned
               </Button>
@@ -1590,7 +1630,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             {cameraTargetList && (
               <Stack
                 gap={0}
-                bg="#0B1120"
+                bg="#141D11"
                 style={{
                   position: 'absolute',
                   inset: 0,
@@ -1602,14 +1642,14 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   py="sm"
                   justify="space-between"
                   align="center"
-                  style={{ borderBottom: '1px solid #1E293B', flexShrink: 0 }}
+                  bg="#1C2818"
+                  style={{ borderBottom: '1px solid #2D3F27', flexShrink: 0 }}
                 >
                   <Text size="md" fw={700} c="white">
                     {cameraTargetList === 'pending' ? 'Pending Targets' : 'Scanned Targets'}
                   </Text>
                   <ActionIcon
-                    variant="subtle"
-                    color="gray"
+                    variant="transparent"
                     c="white"
                     size={36}
                     onClick={() => setCameraTargetList(null)}
@@ -1622,7 +1662,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 <ScrollArea flex={1}>
                   {cameraTargetGroups.length === 0 ? (
                     <Center py="xl">
-                      <Text size="sm" c="#94A3B8">
+                      <Text size="sm" c="#A3B899">
                         {cameraTargetList === 'pending' ? 'No pending orders' : 'No scanned orders'}
                       </Text>
                     </Center>
@@ -1633,10 +1673,10 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                           <Box
                             px="md"
                             py={8}
-                            bg="#131C2E"
+                            bg="#1C2818"
                             style={{
                               borderLeft: `3px solid ${cameraTargetList === 'pending' ? '#F97316' : '#22C55E'}`,
-                              borderBottom: '1px solid #1E293B',
+                              borderBottom: '1px solid #2D3F27',
                             }}
                           >
                             <Text size="xs" fw={700} c="white">
@@ -1652,13 +1692,13 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                               align="center"
                               wrap="nowrap"
                               gap="sm"
-                              style={{ borderBottom: '1px solid #1E293B' }}
+                              style={{ borderBottom: '1px solid #243220' }}
                             >
                               <Box miw={0} flex={1}>
                                 <Text size="sm" fw={700} ff="monospace" c="white" truncate>
                                   {ord.tracking_number || ord.id}
                                 </Text>
-                                <Text size="xs" c="#94A3B8" truncate>
+                                <Text size="xs" c="#A3B899" truncate>
                                   ID: {ord.id}
                                 </Text>
                               </Box>
@@ -1801,7 +1841,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             </Box>
 
             {/* Bottom Controls */}
-            <Box p="md" bg="#0F172A" style={{ flexShrink: 0 }}>
+            <Box p="md" bg="#1C2818" style={{ flexShrink: 0 }}>
               {cameraStep === 'snap' ? (
                 <Stack gap="xs">
                   {activeMode === 'before_pack' && beforePackOrder && (
@@ -1963,22 +2003,21 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             py="xs"
             justify="space-between"
             wrap="nowrap"
-            bg="#0F172A"
+            bg="#1C2818"
             style={{ flexShrink: 0 }}
           >
             <Box>
               <Text size="sm" fw={700} c="white">
                 Scan AWB to Check Status
               </Text>
-              <Text size="xs" c="#94A3B8">
+              <Text size="xs" c="#A3B899">
                 Point camera at barcode
               </Text>
             </Box>
             <ActionIcon
-              variant="white"
-              color="dark"
+              variant="transparent"
+              c="white"
               size={44}
-              radius="md"
               onClick={() => setSummaryScanOpen(false)}
               aria-label="Close scanner"
             >
@@ -2049,18 +2088,19 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           <Stack align="center" gap="md" p="lg" ta="center">
             <IconAlertTriangle size={64} color="#FEF08A" />
             <Text size="xl" fw={800} c="white">
-              ORDER CANCELLED — DO NOT PACK!
+              ORDER CANCELED
             </Text>
-            <Text size="sm" c="white">
-              {cancelledOrder.shop_name} · Tracking: {cancelledOrder.tracking_number || cancelledOrder.id}
+            <Text size="lg" fw={800} c="white">
+              DO NOT PACK!
             </Text>
-            <Stack gap={4} w="100%" mt="sm">
-              {cancelledOrder.catalog_items.map((it, i) => (
-                <Text key={i} size="xs" c="#FEE2E2" fw={600}>
-                  {it.sku} — {it.name} × {it.qty}
-                </Text>
-              ))}
-            </Stack>
+            <Text size="md" fw={600} c="white" mt="xs">
+              {cancelledOrder.shop_name}
+            </Text>
+            {cancelledOrder.tracking_number && cancelledOrder.tracking_number !== 'N/A' && (
+              <Text size="md" fw={700} ff="monospace" c="#FEF08A">
+                {cancelledOrder.tracking_number}
+              </Text>
+            )}
             <Button
               size="lg"
               color="white"
@@ -2069,11 +2109,80 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               fullWidth
               onClick={() => {
                 setCancelledOrder(null);
-                resetToSnap();
+                setManualCode('');
+                setBeforePackOrder(null);
+                if (activeMode === 'before_pack') {
+                  setCameraStep('scan');
+                } else {
+                  resetToSnap();
+                }
               }}
             >
-              OK, Pull Parcel Aside
+              OK, Put AWB Aside
             </Button>
+          </Stack>
+        )}
+      </Modal>
+
+      {/* Full-Screen Warning Gate: Missing Before Pack */}
+      <Modal
+        opened={Boolean(missingBeforePackGate)}
+        onClose={() => setMissingBeforePackGate(null)}
+        fullScreen
+        withCloseButton={false}
+        styles={{
+          content: { backgroundColor: '#C2410C', color: '#FFFFFF' },
+          body: { height: '100dvh', display: 'flex', flexDirection: 'column', justifyContent: 'center' },
+        }}
+      >
+        {missingBeforePackGate && (
+          <Stack align="center" gap="md" p="lg" ta="center">
+            <IconAlertTriangle size={64} color="#FEF08A" />
+            <Text size="xl" fw={800} c="white">
+              Before Pack Not Recorded
+            </Text>
+            <Text size="sm" fw={700} c="white">
+              {missingBeforePackGate.order.shop_name} ·{' '}
+              {missingBeforePackGate.order.tracking_number &&
+              missingBeforePackGate.order.tracking_number !== 'N/A'
+                ? missingBeforePackGate.order.tracking_number
+                : missingBeforePackGate.order.id}
+            </Text>
+            <Text size="sm" c="#FFEDD5">
+              Before Pack has not been submitted for this order. Packing without Before Pack means
+              there is no picking proof photo.
+            </Text>
+            <Stack w="100%" gap="sm" mt="md">
+              <Button
+                size="lg"
+                color="white"
+                c="dark"
+                fullWidth
+                fw={800}
+                onClick={() => {
+                  setMissingBeforePackGate(null);
+                  resetToSnap();
+                }}
+              >
+                Cancel (Do Before Pack First)
+              </Button>
+              <Button
+                size="md"
+                variant="outline"
+                color="white"
+                c="white"
+                fullWidth
+                fw={700}
+                loading={submitting}
+                onClick={() => {
+                  const gate = missingBeforePackGate;
+                  setMissingBeforePackGate(null);
+                  void submitAfterPack(gate.order, gate.photo, true);
+                }}
+              >
+                I understand the effect, continue anyway
+              </Button>
+            </Stack>
           </Stack>
         )}
       </Modal>

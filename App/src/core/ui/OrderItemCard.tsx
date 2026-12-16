@@ -154,12 +154,31 @@ export const OrderItemCard: React.FC<OrderItemCardProps> = ({
                   tabIndex={-1}
                 />
               )}
-              <Stack gap={0} align="flex-end" miw={62} style={{ whiteSpace: 'nowrap' }}>
-                <Text size="xs" fw={700} c="dark" style={{ whiteSpace: 'nowrap' }}>
-                  {orderedQty}
-                </Text>
+              <Stack gap={2} align="center" style={{ flexShrink: 0 }}>
+                <Box
+                  w={48}
+                  h={32}
+                  bg="#F8FAFC"
+                  style={{
+                    border: '1px solid #CBD5E1',
+                    borderRadius: 6,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text
+                    size="sm"
+                    fw={700}
+                    c="dark"
+                    ta="center"
+                    style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
+                  >
+                    {orderedQty}
+                  </Text>
+                </Box>
                 {ctnText && (
-                  <Text size="11px" c="dimmed" style={{ whiteSpace: 'nowrap' }}>
+                  <Text size="11px" c="dimmed" ta="center" style={{ whiteSpace: 'nowrap' }}>
                     {ctnText}
                   </Text>
                 )}

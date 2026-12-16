@@ -619,11 +619,120 @@ async function pushPackToIb(
       },
       body: JSON.stringify(patchBody),
     });
+
+    // Also keep iB's Tiktok_Pending checklist in sync for Project 3
+    const ibPendingBody: Record<string, string | null> = {};
+    if (nextStatus === "Packed") {
+      ibPendingBody.batch_id_packed = `ORBIT_${now}`;
+    } else if (nextStatus === "Unpacked") {
+      ibPendingBody.batch_id_packed = null;
+      ibPendingBody.batch_id_packing = null;
+    } else if (Number(nextPack.before_pack_at || 0) > 0) {
+      ibPendingBody.batch_id_packing = `ORBIT_${now}`;
+    } else if (Number(nextPack.last_before_pack_redo_at || 0) > 0 && !nextPack.before_pack_at) {
+      ibPendingBody.batch_id_packing = null;
+    }
+
+    if (Object.keys(ibPendingBody).length > 0) {
+      await fetch(
+        `${IB_SUPABASE_URL}/rest/v1/Tiktok_Pending?order_id=eq.${encodeURIComponent(orderId)}`,
+        {
+          method: "PATCH",
+          headers: {
+            apikey: ibKey,
+            Authorization: `Bearer ${ibKey}`,
+            "Content-Type": "application/json",
+            Prefer: "return=minimal",
+          },
+          body: JSON.stringify(ibPendingBody),
+        }
+      ).catch(() => {});
+    }
+
     return patchRes.ok;
   } catch (err) {
     console.warn("pushPackToIb failed:", err);
     return false;
   }
+}
+
+async function reconcileIbPendingFromOrbit(env: AppEnv["Bindings"]) {
+  const ibKey = env.IB_SUPABASE_KEY || "";
+  if (!ibKey) return { checked: 0, updated: 0 };
+
+  const pendingRes = await fetch(
+    `${IB_SUPABASE_URL}/rest/v1/Tiktok_Pending?select=order_id,tracking_number,batch_id_packing,batch_id_packed`,
+    {
+      headers: {
+        apikey: ibKey,
+        Authorization: `Bearer ${ibKey}`,
+      },
+    }
+  );
+  if (!pendingRes.ok) {
+    throw new Error(`Failed to fetch iB Tiktok_Pending (HTTP ${pendingRes.status})`);
+  }
+  const ibPendingRows = (await pendingRes.json().catch(() => [])) as Array<{
+    order_id: string;
+    tracking_number?: string;
+    batch_id_packing?: string | null;
+    batch_id_packed?: string | null;
+  }>;
+  if (!Array.isArray(ibPendingRows) || ibPendingRows.length === 0) {
+    return { checked: 0, updated: 0 };
+  }
+
+  const ids = ibPendingRows.map((r) => String(r.order_id));
+  const orbitRows =
+    (await supabaseQuery<TiktokOrderRow[]>(env, "tiktok_orders", {
+      select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
+      filters: { id: `in.(${ids.map((x) => `"${x}"`).join(",")})` },
+    })) || [];
+  const orbitMap = new Map(orbitRows.map((r) => [r.id, normalizeOrder(r)]));
+
+  let updated = 0;
+  for (const ibRow of ibPendingRows) {
+    const oid = String(ibRow.order_id);
+    const ord = orbitMap.get(oid);
+    if (!ord) continue;
+
+    const patchBody: Record<string, string | null> = {};
+    if (ord.tab === "awaiting_collection") {
+      if (!ibRow.batch_id_packed) {
+        patchBody.batch_id_packed = `ORBIT_${ord.packed_at || Date.now()}`;
+      }
+    } else if (ord.tab === "pending") {
+      if (ord.before_pack_photo) {
+        if (!ibRow.batch_id_packing) {
+          patchBody.batch_id_packing = `ORBIT_${Date.now()}`;
+        }
+      } else if (ibRow.batch_id_packing) {
+        patchBody.batch_id_packing = null;
+      }
+      if (ibRow.batch_id_packed) {
+        patchBody.batch_id_packed = null;
+      }
+    }
+
+    if (Object.keys(patchBody).length > 0) {
+      const pRes = await fetch(
+        `${IB_SUPABASE_URL}/rest/v1/Tiktok_Pending?order_id=eq.${encodeURIComponent(oid)}`,
+        {
+          method: "PATCH",
+          headers: {
+            apikey: ibKey,
+            Authorization: `Bearer ${ibKey}`,
+            "Content-Type": "application/json",
+            Prefer: "return=minimal",
+          },
+          body: JSON.stringify(patchBody),
+        }
+      );
+      if (pRes.ok) updated++;
+    }
+  }
+
+  return { checked: ibPendingRows.length, updated };
 }
 
 export async function syncTiktokFromIb(
@@ -798,6 +907,10 @@ export async function syncTiktokFromIb(
       message: `Updating Orbit Saas (${savedSoFar}/${total})...`,
     });
   }
+
+  await reconcileIbPendingFromOrbit(env).catch((err) => {
+    console.warn("reconcileIbPendingFromOrbit failed:", err);
+  });
 
   await invalidateTableCache(env, "tiktok_orders_recent");
   await invalidateTableCache(env, "tiktok_sku_mappings");
@@ -1472,6 +1585,7 @@ tiktokRoutes.post("/pack", async (c) => {
   const stage = body.stage === "before_pack" ? "before_pack" : "after_pack";
   const operator = String(body.operator || "Staff").trim() || "Staff";
   const photoBase64 = typeof body.photo_base64 === "string" ? body.photo_base64.trim() : "";
+  const forceWithoutBeforePack = Boolean(body.force_without_before_pack);
 
   if (!code) {
     return c.json({ error: "Tracking number or Order ID is required." }, 400);
@@ -1542,6 +1656,21 @@ tiktokRoutes.post("/pack", async (c) => {
     );
   }
 
+  const prevPack = safeParseJson<Record<string, unknown>>(matchedRow.pack_data, {});
+  const hasBeforePack = Boolean(
+    prevPack.before_pack_at || prevPack.before_pack_photo || ord.before_pack_photo
+  );
+  if (stage === "after_pack" && !hasBeforePack && !forceWithoutBeforePack) {
+    return c.json(
+      {
+        error: "BEFORE_PACK_REQUIRED",
+        message: "Before Pack not recorded yet — please do Before Pack first!",
+        order: ord,
+      },
+      409
+    );
+  }
+
   const now = Date.now();
   let photoUrl = "";
   if (photoBase64) {
@@ -1561,7 +1690,6 @@ tiktokRoutes.post("/pack", async (c) => {
     }
   }
 
-  const prevPack = safeParseJson<Record<string, unknown>>(matchedRow.pack_data, {});
   const nextPack =
     stage === "before_pack"
       ? {
@@ -1576,13 +1704,24 @@ tiktokRoutes.post("/pack", async (c) => {
           packed_by: operator,
           packed_at: now,
           ...(photoUrl ? { proof_photo: photoUrl } : {}),
+          ...(!hasBeforePack && forceWithoutBeforePack
+            ? { packed_without_before_pack: true }
+            : {}),
         };
 
   const logs = safeParseJson<Array<Record<string, unknown>>>(matchedRow.logs, []);
   logs.push({
-    action: stage === "before_pack" ? "Picking Items Verified" : "Parcel Packed",
+    action:
+      stage === "before_pack"
+        ? "Picking Items Verified"
+        : !hasBeforePack && forceWithoutBeforePack
+          ? "Parcel Packed (Without Before Pack)"
+          : "Parcel Packed",
     actionBy: operator,
-    remark: `Scanned via Orbit App (${ord.tracking_number || ord.id})`,
+    remark:
+      stage === "after_pack" && !hasBeforePack && forceWithoutBeforePack
+        ? `User acknowledged missing Before Pack and continued (${ord.tracking_number || ord.id})`
+        : `Scanned via Orbit App (${ord.tracking_number || ord.id})`,
     timestamp: now,
     ...(photoUrl ? { photoUrl } : {}),
   });
@@ -1844,6 +1983,12 @@ tiktokRoutes.post("/redo-before-pack", async (c) => {
     ib_synced: ibSynced,
     order: updated ? normalizeOrder(updated) : ord,
   });
+});
+
+// POST /api/tiktok/reconcile-ib-pending
+tiktokRoutes.post("/reconcile-ib-pending", async (c) => {
+  const result = await reconcileIbPendingFromOrbit(c.env);
+  return c.json({ ok: true, ...result });
 });
 
 // GET /api/tiktok/proof/:filename

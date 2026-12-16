@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { RichTextEditor } from "@mantine/tiptap";
+import { useEditor } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import Underline from "@tiptap/extension-underline";
+import TextAlign from "@tiptap/extension-text-align";
+import { TableKit } from "@tiptap/extension-table";
 import {
   IconCheck,
   IconDeviceFloppy,
@@ -10,7 +16,6 @@ import {
 import {
   Box,
   Button,
-  Divider,
   FileButton,
   Group,
   Modal,
@@ -98,7 +103,21 @@ export function LetterheadPage() {
   const [saveDescription, setSaveDescription] = useState("");
   const [savingDoc, setSavingDoc] = useState(false);
 
-  const editorRef = useRef<HTMLDivElement | null>(null);
+  const editor = useEditor({
+    extensions: [
+      StarterKit,
+      Underline,
+      TextAlign.configure({ types: ["heading", "paragraph"] }),
+      TableKit.configure({
+        table: { resizable: true },
+      }),
+    ],
+    content: draft.htmlContent,
+    onUpdate: ({ editor: ed }) => {
+      const html = ed.getHTML();
+      setDraft((prev) => ({ ...prev, htmlContent: html }));
+    },
+  });
 
   const nextNumberQuery = useQuery({
     queryKey: ["letterhead", "next-number"],
@@ -113,24 +132,6 @@ export function LetterheadPage() {
     }
   }, [draft]);
 
-  useEffect(() => {
-    if (editorRef.current && editorRef.current.innerHTML !== draft.htmlContent) {
-      editorRef.current.innerHTML = draft.htmlContent;
-    }
-  }, [draft.htmlContent]);
-
-  const syncEditorHtml = () => {
-    if (!editorRef.current) return;
-    const html = editorRef.current.innerHTML;
-    setDraft((prev) => ({ ...prev, htmlContent: html }));
-  };
-
-  const applyFormat = (command: string, value?: string) => {
-    editorRef.current?.focus();
-    document.execCommand(command, false, value);
-    syncEditorHtml();
-  };
-
   const handleFileUpload = async (file: File | null) => {
     if (!file) return;
     setImporting(true);
@@ -143,9 +144,7 @@ export function LetterheadPage() {
         sourceFileName: file.name,
         subject: prev.subject || baseName,
       }));
-      if (editorRef.current) {
-        editorRef.current.innerHTML = html;
-      }
+      editor?.commands.setContent(html);
       notifications.show({
         color: "green",
         title: "Document Imported",
@@ -187,9 +186,7 @@ export function LetterheadPage() {
   const handleClear = () => {
     const fresh = createEmptyDraft();
     setDraft(fresh);
-    if (editorRef.current) {
-      editorRef.current.innerHTML = fresh.htmlContent;
-    }
+    editor?.commands.setContent(fresh.htmlContent);
     try {
       localStorage.removeItem(DRAFT_STORAGE_KEY);
     } catch {
@@ -365,7 +362,7 @@ export function LetterheadPage() {
           wrap="nowrap"
           style={{ overflow: "hidden" }}
         >
-          {/* Left: Editable Document Content Editor */}
+          {/* Left: Mantine RichTextEditor (Tiptap + Table Support) */}
           <Stack
             flex={1}
             miw={0}
@@ -376,118 +373,119 @@ export function LetterheadPage() {
               overflow: "hidden",
             }}
           >
-            <Group
-              px="sm"
-              py={8}
-              gap={6}
-              wrap="wrap"
+            <RichTextEditor
+              editor={editor}
               style={{
-                borderBottom: "1px solid var(--mantine-color-default-border)",
-                backgroundColor: "var(--mantine-color-default)",
+                display: "flex",
+                flexDirection: "column",
+                flex: 1,
+                minHeight: 0,
+                border: "none",
+                borderRadius: 0,
               }}
             >
-              <Button size="compact-xs" variant="default" onClick={() => applyFormat("bold")}>
-                Bold
-              </Button>
-              <Button size="compact-xs" variant="default" onClick={() => applyFormat("italic")}>
-                Italic
-              </Button>
-              <Button size="compact-xs" variant="default" onClick={() => applyFormat("underline")}>
-                Underline
-              </Button>
-              <Divider orientation="vertical" />
-              <Button
-                size="compact-xs"
-                variant="default"
-                onClick={() => applyFormat("formatBlock", "H1")}
-              >
-                H1
-              </Button>
-              <Button
-                size="compact-xs"
-                variant="default"
-                onClick={() => applyFormat("formatBlock", "H2")}
-              >
-                H2
-              </Button>
-              <Button
-                size="compact-xs"
-                variant="default"
-                onClick={() => applyFormat("formatBlock", "P")}
-              >
-                Body
-              </Button>
-              <Divider orientation="vertical" />
-              <Button
-                size="compact-xs"
-                variant="default"
-                onClick={() => applyFormat("insertUnorderedList")}
-              >
-                Bullet List
-              </Button>
-              <Button
-                size="compact-xs"
-                variant="default"
-                onClick={() => applyFormat("insertOrderedList")}
-              >
-                Number List
-              </Button>
-              <Divider orientation="vertical" />
-              <Button
-                size="compact-xs"
-                variant="default"
-                onClick={() => applyFormat("justifyLeft")}
-              >
-                Left
-              </Button>
-              <Button
-                size="compact-xs"
-                variant="default"
-                onClick={() => applyFormat("justifyCenter")}
-              >
-                Center
-              </Button>
-              <Button
-                size="compact-xs"
-                variant="default"
-                onClick={() => applyFormat("justifyRight")}
-              >
-                Right
-              </Button>
-              <Button
-                size="compact-xs"
-                variant="default"
-                onClick={() => applyFormat("removeFormat")}
-              >
-                Clear Format
-              </Button>
-              {draft.sourceFileName && (
-                <Text size="xs" c="dimmed" ml="auto">
-                  Source: {draft.sourceFileName}
-                </Text>
-              )}
-            </Group>
+              <RichTextEditor.Toolbar sticky stickyOffset={0}>
+                <RichTextEditor.ControlsGroup>
+                  <RichTextEditor.Bold />
+                  <RichTextEditor.Italic />
+                  <RichTextEditor.Underline />
+                  <RichTextEditor.Strikethrough />
+                  <RichTextEditor.ClearFormatting />
+                </RichTextEditor.ControlsGroup>
 
-            <ScrollArea flex={1} p="md">
-              <Box
-                ref={editorRef}
-                contentEditable
-                suppressContentEditableWarning
-                onInput={syncEditorHtml}
-                p="lg"
-                maw={794}
-                mx="auto"
-                mih={520}
-                style={{
-                  border: "1px solid var(--mantine-color-default-border)",
-                  borderRadius: "var(--mantine-radius-sm)",
-                  backgroundColor: "var(--mantine-color-body)",
-                  outline: "none",
-                  lineHeight: 1.6,
-                  fontSize: "14px",
-                }}
-              />
-            </ScrollArea>
+                <RichTextEditor.ControlsGroup>
+                  <RichTextEditor.H1 />
+                  <RichTextEditor.H2 />
+                  <RichTextEditor.H3 />
+                </RichTextEditor.ControlsGroup>
+
+                <RichTextEditor.ControlsGroup>
+                  <RichTextEditor.BulletList />
+                  <RichTextEditor.OrderedList />
+                </RichTextEditor.ControlsGroup>
+
+                <RichTextEditor.ControlsGroup>
+                  <RichTextEditor.AlignLeft />
+                  <RichTextEditor.AlignCenter />
+                  <RichTextEditor.AlignRight />
+                  <RichTextEditor.AlignJustify />
+                </RichTextEditor.ControlsGroup>
+
+                <RichTextEditor.ControlsGroup>
+                  <RichTextEditor.Undo />
+                  <RichTextEditor.Redo />
+                </RichTextEditor.ControlsGroup>
+
+                <Group gap={4}>
+                  <Button
+                    size="compact-xs"
+                    variant="default"
+                    onClick={() =>
+                      editor
+                        ?.chain()
+                        .focus()
+                        .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
+                        .run()
+                    }
+                  >
+                    Insert Table
+                  </Button>
+                  {editor?.isActive("table") && (
+                    <>
+                      <Button
+                        size="compact-xs"
+                        variant="default"
+                        onClick={() => editor.chain().focus().addRowAfter().run()}
+                      >
+                        + Row
+                      </Button>
+                      <Button
+                        size="compact-xs"
+                        variant="default"
+                        onClick={() => editor.chain().focus().addColumnAfter().run()}
+                      >
+                        + Col
+                      </Button>
+                      <Button
+                        size="compact-xs"
+                        variant="default"
+                        color="red"
+                        onClick={() => editor.chain().focus().deleteTable().run()}
+                      >
+                        Delete Table
+                      </Button>
+                    </>
+                  )}
+                </Group>
+
+                {draft.sourceFileName && (
+                  <Text size="xs" c="dimmed" ml="auto">
+                    Source: {draft.sourceFileName}
+                  </Text>
+                )}
+              </RichTextEditor.Toolbar>
+
+              <ScrollArea flex={1} p="md">
+                <Box
+                  maw={794}
+                  mx="auto"
+                  mih={520}
+                  style={{
+                    border: "1px solid var(--mantine-color-default-border)",
+                    borderRadius: "var(--mantine-radius-sm)",
+                    backgroundColor: "var(--mantine-color-body)",
+                  }}
+                >
+                  <RichTextEditor.Content
+                    style={{
+                      minHeight: 520,
+                      fontSize: "14px",
+                      lineHeight: 1.6,
+                    }}
+                  />
+                </Box>
+              </ScrollArea>
+            </RichTextEditor>
           </Stack>
 
           {/* Right: Header Box, Confidential & Signature Settings */}
