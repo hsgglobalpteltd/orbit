@@ -9,7 +9,8 @@ import "@mantine/notifications/styles.css";
 import "./styles/nav.css";
 import { theme } from "./theme";
 import { router } from "./router";
-import { startOrbitPwaAndFavicon } from "../../shared/favicon-switcher";
+import { startOrbitPwaAndFavicon } from "../../shared/lib/favicon-switcher";
+import { enforceDesktopOrForwardToOA } from "../../shared/lib/viewportRedirect";
 
 const PANEL_CACHE_KEY = "orbit_panel_rq_cache_v1";
 
@@ -77,15 +78,17 @@ queryClient.getQueryCache().subscribe(() => {
   }, 400);
 });
 
-startOrbitPwaAndFavicon();
+if (!enforceDesktopOrForwardToOA()) {
+  startOrbitPwaAndFavicon();
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <MantineProvider theme={theme} defaultColorScheme="light">
-      <Notifications position="top-right" />
-      <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
-      </QueryClientProvider>
-    </MantineProvider>
-  </StrictMode>
-);
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <MantineProvider theme={theme} defaultColorScheme="light">
+        <Notifications position="top-right" />
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </MantineProvider>
+    </StrictMode>
+  );
+}

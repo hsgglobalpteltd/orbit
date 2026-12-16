@@ -1,5 +1,5 @@
 import type { Employee } from '../types/auth';
-import { cacheFirstFetch } from '../../../../shared/local-cache';
+import { cacheFirstFetch } from '../../../../shared/lib/local-cache';
 
 export const WORKER_URL = 'https://orbit.hsgglobalpteltd.workers.dev';
 

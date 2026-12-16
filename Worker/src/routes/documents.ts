@@ -7,7 +7,12 @@ import {
 import type { AppEnv } from "./users";
 import { resolveSessionAccount } from "./auth";
 
-export type DocumentCategory = "company" | "personal" | "buyer" | "supplier";
+export type DocumentCategory =
+  | "my_document"
+  | "company"
+  | "personal"
+  | "buyer"
+  | "supplier";
 
 export interface DocumentRecord {
   id: string;
@@ -23,11 +28,15 @@ export interface DocumentRecord {
   r2_key: string;
   file_size: number;
   uploaded_by: string;
+  is_locked?: boolean;
+  file_hash?: string;
+  doc_number?: string;
   created_at: number;
   updated_at: number;
 }
 
 const VALID_CATEGORIES = new Set<DocumentCategory>([
+  "my_document",
   "company",
   "personal",
   "buyer",
@@ -70,26 +79,91 @@ function parseJsonStringArray(raw: unknown): string[] {
 }
 
 function canAccountAccessDocument(
-  account: { id: string; role: string } | null,
+  account: { id: string; role: string; name?: string; email?: string } | null,
   doc: DocumentRecord
 ): boolean {
   if (!account) return false;
+  const userIds = Array.isArray(doc.allowed_user_ids)
+    ? doc.allowed_user_ids
+    : [];
+  // My Document is strictly private to its owner — never shared with other users or admins
+  if (doc.category === "my_document") {
+    if (userIds.includes(account.id)) return true;
+    const ownerLabel = account.name || account.email || account.id;
+    return Boolean(ownerLabel && doc.uploaded_by === ownerLabel && userIds.length === 0);
+  }
   if (account.role === "Director" || account.role === "Administrator") {
     return true;
   }
   const roles = Array.isArray(doc.allowed_roles) ? doc.allowed_roles : [];
-  const userIds = Array.isArray(doc.allowed_user_ids)
-    ? doc.allowed_user_ids
-    : [];
-  if (roles.length === 0 && userIds.length === 0) {
-    return true;
-  }
   if (roles.includes(account.role)) return true;
   if (userIds.includes(account.id)) return true;
   return false;
 }
 
 export const documentsRoutes = new Hono<AppEnv>();
+
+function formatDocRunningNumber(n: number): string {
+  return `DOC-${String(Math.max(1, Math.trunc(n))).padStart(4, "0")}`;
+}
+
+// GET /api/documents/letterhead/next-number — Peek next DOC running number without incrementing
+documentsRoutes.get("/letterhead/next-number", async (c) => {
+  const account = await resolveSessionAccount(
+    c.env,
+    c.req.header("Authorization")
+  );
+  if (!account) {
+    return c.json({ error: "Unauthorized." }, 401);
+  }
+  const row = await supabaseQuery<{ id: string; next_number: number }>(
+    c.env,
+    "letterhead_sequences",
+    { filters: { id: "DOC" }, single: true }
+  );
+  const nextNumber = Number(row?.next_number || 1);
+  return c.json({
+    next_number: nextNumber,
+    doc_number: formatDocRunningNumber(nextNumber),
+  });
+});
+
+// POST /api/documents/letterhead/allocate — Allocate next DOC running number and increment sequence
+documentsRoutes.post("/letterhead/allocate", async (c) => {
+  const account = await resolveSessionAccount(
+    c.env,
+    c.req.header("Authorization")
+  );
+  if (!account) {
+    return c.json({ error: "Unauthorized." }, 401);
+  }
+  const existing = await supabaseQuery<{ id: string; next_number: number }>(
+    c.env,
+    "letterhead_sequences",
+    { filters: { id: "DOC" }, single: true }
+  );
+  const current = Number(existing?.next_number || 1);
+  const now = Date.now();
+  if (existing) {
+    await supabaseQuery(c.env, "letterhead_sequences", {
+      method: "PATCH",
+      filters: { id: "DOC" },
+      body: { next_number: current + 1, updated_at: now },
+      single: true,
+    });
+  } else {
+    await supabaseQuery(c.env, "letterhead_sequences", {
+      method: "POST",
+      body: { id: "DOC", next_number: current + 1, updated_at: now },
+      single: true,
+    });
+  }
+  return c.json({
+    number: current,
+    doc_number: formatDocRunningNumber(current),
+    next_number: current + 1,
+  });
+});
 
 // GET /api/documents?category=company|personal|buyer|supplier
 documentsRoutes.get("/", async (c) => {
@@ -172,14 +246,26 @@ documentsRoutes.post("/", async (c) => {
   const supplierId = String(form.get("supplier_id") || "").trim() || null;
   const staffName = String(form.get("staff_name") || "").trim() || null;
   const physicalLocation = String(form.get("physical_location") || "").trim();
-  const allowedRoles = parseJsonStringArray(form.get("allowed_roles"));
-  const allowedUserIds = parseJsonStringArray(form.get("allowed_user_ids"));
+  const allowedRoles =
+    category === "my_document" ? [] : parseJsonStringArray(form.get("allowed_roles"));
+  const allowedUserIds =
+    category === "my_document"
+      ? [account.id]
+      : parseJsonStringArray(form.get("allowed_user_ids"));
+  const isLocked = String(form.get("is_locked") || "").trim().toLowerCase() === "true";
+  const docNumber = String(form.get("doc_number") || "").trim();
 
   const now = Date.now();
   const id = `doc-${now}-${Math.random().toString(36).slice(2, 7)}`;
   const r2Key = `documents/${category}/${id}.pdf`;
 
   const buf = await fileEntry.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  const computedHash = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const fileHash = String(form.get("file_hash") || "").trim() || computedHash;
+
   await c.env.R2_BUCKET.put(r2Key, buf, {
     httpMetadata: {
       contentType: "application/pdf",
@@ -202,6 +288,9 @@ documentsRoutes.post("/", async (c) => {
       r2_key: r2Key,
       file_size: fileEntry.size,
       uploaded_by: account.name || account.email || account.id,
+      is_locked: isLocked,
+      file_hash: fileHash,
+      doc_number: docNumber,
       created_at: now,
       updated_at: now,
     },
@@ -229,6 +318,12 @@ documentsRoutes.patch("/:id", async (c) => {
   }
   if (!canAccountAccessDocument(account, existing)) {
     return c.json({ error: "Forbidden." }, 403);
+  }
+  if (existing.is_locked) {
+    return c.json(
+      { error: "Published documents are locked and cannot be edited." },
+      403
+    );
   }
 
   let body: Record<string, unknown> = {};

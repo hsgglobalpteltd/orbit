@@ -12,6 +12,7 @@ import {
   ScrollArea,
   Stack,
   Text,
+  Textarea,
   TextInput,
 } from '@mantine/core';
 import {
@@ -32,8 +33,9 @@ import { AppDrawer, type AppDrawerItem } from '../../core/ui/AppDrawer';
 import { Footer } from '../../core/ui/Footer';
 import { Header } from '../../core/ui/Header';
 import { OrderItemCard } from '../../core/ui/OrderItemCard';
+import { useToast } from '../../core/ui/Toast';
 import { WORKER_URL } from '../../core/api/client';
-import { cacheFirstFetch } from '../../../../shared/local-cache';
+import { cacheFirstFetch } from '../../../../shared/lib/local-cache';
 
 interface CatalogExpandedItem {
   sku: string;
@@ -106,8 +108,17 @@ function playBeep(ok: boolean) {
   }
 }
 
+const REPACK_QUICK_REASONS = [
+  'Wrong Pack',
+  'Damaged Item',
+  'Missing Item',
+  'Wrong AWB Label',
+  'Duplicate AWB',
+];
+
 export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const { currentUser } = useAuth();
+  const { showToast } = useToast();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [view, setView] = useState<TiktokView>('pack');
 
@@ -131,11 +142,15 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     text: string;
   } | null>(null);
 
-  // Popups
+  // Popups & Views
   const [verifyOrder, setVerifyOrder] = useState<TiktokOaOrder | null>(null);
   const [cancelledOrder, setCancelledOrder] = useState<TiktokOaOrder | null>(null);
   const [photoOrder, setPhotoOrder] = useState<TiktokOaOrder | null>(null);
+  const [repackOrder, setRepackOrder] = useState<TiktokOaOrder | null>(null);
+  const [repackReason, setRepackReason] = useState('');
+  const [repackSubmitting, setRepackSubmitting] = useState(false);
   const [selectedCourier, setSelectedCourier] = useState<string>('ALL');
+  const [packedSearch, setPackedSearch] = useState('');
 
   // Shop Summary AWB Check
   const [awbQuery, setAwbQuery] = useState('');
@@ -346,6 +361,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         const json = (await res.json().catch(() => ({}))) as {
           error?: string;
           message?: string;
+          packed_by?: string;
         };
         if (!res.ok) {
           if (json.error === 'ORDER_CANCELLED') {
@@ -353,10 +369,37 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             setCancelledOrder(ord);
             return;
           }
+          if (json.error === 'ALREADY_PACKED') {
+            playBeep(false);
+            navigator.vibrate?.([120, 60, 120]);
+            showToast(
+              `Order Already Packed (${json.packed_by || ord.packed_by || 'Staff'}) — Go to Packed List → RePack`,
+              'warning',
+              4500
+            );
+            setStatusBanner({
+              type: 'error',
+              text: `Order Already Packed (${json.packed_by || ord.packed_by || 'Staff'}). Use Packed List → RePack.`,
+            });
+            resetToSnap();
+            return;
+          }
+          if (json.error === 'ALREADY_IN_TRANSIT') {
+            playBeep(false);
+            navigator.vibrate?.([120, 60, 120]);
+            showToast('Order Already In Transit / Collected — Cannot pack!', 'error', 4500);
+            setStatusBanner({
+              type: 'error',
+              text: 'Order Already In Transit / Collected — Cannot pack!',
+            });
+            resetToSnap();
+            return;
+          }
           throw new Error(json.message || json.error || `HTTP ${res.status}`);
         }
         playBeep(true);
         navigator.vibrate?.(60);
+        showToast(`Packed: ${ord.tracking_number || ord.id}`, 'success', 2500);
         setStatusBanner({
           type: 'ok',
           text: `Packed: ${ord.tracking_number || ord.id}`,
@@ -373,7 +416,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         setSubmitting(false);
       }
     },
-    [currentUser?.name, loadSummary, resetToSnap]
+    [currentUser?.name, loadSummary, resetToSnap, showToast]
   );
 
   const handleScannedCode = useCallback(
@@ -395,6 +438,32 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         playBeep(false);
         navigator.vibrate?.([120, 60, 120]);
         setCancelledOrder(matched);
+        return;
+      }
+
+      if (matched.tab === 'awaiting_collection') {
+        playBeep(false);
+        navigator.vibrate?.([120, 60, 120]);
+        showToast(
+          `Order Already Packed (${matched.packed_by || 'Staff'}) — Go to Packed List → RePack`,
+          'warning',
+          4500
+        );
+        setStatusBanner({
+          type: 'error',
+          text: `Order Already Packed (${matched.packed_by || 'Staff'}). Use Packed List → RePack.`,
+        });
+        return;
+      }
+
+      if (matched.tab === 'in_transit' || matched.tab === 'complete') {
+        playBeep(false);
+        navigator.vibrate?.([120, 60, 120]);
+        showToast('Order Already In Transit / Collected — Cannot pack!', 'error', 4500);
+        setStatusBanner({
+          type: 'error',
+          text: 'Order Already In Transit / Collected — Cannot pack!',
+        });
         return;
       }
 
@@ -530,6 +599,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       const json = (await res.json().catch(() => ({}))) as {
         error?: string;
         message?: string;
+        packed_by?: string;
       };
       if (!res.ok) {
         if (json.error === 'ORDER_CANCELLED') {
@@ -537,10 +607,29 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           setCancelledOrder(verifyOrder);
           return;
         }
+        if (json.error === 'ALREADY_PACKED') {
+          playBeep(false);
+          setVerifyOrder(null);
+          showToast(
+            `Order Already Packed (${json.packed_by || 'Staff'}) — Go to Packed List → RePack`,
+            'warning',
+            4500
+          );
+          resetToSnap();
+          return;
+        }
+        if (json.error === 'ALREADY_IN_TRANSIT') {
+          playBeep(false);
+          setVerifyOrder(null);
+          showToast('Order Already In Transit / Collected — Cannot pack!', 'error', 4500);
+          resetToSnap();
+          return;
+        }
         throw new Error(json.message || json.error || `HTTP ${res.status}`);
       }
       playBeep(true);
       setVerifyOrder(null);
+      showToast(`Verified: ${verifyOrder.tracking_number || verifyOrder.id}`, 'success', 2500);
       setStatusBanner({
         type: 'ok',
         text: `Verified: ${verifyOrder.tracking_number || verifyOrder.id}. Ready for next!`,
@@ -715,13 +804,54 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     return ['ALL', ...Array.from(set)];
   }, [packedOrders]);
 
-  const filteredPacked = useMemo(
-    () =>
-      selectedCourier === 'ALL'
-        ? packedOrders
-        : packedOrders.filter((o) => o.shipping_provider === selectedCourier),
-    [packedOrders, selectedCourier]
-  );
+  const submitRepack = async () => {
+    if (!repackOrder) return;
+    const reason = repackReason.trim();
+    if (!reason) {
+      showToast('Please select or enter a RePack reason.', 'warning', 3000);
+      return;
+    }
+    setRepackSubmitting(true);
+    try {
+      const res = await fetch(`${WORKER_URL}/api/tiktok/repack`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tracking_or_order_id: repackOrder.tracking_number || repackOrder.id,
+          operator: currentUser?.name || 'Staff',
+          reason,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+      if (!res.ok) {
+        throw new Error(json.message || json.error || `HTTP ${res.status}`);
+      }
+      playBeep(true);
+      const label = repackOrder.tracking_number || repackOrder.id;
+      setRepackOrder(null);
+      setRepackReason('');
+      setView('pack');
+      showToast(`RePack ready: ${label} moved back to Pending Pack`, 'success', 4000);
+      void loadSummary(true);
+    } catch (err) {
+      playBeep(false);
+      showToast(err instanceof Error ? err.message : 'Failed to reset order for RePack.', 'error', 4000);
+    } finally {
+      setRepackSubmitting(false);
+    }
+  };
+
+  const filteredPacked = useMemo(() => {
+    const q = packedSearch.trim().toUpperCase();
+    return packedOrders.filter((o) => {
+      if (selectedCourier !== 'ALL' && o.shipping_provider !== selectedCourier) return false;
+      if (!q) return true;
+      return (
+        (o.id && o.id.toUpperCase().includes(q)) ||
+        (o.tracking_number && o.tracking_number.toUpperCase().includes(q))
+      );
+    });
+  }, [packedOrders, selectedCourier, packedSearch]);
 
   const drawerItems: AppDrawerItem[] = [
     {
@@ -746,6 +876,86 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       onClick: () => setView('summary'),
     },
   ];
+
+  if (repackOrder) {
+    return (
+      <Box
+        bg="#F8FAFC"
+        style={{
+          height: '100dvh',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+        }}
+      >
+        <Header
+          title={`RePack — ${repackOrder.tracking_number || repackOrder.id}`}
+          showBack
+          backLabel="Back"
+          onBack={() => setRepackOrder(null)}
+          showRefresh={false}
+        />
+
+        <ScrollArea flex={1} p="md">
+          <Stack gap="md">
+            <Box pb="sm" style={{ borderBottom: '1px solid #E2E8F0' }}>
+              <Text size="sm" fw={700} c="dark">
+                {repackOrder.tracking_number || repackOrder.id}
+              </Text>
+              <Text size="xs" c="dimmed">
+                {repackOrder.shop_name} · {repackOrder.shipping_provider}
+              </Text>
+              <Text size="xs" c="dimmed" mt={2}>
+                Order ID: {repackOrder.id} · Packed by: {repackOrder.packed_by || 'Staff'}
+              </Text>
+            </Box>
+
+            <Box>
+              <Text size="xs" fw={700} c="dark" tt="uppercase" mb="xs">
+                Quick Reason
+              </Text>
+              <Group gap="xs">
+                {REPACK_QUICK_REASONS.map((r) => (
+                  <Button
+                    key={r}
+                    size="sm"
+                    variant={repackReason === r ? 'filled' : 'default'}
+                    color={repackReason === r ? 'orange' : 'gray'}
+                    onClick={() => setRepackReason(r)}
+                  >
+                    {r}
+                  </Button>
+                ))}
+              </Group>
+            </Box>
+
+            <Textarea
+              label="RePack Reason"
+              placeholder="Select a quick reason above or type custom reason..."
+              minRows={3}
+              value={repackReason}
+              onChange={(e) => setRepackReason(e.currentTarget.value)}
+            />
+
+            <Button
+              fullWidth
+              size="lg"
+              h={56}
+              color="orange"
+              fw={800}
+              loading={repackSubmitting}
+              disabled={!repackReason.trim()}
+              onClick={() => void submitRepack()}
+            >
+              Confirm RePack
+            </Button>
+          </Stack>
+        </ScrollArea>
+
+        <Footer showWelcome={false} showLogout={false} compact />
+      </Box>
+    );
+  }
 
   if (photoOrder) {
     return (
@@ -951,6 +1161,15 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           </Stack>
         ) : view === 'packed_list' ? (
           <Stack gap={0}>
+            <Box px="sm" pt="sm" pb="xs" style={{ borderBottom: '1px solid #E2E8F0' }}>
+              <TextInput
+                size="md"
+                placeholder="Search AWB or Order ID (e.g. last 5 digits)..."
+                value={packedSearch}
+                onChange={(e) => setPackedSearch(e.currentTarget.value)}
+              />
+            </Box>
+
             <ScrollArea
               type="never"
               px="sm"
@@ -1006,6 +1225,17 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                       >
                         <AlertCircle size={18} />
                       </ActionIcon>
+                      <Button
+                        size="xs"
+                        variant="light"
+                        color="orange"
+                        onClick={() => {
+                          setRepackReason('');
+                          setRepackOrder(ord);
+                        }}
+                      >
+                        RePack
+                      </Button>
                     </Group>
                   </Group>
                 </Box>

@@ -1,5 +1,12 @@
 import { Hono } from "hono";
 import { invalidateKvKeys, supabaseQuery } from "../lib/supabase";
+import {
+  aggregateOrderItemsQtyEa,
+  recordStockMovement,
+  resolveLineItemQtyEa,
+  resolveWarehouseForChannel,
+  validateStockAvailability,
+} from "../lib/warehouse-ledger";
 import type { AppEnv } from "./users";
 
 export const ordersNonSalesRoutes = new Hono<AppEnv>();
@@ -231,6 +238,21 @@ ordersNonSalesRoutes.post("/", async (c) => {
     return c.json({ error: "At least one item with quantity > 0 is required." }, 400);
   }
 
+  const nsoWh = await resolveWarehouseForChannel(c.env, "B2B");
+  const nsoRequired = new Map<string, number>();
+  for (const [sku, entry] of aggregateOrderItemsQtyEa(items).entries()) {
+    nsoRequired.set(sku, entry.qty_ea);
+  }
+  const stockCheck = await validateStockAvailability(c.env, {
+    warehouse_id: nsoWh.warehouse_id,
+    bucket: "AVAILABLE",
+    requiredBySku: nsoRequired,
+    actionLabel: "Non-Sales Order",
+  });
+  if (!stockCheck.ok) {
+    return c.json({ error: stockCheck.error, insufficient_items: stockCheck.insufficient }, 400);
+  }
+
   const now = Date.now();
   const prefix = makeDoDatePrefix(now);
   const existingToday =
@@ -303,6 +325,28 @@ ordersNonSalesRoutes.post("/", async (c) => {
     body: record,
     single: true,
   });
+
+  for (const it of items) {
+    if (!it.sku) continue;
+    const qtyEa = resolveLineItemQtyEa(it);
+    if (qtyEa > 0) {
+      await recordStockMovement(c.env, {
+        warehouse_id: nsoWh.warehouse_id,
+        warehouse_name: nsoWh.warehouse_name,
+        sku: it.sku,
+        product_name: it.product_name,
+        bucket: "AVAILABLE",
+        direction: "OUT",
+        doc_type: "NON_SALES",
+        doc_id: doNumber,
+        doc_no: doNumber,
+        qty_ea: qtyEa,
+        transacted_at: now,
+        created_by: createdBy,
+        remark: `Non-Sales (${record.purpose})`,
+      }).catch((err) => console.error("Warehouse Non-Sales out hook failed:", err));
+    }
+  }
 
   return c.json({ item: inserted || record }, 201);
 });

@@ -8,6 +8,7 @@ import {
   resolveBuyerAddressLatLng,
   syncLatLngToBuyerRegistry,
 } from "./orders";
+import { recordStockMovement, resolveLineItemQtyEa, resolveWarehouseForChannel } from "../lib/warehouse-ledger";
 
 export interface ReturnOrderRecord {
   doc_number: string;
@@ -650,6 +651,31 @@ returnOrdersRoutes.patch("/:docNumber/grtn", async (c) => {
     },
     single: true,
   });
+
+  if (!existing.ref_document?.grtn_number && grtnItems.length > 0) {
+    const grtnWh = await resolveWarehouseForChannel(c.env, "B2B");
+    for (const it of grtnItems) {
+      if (!it.sku) continue;
+      const qtyEa = resolveLineItemQtyEa(it);
+      if (qtyEa > 0) {
+        await recordStockMovement(c.env, {
+          warehouse_id: grtnWh.warehouse_id,
+          warehouse_name: grtnWh.warehouse_name,
+          sku: it.sku,
+          product_name: it.product_name,
+          bucket: "QUARANTINE",
+          direction: "IN",
+          doc_type: "GRTN",
+          doc_id: docNumber,
+          doc_no: grtnNumber,
+          qty_ea: qtyEa,
+          transacted_at: now,
+          created_by: actionBy,
+          remark: `GRTN ${grtnNumber} into Quarantine`,
+        }).catch((err) => console.error("Warehouse GRTN quarantine hook failed:", err));
+      }
+    }
+  }
 
   return c.json({ return_order: updated });
 });

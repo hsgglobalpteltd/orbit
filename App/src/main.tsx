@@ -8,7 +8,7 @@ import './index.css';
 import { App } from './App';
 import { AuthProvider } from './core/context/AuthContext';
 import { ToastProvider } from './core/ui/Toast';
-import { startOrbitPwaAndFavicon } from '../../shared/favicon-switcher';
+import { startOrbitPwaAndFavicon } from '../../shared/lib/favicon-switcher';
 
 startOrbitPwaAndFavicon();
 
@@ -26,7 +26,13 @@ const hsgGreen: MantineColorsTuple = [
 ];
 
 const theme = createTheme({
-  fontFamily: 'Inter, Outfit, system-ui, -apple-system, sans-serif',
+  fontFamily:
+    'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+  headings: {
+    fontFamily:
+      'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+    fontWeight: '600',
+  },
   colors: { hsgGreen },
   primaryColor: 'hsgGreen',
   primaryShade: 8,

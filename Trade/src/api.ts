@@ -1,4 +1,4 @@
-import { cacheFirstFetch } from "../../shared/local-cache";
+import { cacheFirstFetch } from "../../shared/lib/local-cache";
 
 const WORKER_URL = import.meta.env.DEV
   ? ""
@@ -81,19 +81,310 @@ export interface VerifiedBuyerSession {
 
 export interface ConfirmNewEmailResponse {
   status: "confirm_new_email";
+  account_type?: "buyer" | "supplier";
+  supplier_id?: string;
   buyer_id: string;
   buyer_name: string;
+  chain_name?: string;
   company_code: string;
   email: string;
 }
 
 export interface PasswordRequiredResponse {
   status: "password_required";
-  buyer_id: string;
-  buyer_name: string;
+  account_type?: "buyer" | "supplier";
+  buyer_id?: string;
+  buyer_name?: string;
+  supplier_id?: string;
+  supplier_name?: string;
   company_code: string;
   email: string;
   contact_name: string;
+}
+
+export interface SupplierSetPasswordResponse {
+  status: "supplier_set_password";
+  account_type: "supplier";
+  supplier_id: string;
+  supplier_name: string;
+  company_code: string;
+  email: string;
+}
+
+export interface VerifiedSupplierSession {
+  status: "verified";
+  account_type: "supplier";
+  portal_access_level: "pending" | "approved";
+  supplier: {
+    id: string;
+    contact_id?: string;
+    company_code: string;
+    supplier_name: string;
+    contact_person: string;
+    role?: string;
+    email: string;
+    phone: string;
+    portal_requested_at?: number | string;
+    portal_approved_at?: number | string;
+    on_consignment?: boolean;
+    consignment_buyer_ids?: string[];
+    consignment_outlet_ids?: string[];
+  };
+}
+
+export interface SupplierConsignmentBuyer {
+  id: string;
+  buyer_name: string;
+  company_code: string;
+  outlets: Array<{
+    id: string;
+    location_name: string;
+    address: string;
+    postal_code: string;
+  }>;
+}
+
+export interface SupplierConsignmentGood {
+  id: string;
+  sheet_id?: string;
+  supplier_id: string;
+  supplier_name?: string;
+  buyer_id: string;
+  buyer_name: string;
+  chain_name?: string;
+  sku: string;
+  barcode: string;
+  product_name: string;
+  description: string;
+  uom: string;
+  unit_price: number;
+  assigned_sku?: string;
+  image_url?: string;
+  accepted_outlet_ids: string[];
+  status: string;
+  logs?: Array<{
+    at: number;
+    by: string;
+    source: "OP" | "OT";
+    action: string;
+    changes?: string[];
+  }>;
+  created_by?: string;
+  created_at?: number;
+}
+
+export interface SupplierConsignmentOrder {
+  id: string;
+  doc_number: string;
+  order_type: "CO" | "COR";
+  source?: "OP" | "OT";
+  supplier_id?: string;
+  supplier_name?: string;
+  buyer_id: string;
+  buyer_name: string;
+  chain_name?: string;
+  outlet_id: string | null;
+  outlet_name: string;
+  delivery_address: string;
+  delivery_date: string;
+  status: string;
+  gdn_number?: string;
+  grtn_number?: string;
+  ref_document?: {
+    do_number?: string;
+    gdn_number?: string;
+    grtn_number?: string;
+    proof_images?: string[];
+    [key: string]: unknown;
+  };
+  items: Array<{
+    sku: string;
+    barcode?: string;
+    product_name: string;
+    uom: string;
+    qty: number;
+    packing?: number;
+    remark?: string;
+  }>;
+  remark: string;
+  logs?: Array<{ action: string; actionBy: string; remark?: string; timestamp: number }>;
+  created_by?: string;
+  created_at: number;
+}
+
+export interface SupplierConsignmentInventory {
+  id: string;
+  buyer_id: string;
+  buyer_name: string;
+  chain_name?: string;
+  outlet_id: string;
+  outlet_name: string;
+  delivery_address: string;
+  sku: string;
+  product_name: string;
+  delivered_qty: number;
+  returned_qty: number;
+  sold_qty: number;
+  balance_qty: number;
+}
+
+export interface SupplierConsignmentScanSale {
+  id: string;
+  ss_number: string;
+  inv_number: string;
+  buyer_id: string;
+  buyer_name: string;
+  chain_name?: string;
+  outlet_name: string;
+  period_start: string;
+  period_end: string;
+  items: Array<{ sku: string; product_name: string; qty: number; amount: number }>;
+  ss_total: number;
+}
+
+export interface SupplierConsignmentContext {
+  on_consignment: boolean;
+  assigned_buyers: SupplierConsignmentBuyer[];
+  sheets?: Array<{ id: string; name: string; buyer_id: string; buyer_name: string }>;
+  goods: SupplierConsignmentGood[];
+  orders: SupplierConsignmentOrder[];
+  inventory: SupplierConsignmentInventory[];
+  scan_sales: SupplierConsignmentScanSale[];
+}
+
+export async function fetchSupplierConsignmentContext(
+  supplierId: string
+): Promise<SupplierConsignmentContext> {
+  const res = await fetch(
+    `${WORKER_URL}/api/consignment/supplier-context/${encodeURIComponent(supplierId)}`
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || "Failed to load consignment data.");
+  }
+  return res.json();
+}
+
+export async function updateSupplierConsignmentGood(
+  id: string,
+  payload: {
+    product_name: string;
+    description: string;
+    unit_price: number;
+    barcode: string;
+    image_url: string;
+    updated_by?: string;
+  }
+) {
+  const res = await fetch(
+    `${WORKER_URL}/api/consignment/goods/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, source: "OT" }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || "Failed to update product.");
+  }
+  return res.json() as Promise<{ goods: SupplierConsignmentGood }>;
+}
+
+export async function submitSupplierConsignmentOrder(payload: {
+  order_type: "CO" | "COR";
+  supplier_id: string;
+  supplier_name: string;
+  buyer_id: string;
+  outlet_id?: string | null;
+  outlet_name?: string;
+  delivery_address?: string;
+  delivery_date?: string;
+  remark?: string;
+  created_by: string;
+  items: Array<{
+    sku: string;
+    barcode?: string;
+    product_name: string;
+    uom: string;
+    qty: number;
+    packing?: number;
+    remark?: string;
+  }>;
+}) {
+  const res = await fetch(`${WORKER_URL}/api/consignment/orders`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, source: "OT" }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || "Failed to submit consignment order.");
+  }
+  return res.json() as Promise<{ order: SupplierConsignmentOrder }>;
+}
+
+export async function updateSupplierConsignmentOrder(
+  id: string,
+  payload: {
+    buyer_id?: string;
+    outlet_id?: string | null;
+    outlet_name?: string;
+    delivery_address?: string;
+    delivery_date?: string;
+    remark?: string;
+    updated_by: string;
+    items: Array<{
+      sku: string;
+      barcode?: string;
+      product_name: string;
+      uom: string;
+      qty: number;
+      packing?: number;
+      remark?: string;
+    }>;
+  }
+) {
+  const res = await fetch(`${WORKER_URL}/api/consignment/orders/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, edit_source: "OT" }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || "Failed to update consignment order.");
+  }
+  return res.json() as Promise<{ order: SupplierConsignmentOrder }>;
+}
+
+export async function deleteSupplierConsignmentOrder(id: string) {
+  const res = await fetch(`${WORKER_URL}/api/consignment/orders/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || "Failed to delete consignment order.");
+  }
+  return res.json() as Promise<{ ok: boolean }>;
+}
+
+export async function generateSupplierConsignmentGdn(
+  id: string,
+  payload: { proof_images: string[]; actor_name: string }
+) {
+  const res = await fetch(
+    `${WORKER_URL}/api/consignment/orders/${encodeURIComponent(id)}/generate-gdn`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, source: "OT" }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || "Failed to generate GDN/GRTN.");
+  }
+  return res.json() as Promise<{ order: SupplierConsignmentOrder }>;
 }
 
 export interface BuyerGrnItem {
@@ -222,48 +513,89 @@ export async function fetchB2bPortalSettings(
   );
 }
 
+export type TradeGateResponse =
+  | VerifiedBuyerSession
+  | VerifiedSupplierSession
+  | ConfirmNewEmailResponse
+  | PasswordRequiredResponse
+  | SupplierSetPasswordResponse;
+
 export async function checkB2bGate(
   companyCode: string,
   email: string,
-  options?: { password?: string; basicOnly?: boolean }
-): Promise<VerifiedBuyerSession | ConfirmNewEmailResponse | PasswordRequiredResponse> {
+  options?: { password?: string; basicOnly?: boolean; accountType?: "buyer" | "supplier" }
+): Promise<TradeGateResponse> {
   const res = await fetch(`${WORKER_URL}/api/b2b-portal/gate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       company_code: companyCode,
       email,
+      account_type: options?.accountType || "buyer",
       ...(options?.password ? { password: options.password } : {}),
       ...(options?.basicOnly ? { basic_only: true } : {}),
     }),
   });
-  const data = (await res.json().catch(() => ({}))) as
-    | VerifiedBuyerSession
-    | ConfirmNewEmailResponse
-    | PasswordRequiredResponse
-    | { error?: string };
+  const data = (await res.json().catch(() => ({}))) as TradeGateResponse | { error?: string };
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
   }
-  return data as
-    | VerifiedBuyerSession
-    | ConfirmNewEmailResponse
-    | PasswordRequiredResponse;
+  return data as TradeGateResponse;
+}
+
+export async function refreshBuyerSession(
+  companyCode: string,
+  email: string
+): Promise<TradeGateResponse> {
+  const res = await fetch(`${WORKER_URL}/api/b2b-portal/refresh-buyer-session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ company_code: companyCode, email }),
+  });
+  const data = (await res.json().catch(() => ({}))) as TradeGateResponse | { error?: string };
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+  }
+  return data as TradeGateResponse;
+}
+
+export async function setSupplierTradePassword(payload: {
+  supplier_id: string;
+  email: string;
+  password: string;
+}): Promise<VerifiedSupplierSession> {
+  const res = await fetch(`${WORKER_URL}/api/b2b-portal/supplier/set-password`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as VerifiedSupplierSession | { error?: string };
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+  }
+  return data as VerifiedSupplierSession;
 }
 
 export async function confirmB2bNewEmail(payload: {
   company_code: string;
   email: string;
+  account_type?: "buyer" | "supplier";
   contact_name?: string;
   phone?: string;
   role?: string;
-}): Promise<VerifiedBuyerSession> {
+}): Promise<
+  VerifiedBuyerSession | SupplierSetPasswordResponse | PasswordRequiredResponse
+> {
   const res = await fetch(`${WORKER_URL}/api/b2b-portal/gate/confirm`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = (await res.json().catch(() => ({}))) as VerifiedBuyerSession & {
+  const data = (await res.json().catch(() => ({}))) as (
+    | VerifiedBuyerSession
+    | SupplierSetPasswordResponse
+    | PasswordRequiredResponse
+  ) & {
     error?: string;
   };
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -316,9 +648,26 @@ export async function submitB2bPortalOrder(payload: {
   };
 }
 
+export async function refreshSupplierSession(payload: {
+  supplier_id: string;
+  email: string;
+}): Promise<VerifiedSupplierSession> {
+  const res = await fetch(`${WORKER_URL}/api/b2b-portal/supplier/refresh`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as VerifiedSupplierSession | { error?: string };
+  if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+  return data as VerifiedSupplierSession;
+}
+
 export async function updateB2bAccount(payload: {
+  account_type?: "buyer" | "supplier";
   contact_id: string;
-  buyer_id: string;
+  buyer_id?: string;
+  supplier_id?: string;
+  email?: string;
   contact_name: string;
   phone: string;
   role: string;
@@ -446,8 +795,11 @@ export async function requestPortalAccess(payload: {
 }
 
 export async function changePortalPassword(payload: {
+  account_type?: "buyer" | "supplier";
   contact_id: string;
-  buyer_id: string;
+  buyer_id?: string;
+  supplier_id?: string;
+  email?: string;
   current_password: string;
   new_password: string;
 }): Promise<{ ok: true; password_changed_at: number }> {

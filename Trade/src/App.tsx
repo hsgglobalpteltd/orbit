@@ -1,85 +1,23 @@
 import { useEffect, useMemo, useState } from "react";
-import { useOrbitAppVersions } from "../../shared/useAppVersions";
-import {
-  ActionIcon,
-  Alert,
-  Anchor,
-  AppShell,
-  AspectRatio,
-  Box,
-  Burger,
-  Button,
-  Card,
-  Center,
-  Divider,
-  Flex,
-  Group,
-  Image,
-  Loader,
-  Modal,
-  NavLink,
-  NumberInput,
-  Paper,
-  PasswordInput,
-  ScrollArea,
-  Select,
-  SimpleGrid,
-  Stack,
-  Table,
-  Text,
-  Textarea,
-  TextInput,
-  Tooltip,
-  UnstyledButton,
-  useComputedColorScheme,
-  useMantineColorScheme,
-} from "@mantine/core";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { useDisclosure, useMediaQuery } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import {
-  IconCheck,
-  IconClipboardList,
-  IconFileDownload,
-  IconLayoutSidebarLeftCollapse,
-  IconLayoutSidebarLeftExpand,
-  IconLogin,
-  IconLogout,
-  IconMail,
-  IconMinus,
-  IconMoon,
-  IconPackage,
-  IconPlus,
-  IconRefresh,
-  IconSearch,
-  IconSettings,
-  IconShoppingCart,
-  IconSun,
-  IconTrash,
-  IconX,
-} from "@tabler/icons-react";
-import {
-  changePortalPassword,
-  checkB2bGate,
-  confirmB2bNewEmail,
-  fetchB2bCatalog,
-  fetchB2bPortalSettings,
-  requestPortalAccess,
-  submitB2bPortalOrder,
-  updateB2bAccount,
-  type ConfirmNewEmailResponse,
-  type PasswordRequiredResponse,
-  type PortalBuyerAddress,
-  type PortalProduct,
-  type VerifiedBuyerSession,
-} from "./api";
-import {
-  DocumentsPage,
-  ListingPricePage,
-  OrderHistoryPage,
-} from "./components/OrdersPages";
-import { OutletAddressPage } from "./components/OutletAddressPage";
-import { downloadPortalOrderPdf, previewPortalOrderPdf } from "./pdf";
-import { PageShell } from "./components/PageShell";
+import { ActionIcon, Alert, Anchor, AspectRatio, Badge, Box, Button, Card, Center, Collapse, Divider, Flex, Group, Image, Loader, Modal, NumberInput, PasswordInput, ScrollArea, SegmentedControl, Select, SimpleGrid, Stack, Table, Text, Textarea, TextInput, Tooltip, useComputedColorScheme, useMantineColorScheme } from "@mantine/core";
+import { IconLayoutDashboard, IconPackage, IconClipboardList, IconSettings, IconLogout, IconLogin, IconShoppingCart, IconMail, IconSearch, IconMinus, IconPlus, IconCheck, IconFileDownload, IconTrash, IconX } from "@tabler/icons-react";
+import { OrbitAppShell, type OrbitNavSection } from "../../shared/components/shell/OrbitAppShell";
+import { AuthSplitLayout } from "../../shared/components/AuthSplitLayout";
+import { PdfModule } from "../../shared/components/PdfModule";
+import { useOrbitAppVersions } from "../../shared/lib/useAppVersions";
+import { PortalProduct, PortalBuyerAddress, VerifiedBuyerSession, ConfirmNewEmailResponse, PasswordRequiredResponse, SupplierSetPasswordResponse, VerifiedSupplierSession, fetchB2bCatalog, fetchB2bPortalSettings, checkB2bGate, refreshBuyerSession, setSupplierTradePassword, confirmB2bNewEmail, submitB2bPortalOrder, refreshSupplierSession, updateB2bAccount, requestPortalAccess, changePortalPassword } from "./api";
+import { OrderHistoryPage } from "./routes/OrdersPage";
+import { ListingPricePage } from "./routes/PriceListingPage";
+import { DocumentsPage } from "./routes/DocumentsPage";
+import { OutletAddressPage } from "./routes/OutletAddressPage";
+import { ConsignmentPage, type OtConsignmentTab } from "./routes/ConsignmentPage";
+import { IconArrowsLeftRight } from "@tabler/icons-react";
+import { buildPortalOrderPdfBlobUrl, downloadPortalOrderPdf } from "../../shared/lib/pdfGenerator";
+import { PageContainer as PageShell } from "../../shared/components/PageContainer";
 
 const ROLE_PRESETS = [
   "Finance",
@@ -105,6 +43,15 @@ function formatDateDMY(isoDate: string): string {
   return `${d}/${m}/${y}`;
 }
 
+function brandToSlug(brand: string): string {
+  if (!brand || brand === "All") return "all";
+  return brand
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "") || "all";
+}
+
 function parsePackQty(packSize?: string): number {
   if (!packSize) return 1;
   const m = String(packSize).trim().match(/^(\d+)/);
@@ -113,7 +60,20 @@ function parsePackQty(packSize?: string): number {
 }
 
 const PORTAL_SESSION_KEY = "b2b_portal_session";
-const PORTAL_GUEST_KEY = "b2b_portal_guest";
+const PORTAL_SUPPLIER_SESSION_KEY = "b2b_portal_supplier_session";
+const PORTAL_GUEST_UNTIL_KEY = "b2b_portal_guest_until";
+const GUEST_SKIP_TTL_MS = 3600_000;
+
+function hasActiveGuestSkip(): boolean {
+  try {
+    const until = Number(localStorage.getItem(PORTAL_GUEST_UNTIL_KEY) || 0);
+    if (until > Date.now()) return true;
+    if (until > 0) localStorage.removeItem(PORTAL_GUEST_UNTIL_KEY);
+  } catch {
+    // ignore
+  }
+  return false;
+}
 
 function loadStoredSession(): VerifiedBuyerSession | null {
   try {
@@ -129,18 +89,105 @@ function loadStoredSession(): VerifiedBuyerSession | null {
   return null;
 }
 
+function loadStoredSupplierSession(): VerifiedSupplierSession | null {
+  try {
+    const raw = localStorage.getItem(PORTAL_SUPPLIER_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as VerifiedSupplierSession;
+    if (parsed && parsed.status === "verified" && parsed.supplier?.id) {
+      return parsed;
+    }
+  } catch {
+    // ignore invalid JSON
+  }
+  return null;
+}
+
+function ProfileFieldRow({
+  label,
+  value,
+  action,
+}: {
+  label: string;
+  value: React.ReactNode;
+  action?: React.ReactNode;
+}) {
+  return (
+    <Flex
+      py={6}
+      gap={{ base: 4, sm: "md" }}
+      direction={{ base: "column", sm: "row" }}
+      align={{ base: "stretch", sm: "center" }}
+      justify="space-between"
+    >
+      <Text
+        size="xs"
+        fw={600}
+        c="dimmed"
+        w={{ base: "auto", sm: 150 }}
+        style={{ flexShrink: 0 }}
+      >
+        {label}
+      </Text>
+      <Group
+        justify="space-between"
+        align="center"
+        gap="sm"
+        flex={1}
+        wrap="nowrap"
+        miw={0}
+      >
+        <Box flex={1} miw={0}>
+          {typeof value === "string" ? (
+            <Text size="sm" fw={500} style={{ wordBreak: "break-word" }}>
+              {value}
+            </Text>
+          ) : (
+            value
+          )}
+        </Box>
+        {action}
+      </Group>
+    </Flex>
+  );
+}
+
 export function App() {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const appVersions = useOrbitAppVersions();
   const initialSession = useMemo(() => loadStoredSession(), []);
-  const [products, setProducts] = useState<PortalProduct[]>([]);
-  const [loadingCatalog, setLoadingCatalog] = useState(true);
-  const [catalogError, setCatalogError] = useState("");
-  const [b2bContactEmail, setB2bContactEmail] = useState("sales@hsg-global.com");
+  const initialSupplierSession = useMemo(() => loadStoredSupplierSession(), []);
+
+  const catalogQuery = useQuery({
+    queryKey: ["b2b", "catalog"],
+    queryFn: () => fetchB2bCatalog(),
+  });
+  const settingsQuery = useQuery({
+    queryKey: ["b2b", "portal-settings"],
+    queryFn: () => fetchB2bPortalSettings(),
+  });
+  const products = catalogQuery.data ?? [];
+  const loadingCatalog = catalogQuery.isPending;
+  const catalogError =
+    catalogQuery.error instanceof Error ? catalogQuery.error.message : "";
+  const b2bContactEmail = useMemo(() => {
+    const first = settingsQuery.data?.notification_emails?.find(
+      (e) => e && e.includes("@")
+    );
+    return first ? first.trim() : "sales@hsg-global.com";
+  }, [settingsQuery.data]);
 
   // Full-screen Gatekeeper state (no popup)
-  const [gateActive, setGateActive] = useState(
-    () => !initialSession && localStorage.getItem(PORTAL_GUEST_KEY) !== "1"
-  );
+  const [loginType, setLoginType] = useState<"buyer" | "supplier">("buyer");
+  const [gateActive, setGateActive] = useState(() => {
+    if (initialSession || initialSupplierSession) return false;
+    if (typeof window !== "undefined" && window.location.hash === "#catalog") {
+      return false;
+    }
+    return !hasActiveGuestSkip();
+  });
   const [companyCodeInput, setCompanyCodeInput] = useState("");
   const [emailInput, setEmailInput] = useState("");
   const [gateLoading, setGateLoading] = useState(false);
@@ -149,12 +196,18 @@ export function App() {
     useState<ConfirmNewEmailResponse | null>(null);
   const [passwordRequired, setPasswordRequired] =
     useState<PasswordRequiredResponse | null>(null);
+  const [supplierSetPassword, setSupplierSetPassword] =
+    useState<SupplierSetPasswordResponse | null>(null);
+  const [supplierNewPassword, setSupplierNewPassword] = useState("");
+  const [supplierConfirmPassword, setSupplierConfirmPassword] = useState("");
   const [gatePasswordInput, setGatePasswordInput] = useState("");
   const [newContactName, setNewContactName] = useState("");
   const [newContactPhone, setNewContactPhone] = useState("");
   const [newContactRole, setNewContactRole] = useState("Buyer / Purchasing");
 
   const [session, setSession] = useState<VerifiedBuyerSession | null>(initialSession);
+  const [supplierSession, setSupplierSession] =
+    useState<VerifiedSupplierSession | null>(initialSupplierSession);
 
   // Navigation & Filters
   const isMobile = Boolean(useMediaQuery("(max-width: 47.99em)"));
@@ -163,19 +216,97 @@ export function App() {
     getInitialValueInEffect: true,
   });
   const [collapsed, setCollapsed] = useState(false);
-  const [activeSection, setActiveSection] = useState<
-    "catalog" | "orders" | "setting"
-  >("catalog");
-  const [ordersPage, setOrdersPage] = useState<
-    "history" | "listing-price" | "documents"
-  >("history");
-  const [settingPage, setSettingPage] = useState<"profile" | "outlets">(
-    "profile"
-  );
+  const activeSection: "dash" | "catalog" | "orders" | "consignment" | "setting" =
+    !session && !supplierSession
+      ? "catalog"
+      : pathname.startsWith("/catalog") && !supplierSession
+        ? "catalog"
+        : pathname.startsWith("/consignment")
+          ? "consignment"
+          : pathname.startsWith("/b2b")
+            ? "orders"
+            : pathname.startsWith("/setting")
+              ? "setting"
+              : "dash";
+  const consignmentPage: OtConsignmentTab =
+    pathname === "/consignment/orders" ||
+    pathname === "/consignment/delivery" ||
+    pathname === "/consignment/return"
+      ? "orders"
+      : pathname === "/consignment/stock"
+        ? "stock"
+        : pathname === "/consignment/scan-sales"
+          ? "scan-sales"
+          : "goods";
+  const ordersPage: "history" | "listing-price" | "documents" =
+    pathname === "/b2b/listing-prices"
+      ? "listing-price"
+      : pathname === "/b2b/documents"
+        ? "documents"
+        : "history";
+  const settingPage: "profile" | "outlets" =
+    pathname === "/setting/address" ? "outlets" : "profile";
+
+  const setActiveSection = (section: "dash" | "catalog" | "orders" | "consignment" | "setting") => {
+    if (section === "dash") navigate({ to: "/" });
+    else if (section === "catalog") {
+      if (supplierSession) {
+        navigate({ to: "/" });
+      } else if (!session) {
+        window.location.hash = "catalog";
+      } else {
+        navigate({ to: "/catalog/$brand", params: { brand: "all" } });
+      }
+    } else if (section === "consignment") navigate({ to: "/consignment/goods" });
+    else if (section === "orders") navigate({ to: "/b2b/orders" });
+    else navigate({ to: "/setting/account" });
+  };
+  const setConsignmentPage = (tab: OtConsignmentTab) => {
+    if (tab === "orders") navigate({ to: "/consignment/orders" });
+    else if (tab === "stock") navigate({ to: "/consignment/stock" });
+    else if (tab === "scan-sales") navigate({ to: "/consignment/scan-sales" });
+    else navigate({ to: "/consignment/goods" });
+  };
+  const setOrdersPage = (page: "history" | "listing-price" | "documents") => {
+    if (page === "history") navigate({ to: "/b2b/orders" });
+    else if (page === "listing-price") navigate({ to: "/b2b/listing-prices" });
+    else navigate({ to: "/b2b/documents" });
+  };
+  const setSettingPage = (page: "profile" | "outlets") => {
+    if (page === "outlets") navigate({ to: "/setting/address" });
+    else navigate({ to: "/setting/account" });
+  };
+
+  useEffect(() => {
+    const isAuthed = Boolean(session || supplierSession);
+    if (isAuthed) {
+      if (pathname === "/login") {
+        navigate({ to: "/" });
+      } else if (supplierSession && pathname.startsWith("/catalog")) {
+        navigate({ to: "/" });
+      }
+      return;
+    }
+    const isGuestCatalog =
+      (typeof window !== "undefined" && window.location.hash === "#catalog") ||
+      (pathname === "/" && hasActiveGuestSkip());
+    if (isGuestCatalog) {
+      if (gateActive) setGateActive(false);
+      if (typeof window !== "undefined" && window.location.hash !== "#catalog") {
+        window.location.hash = "catalog";
+      }
+    } else {
+      if (!gateActive) setGateActive(true);
+      if (pathname !== "/login") {
+        navigate({ to: "/login" });
+      }
+    }
+  }, [session, supplierSession, pathname, gateActive, navigate]);
   const [mobileNavOpened, { toggle: toggleMobileNav, close: closeMobileNav }] =
     useDisclosure(false);
   const [activeModal, setActiveModal] = useState<"order" | "inquiry" | null>(null);
   const [search, setSearch] = useState("");
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [selectedBrand, setSelectedBrand] = useState("All");
 
   // Portal Access Request state
@@ -185,13 +316,22 @@ export function App() {
 
   // Account profile edit state
   const [accountName, setAccountName] = useState(
-    () => initialSession?.contact?.contact_name || ""
+    () =>
+      initialSession?.contact?.contact_name ||
+      initialSupplierSession?.supplier?.contact_person ||
+      ""
   );
   const [accountPhone, setAccountPhone] = useState(
-    () => initialSession?.contact?.phone || ""
+    () =>
+      initialSession?.contact?.phone ||
+      initialSupplierSession?.supplier?.phone ||
+      ""
   );
   const [accountRole, setAccountRole] = useState(
-    () => initialSession?.contact?.role || ""
+    () =>
+      initialSession?.contact?.role ||
+      initialSupplierSession?.supplier?.role ||
+      ""
   );
   const [savingAccount, setSavingAccount] = useState(false);
   const [editingAccountField, setEditingAccountField] = useState<
@@ -226,44 +366,46 @@ export function App() {
     sentTo?: string[];
     pdfPayload?: Parameters<typeof downloadPortalOrderPdf>[0];
   } | null>(null);
+  const [poPreview, setPoPreview] = useState<{
+    title: string;
+    url: string | null;
+    loading: boolean;
+  } | null>(null);
 
   useEffect(() => {
-    setLoadingCatalog(true);
-    fetchB2bCatalog()
-      .then((list) => {
-        setProducts(list);
-        setCatalogError("");
-      })
-      .catch((err) => {
-        setCatalogError(err instanceof Error ? err.message : "Failed to load catalog");
-      })
-      .finally(() => setLoadingCatalog(false));
-
-    fetchB2bPortalSettings()
-      .then((s) => {
-        const first = s.notification_emails.find((e) => e && e.includes("@"));
-        if (first) setB2bContactEmail(first.trim());
-      })
-      .catch(() => {
-        // Keep default contact email
-      });
-
     if (
       initialSession?.buyer?.company_code &&
-      initialSession?.contact?.email &&
-      initialSession?.portal_access_level !== "approved"
+      initialSession?.contact?.email
     ) {
-      checkB2bGate(
+      refreshBuyerSession(
         initialSession.buyer.company_code,
-        initialSession.contact.email,
-        { basicOnly: true }
+        initialSession.contact.email
       )
         .then((fresh) => {
-          if (fresh.status === "verified") {
+          if (
+            fresh.status === "verified" &&
+            !("account_type" in fresh && fresh.account_type === "supplier")
+          ) {
             setSession(fresh);
             localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(fresh));
             setSelectedAddressId((prev) => prev || fresh.addresses[0]?.id || "");
           }
+        })
+        .catch(() => {
+          // Keep existing stored session if offline/transient error
+        });
+    }
+    if (
+      initialSupplierSession?.supplier?.id &&
+      initialSupplierSession?.supplier?.email
+    ) {
+      refreshSupplierSession({
+        supplier_id: initialSupplierSession.supplier.id,
+        email: initialSupplierSession.supplier.email,
+      })
+        .then((fresh) => {
+          setSupplierSession(fresh);
+          localStorage.setItem(PORTAL_SUPPLIER_SESSION_KEY, JSON.stringify(fresh));
         })
         .catch(() => {
           // Keep existing stored session if offline/transient error
@@ -276,12 +418,25 @@ export function App() {
       setAccountName(session.contact.contact_name || "");
       setAccountPhone(session.contact.phone || "");
       setAccountRole(session.contact.role || "");
+    } else if (supplierSession?.supplier) {
+      setAccountName(supplierSession.supplier.contact_person || "");
+      setAccountPhone(supplierSession.supplier.phone || "");
+      setAccountRole(supplierSession.supplier.role || "");
     }
-  }, [session?.contact?.id, session?.contact?.contact_name, session?.contact?.phone, session?.contact?.role]);
+  }, [
+    session?.contact?.id,
+    session?.contact?.contact_name,
+    session?.contact?.phone,
+    session?.contact?.role,
+    supplierSession?.supplier?.id,
+    supplierSession?.supplier?.contact_person,
+    supplierSession?.supplier?.phone,
+    supplierSession?.supplier?.role,
+  ]);
 
   const handleSaveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!session) return;
+    if (!session && !supplierSession) return;
     const trimmedName = accountName.trim();
     if (!trimmedName) {
       notifications.show({
@@ -293,24 +448,52 @@ export function App() {
     }
     setSavingAccount(true);
     try {
-      const updatedContact = await updateB2bAccount({
-        contact_id: session.contact.id,
-        buyer_id: session.buyer.id,
-        contact_name: trimmedName,
-        phone: accountPhone.trim(),
-        role: accountRole.trim(),
-      });
-      const updatedSession: VerifiedBuyerSession = {
-        ...session,
-        contact: {
-          ...session.contact,
-          contact_name: updatedContact.contact_name,
-          phone: updatedContact.phone,
-          role: updatedContact.role,
-        },
-      };
-      setSession(updatedSession);
-      localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(updatedSession));
+      if (supplierSession) {
+        const updatedContact = await updateB2bAccount({
+          account_type: "supplier",
+          contact_id: supplierSession.supplier.contact_id || "",
+          supplier_id: supplierSession.supplier.id,
+          email: supplierSession.supplier.email,
+          contact_name: trimmedName,
+          phone: accountPhone.trim(),
+          role: accountRole.trim(),
+        });
+        const updatedSupplierSession: VerifiedSupplierSession = {
+          ...supplierSession,
+          supplier: {
+            ...supplierSession.supplier,
+            contact_id: updatedContact.id || supplierSession.supplier.contact_id,
+            contact_person: updatedContact.contact_name,
+            phone: updatedContact.phone,
+            role: updatedContact.role,
+          },
+        };
+        setSupplierSession(updatedSupplierSession);
+        localStorage.setItem(
+          PORTAL_SUPPLIER_SESSION_KEY,
+          JSON.stringify(updatedSupplierSession)
+        );
+      } else if (session) {
+        const updatedContact = await updateB2bAccount({
+          account_type: "buyer",
+          contact_id: session.contact.id,
+          buyer_id: session.buyer.id,
+          contact_name: trimmedName,
+          phone: accountPhone.trim(),
+          role: accountRole.trim(),
+        });
+        const updatedSession: VerifiedBuyerSession = {
+          ...session,
+          contact: {
+            ...session.contact,
+            contact_name: updatedContact.contact_name,
+            phone: updatedContact.phone,
+            role: updatedContact.role,
+          },
+        };
+        setSession(updatedSession);
+        localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(updatedSession));
+      }
       setEditingAccountField(null);
       notifications.show({
         color: "green",
@@ -376,6 +559,17 @@ export function App() {
     return sorted.length > 1 ? ["All", ...sorted] : sorted;
   }, [products]);
 
+  useEffect(() => {
+    if (!pathname.startsWith("/catalog/")) return;
+    const slug = pathname.slice("/catalog/".length).split("/")[0].toLowerCase();
+    if (!slug || slug === "all") {
+      setSelectedBrand("All");
+      return;
+    }
+    const matched = brands.find((b) => brandToSlug(b) === slug);
+    if (matched) setSelectedBrand(matched);
+  }, [pathname, brands]);
+
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return products.filter((p) => {
@@ -399,45 +593,96 @@ export function App() {
   );
   const inquiryLines = useMemo(() => Object.values(inquiryCart), [inquiryCart]);
 
+  const applyVerifiedSession = (
+    verified: VerifiedBuyerSession | VerifiedSupplierSession
+  ) => {
+    localStorage.removeItem(PORTAL_GUEST_UNTIL_KEY);
+    if ("account_type" in verified && verified.account_type === "supplier") {
+      setSession(null);
+      localStorage.removeItem(PORTAL_SESSION_KEY);
+      setSupplierSession(verified);
+      localStorage.setItem(PORTAL_SUPPLIER_SESSION_KEY, JSON.stringify(verified));
+    } else {
+      const buyerSess = verified as VerifiedBuyerSession;
+      setSupplierSession(null);
+      localStorage.removeItem(PORTAL_SUPPLIER_SESSION_KEY);
+      setSession(buyerSess);
+      localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(buyerSess));
+      setSelectedAddressId(buyerSess.addresses[0]?.id || "");
+    }
+    setGateActive(false);
+    setConfirmNewEmail(null);
+    setPasswordRequired(null);
+    setSupplierSetPassword(null);
+    setGatePasswordInput("");
+    setSupplierNewPassword("");
+    setSupplierConfirmPassword("");
+    navigate({ to: "/" });
+  };
+
   const handleGateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setGateError("");
     setGateLoading(true);
     try {
       const res = await checkB2bGate(companyCodeInput, emailInput, {
-        basicOnly: isMobile,
+        basicOnly: loginType === "buyer" ? isMobile : false,
+        accountType: loginType,
       });
       if (res.status === "confirm_new_email") {
+        setNewContactRole(
+          res.account_type === "supplier" ? "Supplier / Account" : "Buyer / Purchasing"
+        );
         setConfirmNewEmail(res);
+      } else if (res.status === "supplier_set_password") {
+        setSupplierNewPassword("");
+        setSupplierConfirmPassword("");
+        setSupplierSetPassword(res);
       } else if (res.status === "password_required") {
-        if (isMobile) {
+        if (isMobile && loginType === "buyer") {
           const basicRes = await checkB2bGate(res.company_code, res.email, {
             basicOnly: true,
+            accountType: "buyer",
           });
           if (basicRes.status === "verified") {
-            setSession(basicRes);
-            localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(basicRes));
-            localStorage.removeItem(PORTAL_GUEST_KEY);
-            setSelectedAddressId(basicRes.addresses[0]?.id || "");
-            setGateActive(false);
-            setConfirmNewEmail(null);
-            setPasswordRequired(null);
+            applyVerifiedSession(basicRes);
           }
         } else {
           setGatePasswordInput("");
           setPasswordRequired(res);
         }
-      } else {
-        setSession(res);
-        localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(res));
-        localStorage.removeItem(PORTAL_GUEST_KEY);
-        setSelectedAddressId(res.addresses[0]?.id || "");
-        setGateActive(false);
-        setConfirmNewEmail(null);
-        setPasswordRequired(null);
+      } else if (res.status === "verified") {
+        applyVerifiedSession(res);
       }
     } catch (err) {
       setGateError(err instanceof Error ? err.message : "Gate check failed");
+    } finally {
+      setGateLoading(false);
+    }
+  };
+
+  const handleSupplierSetPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supplierSetPassword) return;
+    setGateError("");
+    if (supplierNewPassword.trim().length < 4) {
+      setGateError("Password must be at least 4 characters.");
+      return;
+    }
+    if (supplierNewPassword !== supplierConfirmPassword) {
+      setGateError("Passwords do not match.");
+      return;
+    }
+    setGateLoading(true);
+    try {
+      const verified = await setSupplierTradePassword({
+        supplier_id: supplierSetPassword.supplier_id,
+        email: supplierSetPassword.email,
+        password: supplierNewPassword,
+      });
+      applyVerifiedSession(verified);
+    } catch (err) {
+      setGateError(err instanceof Error ? err.message : "Could not set password");
     } finally {
       setGateLoading(false);
     }
@@ -452,16 +697,13 @@ export function App() {
       const res = await checkB2bGate(
         passwordRequired.company_code,
         passwordRequired.email,
-        { password: gatePasswordInput }
+        {
+          password: gatePasswordInput,
+          accountType: passwordRequired.account_type || loginType,
+        }
       );
       if (res.status === "verified") {
-        setSession(res);
-        localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(res));
-        localStorage.removeItem(PORTAL_GUEST_KEY);
-        setSelectedAddressId(res.addresses[0]?.id || "");
-        setGateActive(false);
-        setPasswordRequired(null);
-        setGatePasswordInput("");
+        applyVerifiedSession(res);
       }
     } catch (err) {
       setGateError(err instanceof Error ? err.message : "Invalid password");
@@ -478,16 +720,10 @@ export function App() {
       const res = await checkB2bGate(
         passwordRequired.company_code,
         passwordRequired.email,
-        { basicOnly: true }
+        { basicOnly: true, accountType: "buyer" }
       );
       if (res.status === "verified") {
-        setSession(res);
-        localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(res));
-        localStorage.removeItem(PORTAL_GUEST_KEY);
-        setSelectedAddressId(res.addresses[0]?.id || "");
-        setGateActive(false);
-        setPasswordRequired(null);
-        setGatePasswordInput("");
+        applyVerifiedSession(res);
       }
     } catch (err) {
       setGateError(err instanceof Error ? err.message : "Could not continue");
@@ -501,19 +737,26 @@ export function App() {
     setGateError("");
     setGateLoading(true);
     try {
-      const verified = await confirmB2bNewEmail({
+      const res = await confirmB2bNewEmail({
         company_code: confirmNewEmail.company_code,
         email: confirmNewEmail.email,
+        account_type: confirmNewEmail.account_type || loginType,
         contact_name: newContactName,
         phone: newContactPhone,
         role: newContactRole,
       });
-      setSession(verified);
-      localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(verified));
-      localStorage.removeItem(PORTAL_GUEST_KEY);
-      setSelectedAddressId(verified.addresses[0]?.id || "");
-      setGateActive(false);
-      setConfirmNewEmail(null);
+      if (res.status === "supplier_set_password") {
+        setConfirmNewEmail(null);
+        setSupplierNewPassword("");
+        setSupplierConfirmPassword("");
+        setSupplierSetPassword(res);
+      } else if (res.status === "password_required") {
+        setConfirmNewEmail(null);
+        setGatePasswordInput("");
+        setPasswordRequired(res);
+      } else if (res.status === "verified") {
+        applyVerifiedSession(res);
+      }
     } catch (err) {
       setGateError(err instanceof Error ? err.message : "Could not continue");
     } finally {
@@ -686,41 +929,89 @@ export function App() {
   // ── Full-Screen Entry Gatekeeper (Not a popup) ────────────────────────────
   if (gateActive) {
     return (
-      <Center
-        mih="100vh"
-        bg={computedColorScheme === "dark" ? "dark.8" : "gray.0"}
-        p="md"
+      <AuthSplitLayout
+        versionLabel={appVersions.ot_version}
+        colorScheme={computedColorScheme === "dark" ? "dark" : "light"}
+        onToggleColorScheme={() =>
+          setColorScheme(computedColorScheme === "dark" ? "light" : "dark")
+        }
       >
-        <Paper
-          withBorder
-          radius="lg"
-          p={0}
-          w="100%"
-          maw={430}
-          shadow="sm"
-          style={{ overflow: "hidden" }}
-        >
-          <Center bg="#1C2818" w="100%" h={112} px="md" py="sm">
-            <Image
-              src="/logo-official.png"
-              alt="HSG Global"
-              w="100%"
-              h="100%"
-              fit="contain"
-            />
-          </Center>
-          <Stack gap="md" p="xl">
+              <Stack gap="md">
+                <Box ta="center">
+                  <Text size="lg" fw={700}>
+                    HSG Global Trade
+                  </Text>
+                  <Text size="xs" c="dimmed" mt={4}>
+                    Wholesale ordering and trade portal for HSG Global partners.
+                  </Text>
+                </Box>
 
-            <Box ta="center">
-              <Text size="lg" fw={700}>
-                B2B Direct Purchase
-              </Text>
-              <Text size="xs" c="dimmed" mt={4}>
-                Wholesale ordering and quotation portal for HSG Global trade partners.
-              </Text>
-            </Box>
+                <SegmentedControl
+                  fullWidth
+                  color="hsg"
+                  value={loginType}
+                  onChange={(val) => {
+                    setLoginType(val === "supplier" ? "supplier" : "buyer");
+                    setGateError("");
+                    setPasswordRequired(null);
+                    setConfirmNewEmail(null);
+                    setSupplierSetPassword(null);
+                  }}
+                  data={[
+                    { label: "Buyer", value: "buyer" },
+                    { label: "Supplier", value: "supplier" },
+                  ]}
+                />
 
-            {passwordRequired ? (
+            {supplierSetPassword ? (
+              <form onSubmit={handleSupplierSetPasswordSubmit}>
+                <Stack gap="sm">
+                  <Alert color="blue" variant="light">
+                    <Text size="xs">
+                      Welcome, <strong>{supplierSetPassword.supplier_name}</strong>. Set a
+                      password to submit your Supplier Trade account activation request.
+                    </Text>
+                  </Alert>
+
+                  <PasswordInput
+                    label="New Password"
+                    placeholder="Minimum 4 characters"
+                    required
+                    value={supplierNewPassword}
+                    onChange={(e) => setSupplierNewPassword(e.currentTarget.value)}
+                  />
+                  <PasswordInput
+                    label="Confirm Password"
+                    placeholder="Re-enter password"
+                    required
+                    value={supplierConfirmPassword}
+                    onChange={(e) => setSupplierConfirmPassword(e.currentTarget.value)}
+                  />
+
+                  {gateError && (
+                    <Alert color="red" variant="light" p="xs">
+                      <Text size="xs">{gateError}</Text>
+                    </Alert>
+                  )}
+
+                  <Button type="submit" fullWidth loading={gateLoading}>
+                    Set Password &amp; Request Activation
+                  </Button>
+
+                  <Button
+                    variant="default"
+                    size="xs"
+                    disabled={gateLoading}
+                    onClick={() => {
+                      setSupplierSetPassword(null);
+                      setGateError("");
+                    }}
+                  >
+                    Back
+                  </Button>
+                </Stack>
+              </form>
+            ) : passwordRequired ? (
               <form onSubmit={handlePasswordSubmit}>
                 <Stack gap="sm">
                   <Alert color="green" variant="light">
@@ -729,8 +1020,8 @@ export function App() {
                       <strong>
                         {passwordRequired.contact_name || passwordRequired.email}
                       </strong>{" "}
-                      ({passwordRequired.buyer_name}). Your account is approved for
-                      full portal access. Enter your password to continue.
+                      ({passwordRequired.supplier_name || passwordRequired.buyer_name}). Enter
+                      your password to continue.
                     </Text>
                   </Alert>
 
@@ -749,7 +1040,7 @@ export function App() {
                   )}
 
                   <Button type="submit" fullWidth loading={gateLoading}>
-                    Sign In with Full Access
+                    Sign In
                   </Button>
 
                   <Group grow>
@@ -764,14 +1055,16 @@ export function App() {
                     >
                       Back
                     </Button>
-                    <Button
-                      variant="subtle"
-                      size="xs"
-                      disabled={gateLoading}
-                      onClick={() => void handleContinueBasicMode()}
-                    >
-                      Continue Basic Mode
-                    </Button>
+                    {passwordRequired.account_type !== "supplier" && (
+                      <Button
+                        variant="subtle"
+                        size="xs"
+                        disabled={gateLoading}
+                        onClick={() => void handleContinueBasicMode()}
+                      >
+                        Continue Basic Mode
+                      </Button>
+                    )}
                   </Group>
                 </Stack>
               </form>
@@ -808,9 +1101,15 @@ export function App() {
                     fullWidth
                     onClick={() => {
                       setSession(null);
+                      setSupplierSession(null);
                       localStorage.removeItem(PORTAL_SESSION_KEY);
-                      localStorage.setItem(PORTAL_GUEST_KEY, "1");
+                      localStorage.removeItem(PORTAL_SUPPLIER_SESSION_KEY);
+                      localStorage.setItem(
+                        PORTAL_GUEST_UNTIL_KEY,
+                        String(Date.now() + GUEST_SKIP_TTL_MS)
+                      );
                       setGateActive(false);
+                      navigate({ to: "/", hash: "catalog" });
                     }}
                   >
                     Skip &amp; Browse Catalog
@@ -872,537 +1171,531 @@ export function App() {
                 </Group>
               </Stack>
             )}
-          </Stack>
-        </Paper>
-      </Center>
+              </Stack>
+      </AuthSplitLayout>
     );
   }
 
   const handleOpenGate = () => {
     setGateActive(true);
+    navigate({ to: "/login" });
   };
 
   const handleSwitchBuyer = () => {
     setSession(null);
-    setActiveSection("catalog");
+    setSupplierSession(null);
     localStorage.removeItem(PORTAL_SESSION_KEY);
-    localStorage.removeItem(PORTAL_GUEST_KEY);
+    localStorage.removeItem(PORTAL_SUPPLIER_SESSION_KEY);
+    localStorage.removeItem(PORTAL_GUEST_UNTIL_KEY);
     setOrderCart({});
     setInquiryCart({});
     setGateActive(true);
+    navigate({ to: "/login" });
   };
+
+  const navSections: OrbitNavSection[] = [
+    ...(session || supplierSession
+      ? [
+          {
+            id: "dash",
+            label: "Dashboard",
+            icon: IconLayoutDashboard,
+            links: [
+              {
+                label: "Overview",
+                active: pathname === "/",
+                onClick: () => setActiveSection("dash"),
+              },
+            ],
+          },
+        ]
+      : []),
+    ...(!supplierSession
+      ? [
+          {
+            id: "catalog",
+            label: "Catalog",
+            icon: IconPackage,
+            links: brands.map((brand) => {
+              const slug = brandToSlug(brand);
+              return {
+                label: brand === "All" ? "All Products" : brand,
+                active:
+                  selectedBrand === brand ||
+                  (selectedBrand === "All" && brands.length === 1),
+                onClick: () => {
+                  setSelectedBrand(brand);
+                  if (session) {
+                    navigate({ to: "/catalog/$brand", params: { brand: slug } });
+                  }
+                },
+              };
+            }),
+          },
+        ]
+      : []),
+    ...(canFullAccess
+      ? [
+          {
+            id: "orders",
+            label: "B2B",
+            icon: IconClipboardList,
+            links: [
+              {
+                label: "Order History",
+                active: ordersPage === "history",
+                onClick: () => setOrdersPage("history"),
+              },
+              {
+                label: "Listing Price",
+                active: ordersPage === "listing-price",
+                onClick: () => setOrdersPage("listing-price"),
+              },
+              {
+                label: "Documents",
+                active: ordersPage === "documents",
+                onClick: () => setOrdersPage("documents"),
+              },
+            ],
+          },
+        ]
+      : []),
+    ...(supplierSession?.supplier?.on_consignment
+      ? [
+          {
+            id: "consignment",
+            label: "Consignment",
+            icon: IconArrowsLeftRight,
+            links: [
+              {
+                label: "Goods Registry",
+                active: activeSection === "consignment" && consignmentPage === "goods",
+                onClick: () => setConsignmentPage("goods"),
+              },
+              {
+                label: "Orders Registry",
+                active: activeSection === "consignment" && consignmentPage === "orders",
+                onClick: () => setConsignmentPage("orders"),
+              },
+              {
+                label: "Stock Inventory",
+                active: activeSection === "consignment" && consignmentPage === "stock",
+                onClick: () => setConsignmentPage("stock"),
+              },
+              {
+                label: "Scan Sales",
+                active: activeSection === "consignment" && consignmentPage === "scan-sales",
+                onClick: () => setConsignmentPage("scan-sales"),
+              },
+            ],
+          },
+        ]
+      : []),
+    ...(session || supplierSession
+      ? [
+          {
+            id: "setting",
+            label: "Setting",
+            icon: IconSettings,
+            links: [
+              {
+                label: "Account",
+                active: settingPage === "profile",
+                onClick: () => setSettingPage("profile"),
+              },
+              ...(canFullAccess
+                ? [
+                    {
+                      label: "Address Registry",
+                      active: settingPage === "outlets",
+                      onClick: () => setSettingPage("outlets"),
+                    },
+                  ]
+                : []),
+            ],
+          },
+        ]
+      : []),
+  ];
 
   return (
     <>
-      <AppShell
-        layout="alt"
-        header={{ height: 56 }}
-        navbar={{
-          width: collapsed ? 60 : 260,
-          breakpoint: "sm",
-          collapsed: { mobile: !mobileNavOpened },
+      <OrbitAppShell
+        sections={navSections}
+        activeSectionId={activeSection}
+        onSelectSection={(id) =>
+          setActiveSection(id as "dash" | "catalog" | "orders" | "consignment" | "setting")
+        }
+        collapsed={collapsed}
+        onToggleCollapse={() => setCollapsed((c) => !c)}
+        mobileNavOpened={mobileNavOpened}
+        onToggleMobileNav={toggleMobileNav}
+        onCloseMobileNav={closeMobileNav}
+        versionLabel={appVersions.ot_version}
+        colorScheme={computedColorScheme === "dark" ? "dark" : "light"}
+        onToggleColorScheme={() =>
+          setColorScheme(computedColorScheme === "dark" ? "light" : "dark")
+        }
+        onRefresh={() => {
+          queryClient.invalidateQueries();
+          window.dispatchEvent(new CustomEvent("db-refresh"));
         }}
-        transitionDuration={260}
-        transitionTimingFunction="cubic-bezier(0.22, 1, 0.36, 1)"
-        padding={{ base: 0, sm: "md" }}
-        bg={computedColorScheme === "dark" ? "dark.8" : "gray.0"}
-      >
-        <AppShell.Navbar style={{ overflow: "hidden" }}>
-          <Stack h="100%" w={260} gap={0} style={{ overflow: "hidden" }}>
-            {/* Top Brand Logo (100% same as Project12, zero padding) */}
-            <Box
-              w="100%"
-              h={collapsed ? 56 : 112}
-              bg="#1C2818"
-              style={{
-                position: "relative",
-                overflow: "hidden",
-                flexShrink: 0,
-                transition: "height 260ms cubic-bezier(0.22, 1, 0.36, 1)",
-              }}
-            >
-              <Center
-                w={60}
-                h={56}
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  opacity: collapsed ? 1 : 0,
-                  transition: "opacity 240ms ease",
-                  willChange: "opacity",
-                  pointerEvents: "none",
-                }}
-              >
-                <Image
-                  src="/logo-icon-white.png"
-                  alt="HSG Global"
-                  h={28}
-                  w="auto"
-                  fit="contain"
-                />
-              </Center>
-
-              <Center
-                w={260}
-                h={112}
-                px="sm"
-                py="xs"
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  opacity: collapsed ? 0 : 1,
-                  transform: collapsed ? "translateX(-24px)" : "translateX(0)",
-                  transition:
-                    "opacity 360ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1)",
-                  willChange: "transform, opacity",
-                  pointerEvents: "none",
-                }}
-              >
-                <Image
-                  src="/logo-official.png"
-                  alt="HSG Global"
-                  w={236}
-                  h={96}
-                  fit="contain"
-                />
-              </Center>
-
-              <ActionIcon
-                hiddenFrom="sm"
-                variant="subtle"
-                color="gray"
+        headerLeftSlot={
+          session || supplierSession ? (
+            <Text size="sm" fw={600} truncate maw={{ base: 140, sm: 320 }}>
+              {session
+                ? session.buyer.buyer_name
+                : supplierSession?.supplier.supplier_name}
+            </Text>
+          ) : null
+        }
+        headerRightSlot={
+          <>
+            {activeSection === "catalog" && totalOrderUnits > 0 && (
+              <Button
                 size="sm"
-                aria-label="Close menu"
-                onClick={closeMobileNav}
-                pos="absolute"
-                top={8}
-                right={8}
-                style={{ color: "#ffffff" }}
-              >
-                <IconX size={18} />
-              </ActionIcon>
-            </Box>
-
-            {/* Two-Column Sidebar Body (100% same as Project12: Icon Rail + Sub-Menu) */}
-            <Flex flex={1} mih={0} w={260} style={{ overflow: "hidden" }}>
-              {/* Section 1: Fixed Parent Icon Rail */}
-              <Stack
-                w={60}
-                h="100%"
-                gap={0}
-                align="center"
-                bg="var(--mantine-color-body)"
-                style={{
-                  flexShrink: 0,
-                  position: "relative",
-                  zIndex: 2,
-                  borderRight: "1px solid var(--mantine-color-default-border)",
+                px={{ base: "xs", sm: "sm" }}
+                color="hsg"
+                leftSection={<IconShoppingCart size={16} />}
+                onClick={() => {
+                  setSubmittedResult(null);
+                  setActiveModal("order");
                 }}
+                style={{ flexShrink: 0 }}
               >
-                <Stack gap="xs" py="sm" align="center" flex={1}>
-                  <Tooltip label="Catalog" position="right">
-                    <UnstyledButton
-                      className="p12-rail-btn"
-                      data-active={activeSection === "catalog" || undefined}
-                      aria-label="Catalog"
-                      onClick={() => {
-                        setActiveSection("catalog");
-                        if (collapsed) setCollapsed(false);
-                      }}
-                    >
-                      <IconPackage size={20} stroke={1.6} />
-                    </UnstyledButton>
-                  </Tooltip>
+                <Text span visibleFrom="sm" mr={4}>
+                  Order
+                </Text>
+                ({totalOrderUnits})
+              </Button>
+            )}
 
-                  {canFullAccess && (
-                    <Tooltip label="Orders" position="right">
-                      <UnstyledButton
-                        className="p12-rail-btn"
-                        data-active={activeSection === "orders" || undefined}
-                        aria-label="Orders"
-                        onClick={() => {
-                          setActiveSection("orders");
-                          if (collapsed) setCollapsed(false);
-                        }}
-                      >
-                        <IconClipboardList size={20} stroke={1.6} />
-                      </UnstyledButton>
-                    </Tooltip>
-                  )}
+            {activeSection === "catalog" && inquiryLines.length > 0 && (
+              <Button
+                size="sm"
+                px={{ base: "xs", sm: "sm" }}
+                color="orange"
+                variant="light"
+                leftSection={<IconMail size={16} />}
+                onClick={() => {
+                  setSubmittedResult(null);
+                  setActiveModal("inquiry");
+                }}
+                style={{ flexShrink: 0 }}
+              >
+                <Text span visibleFrom="sm" mr={4}>
+                  Inquiry
+                </Text>
+                ({inquiryLines.length})
+              </Button>
+            )}
 
-                  {session && (
-                    <Tooltip label="Setting" position="right">
-                      <UnstyledButton
-                        className="p12-rail-btn"
-                        data-active={activeSection === "setting" || undefined}
-                        aria-label="Setting"
-                        onClick={() => {
-                          setActiveSection("setting");
-                          if (collapsed) setCollapsed(false);
-                        }}
-                      >
-                        <IconSettings size={20} stroke={1.6} />
-                      </UnstyledButton>
-                    </Tooltip>
-                  )}
-                </Stack>
+            {(session || supplierSession) && (
+              <Text
+                size="sm"
+                c="dimmed"
+                fw={500}
+                visibleFrom="sm"
+                style={{ cursor: "pointer" }}
+                onClick={() => navigate({ to: "/setting/account" })}
+              >
+                {supplierSession
+                  ? supplierSession.supplier.contact_person ||
+                    supplierSession.supplier.email
+                  : session?.contact.contact_name}
+              </Text>
+            )}
 
-                {collapsed && (
-                  <Box pb="md">
-                    <Tooltip label={session ? "Log Out" : "Buyer Login"} position="right">
-                      <ActionIcon
-                        variant="light"
-                        color={session ? "red" : "hsg"}
-                        size="lg"
-                        aria-label={session ? "Log Out" : "Buyer Login"}
-                        onClick={session ? handleSwitchBuyer : handleOpenGate}
-                      >
-                        {session ? <IconLogout size={18} /> : <IconLogin size={18} />}
-                      </ActionIcon>
-                    </Tooltip>
-                  </Box>
+            <Tooltip
+              label={session || supplierSession ? "Sign out" : "Trade Login"}
+            >
+              <ActionIcon
+                variant="default"
+                size="lg"
+                aria-label={
+                  session || supplierSession ? "Sign out" : "Trade Login"
+                }
+                onClick={
+                  session || supplierSession
+                    ? handleSwitchBuyer
+                    : handleOpenGate
+                }
+              >
+                {session || supplierSession ? (
+                  <IconLogout size={18} stroke={1.6} />
+                ) : (
+                  <IconLogin size={18} stroke={1.6} />
                 )}
-              </Stack>
-
-              {/* Section 2: Sub-Menu List Panel */}
-              <Box
-                w={200}
-                h="100%"
-                style={{
-                  flexShrink: 0,
-                  overflow: "hidden",
-                  position: "relative",
-                  zIndex: 1,
-                }}
+              </ActionIcon>
+            </Tooltip>
+          </>
+        }
+      >
+          {activeSection === "dash" && supplierSession ? (
+            supplierSession.portal_access_level !== "approved" ? (
+              <PageShell
+                scrollable
+                mobileBottomPadding={120}
+                title="Trader Dashboard"
+                subtitle={`${supplierSession.supplier.supplier_name} (${supplierSession.supplier.company_code})`}
               >
-                <Stack
-                  w={200}
-                  h="100%"
-                  gap={0}
-                  style={{
-                    transform: collapsed ? "translateX(-100%)" : "translateX(0)",
-                    transition: "transform 260ms cubic-bezier(0.22, 1, 0.36, 1)",
-                    willChange: "transform",
-                    pointerEvents: collapsed ? "none" : "auto",
-                  }}
-                >
-                  <Group
-                    h={44}
-                    px="md"
-                    wrap="nowrap"
-                    style={{
-                      flexShrink: 0,
-                      borderBottom: "1px solid var(--mantine-color-default-border)",
-                    }}
-                  >
-                    <Text size="sm" fw={600} truncate>
-                      {activeSection === "orders"
-                        ? "Orders"
-                        : activeSection === "setting"
-                        ? "Setting"
-                        : "Catalog"}
+                <Card withBorder radius="md" p="xl" maw={560}>
+                  <Stack gap="sm">
+                    <Text size="md" fw={700}>
+                      Pending Trade Account Activation
                     </Text>
-                  </Group>
+                    <Text size="sm" c="dimmed">
+                      Your Supplier Trade account request has been submitted and is pending
+                      administrator approval.
+                    </Text>
+                    <Text size="sm">
+                      Please contact{" "}
+                      <Anchor href={`mailto:${b2bContactEmail}`} fw={600} c="hsg">
+                        {b2bContactEmail}
+                      </Anchor>{" "}
+                      to activate your Trade account.
+                    </Text>
+                  </Stack>
+                </Card>
+              </PageShell>
+            ) : (
+              <PageShell
+                scrollable
+                mobileBottomPadding={120}
+                title="Trader Dashboard"
+                subtitle={`${supplierSession.supplier.supplier_name} (${supplierSession.supplier.company_code})`}
+              >
+                <SimpleGrid cols={{ base: 1, sm: 2, md: 3 }} spacing="md" maw={900}>
+                  <Card withBorder radius="md" p="md">
+                    <Text size="xs" c="dimmed" fw={600}>
+                      Account Type
+                    </Text>
+                    <Text size="md" fw={700} mt={4}>
+                      Supplier
+                    </Text>
+                  </Card>
+                  <Card withBorder radius="md" p="md">
+                    <Text size="xs" c="dimmed" fw={600}>
+                      Company Code
+                    </Text>
+                    <Text size="md" fw={700} mt={4}>
+                      {supplierSession.supplier.company_code}
+                    </Text>
+                  </Card>
+                  <Card withBorder radius="md" p="md">
+                    <Text size="xs" c="dimmed" fw={600}>
+                      Account Status
+                    </Text>
+                    <Text size="md" fw={700} c="green.7" mt={4}>
+                      Active
+                    </Text>
+                  </Card>
+                </SimpleGrid>
+              </PageShell>
+            )
+          ) : activeSection === "dash" && session ? (
+            <PageShell
+              scrollable
+              mobileBottomPadding={120}
+              title="Trader Dashboard"
+              subtitle={`${session.buyer.buyer_name} (${session.buyer.company_code})`}
+            >
+              <Stack gap="md" maw={900}>
+                <SimpleGrid cols={{ base: 1, sm: 2, md: 3 }} spacing="md">
+                  <Card withBorder radius="md" p="md">
+                    <Text size="xs" c="dimmed" fw={600}>
+                      Account Type
+                    </Text>
+                    <Text size="md" fw={700} mt={4}>
+                      Buyer
+                    </Text>
+                  </Card>
+                  <Card withBorder radius="md" p="md">
+                    <Text size="xs" c="dimmed" fw={600}>
+                      Portal Access
+                    </Text>
+                    <Text size="md" fw={700} mt={4}>
+                      {canFullAccess ? "Full Access" : "Basic Mode"}
+                    </Text>
+                  </Card>
+                  <Card withBorder radius="md" p="md">
+                    <Text size="xs" c="dimmed" fw={600}>
+                      Contact
+                    </Text>
+                    <Text size="md" fw={700} mt={4} truncate>
+                      {session.contact.contact_name || session.contact.email}
+                    </Text>
+                  </Card>
+                </SimpleGrid>
+                <Group gap="sm">
+                  <Button onClick={() => setActiveSection("catalog")}>
+                    Browse Catalog
+                  </Button>
+                  {canFullAccess && (
+                    <Button variant="default" onClick={() => setActiveSection("orders")}>
+                      View Orders
+                    </Button>
+                  )}
+                  <Button variant="default" onClick={() => setActiveSection("setting")}>
+                    Account Settings
+                  </Button>
+                </Group>
+              </Stack>
+            </PageShell>
+          ) : activeSection === "setting" && supplierSession ? (
+            <PageShell
+              scrollable
+              mobileBottomPadding={120}
+              title="Profile"
+              subtitle="View and update your supplier contact details and portal security."
+            >
+              <Box maw={640}>
+                <Stack gap="sm">
+                  <ProfileFieldRow
+                    label="Company"
+                    value={supplierSession.supplier.supplier_name || "-"}
+                  />
+                  <Divider />
 
-                  <ScrollArea flex={1} p="xs">
-                    <Stack gap={4}>
-                      {activeSection === "orders" ? (
-                        <>
-                          <NavLink
-                            label="Order History"
-                            active={ordersPage === "history"}
-                            onClick={() => {
-                              setOrdersPage("history");
-                              closeMobileNav();
-                            }}
-                          />
-                          <NavLink
-                            label="Listing Price"
-                            active={ordersPage === "listing-price"}
-                            onClick={() => {
-                              setOrdersPage("listing-price");
-                              closeMobileNav();
-                            }}
-                          />
-                          <NavLink
-                            label="Documents"
-                            active={ordersPage === "documents"}
-                            onClick={() => {
-                              setOrdersPage("documents");
-                              closeMobileNav();
-                            }}
-                          />
-                        </>
-                      ) : activeSection === "setting" ? (
-                        <>
-                          <NavLink
-                            label="Profile"
-                            active={settingPage === "profile"}
-                            onClick={() => {
-                              setSettingPage("profile");
-                              closeMobileNav();
-                            }}
-                          />
-                          {canFullAccess && (
-                            <NavLink
-                              label="Outlet Address"
-                              active={settingPage === "outlets"}
-                              onClick={() => {
-                                setSettingPage("outlets");
-                                closeMobileNav();
-                              }}
-                            />
-                          )}
-                        </>
-                      ) : (
-                        brands.map((brand) => {
-                          const isActive =
-                            selectedBrand === brand ||
-                            (selectedBrand === "All" && brands.length === 1);
-                          return (
-                            <NavLink
-                              key={brand}
-                              label={brand === "All" ? "All Products" : brand}
-                              active={isActive}
-                              onClick={() => {
-                                setSelectedBrand(brand);
-                                closeMobileNav();
-                              }}
-                            />
-                          );
-                        })
-                      )}
-                    </Stack>
-                  </ScrollArea>
+                  <ProfileFieldRow
+                    label="Company Code"
+                    value={supplierSession.supplier.company_code || "-"}
+                  />
+                  <Divider />
+
+                  <ProfileFieldRow
+                    label="Display Name"
+                    value={supplierSession.supplier.contact_person || "-"}
+                    action={
+                      <Button
+                        size="compact-xs"
+                        variant="default"
+                        onClick={() => {
+                          setAccountName(supplierSession.supplier.contact_person || "");
+                          setEditingAccountField("name");
+                        }}
+                      >
+                        Edit
+                      </Button>
+                    }
+                  />
+                  <Divider />
+
+                  <ProfileFieldRow
+                    label="Email"
+                    value={supplierSession.supplier.email || "-"}
+                  />
+                  <Divider />
+
+                  <ProfileFieldRow
+                    label="Phone Number"
+                    value={supplierSession.supplier.phone || "-"}
+                    action={
+                      <Button
+                        size="compact-xs"
+                        variant="default"
+                        onClick={() => {
+                          setAccountPhone(supplierSession.supplier.phone || "");
+                          setEditingAccountField("phone");
+                        }}
+                      >
+                        Edit
+                      </Button>
+                    }
+                  />
+                  <Divider />
+
+                  <ProfileFieldRow
+                    label="Role"
+                    value={supplierSession.supplier.role || "-"}
+                    action={
+                      <Button
+                        size="compact-xs"
+                        variant="default"
+                        onClick={() => {
+                          setAccountRole(supplierSession.supplier.role || "");
+                          setEditingAccountField("role");
+                        }}
+                      >
+                        Edit
+                      </Button>
+                    }
+                  />
+                  <Divider />
+
+                  <ProfileFieldRow
+                    label="Password"
+                    value={
+                      <Box>
+                        <Text size="sm" fw={500}>
+                          Password Set
+                        </Text>
+                        <Text size="xs" c="dimmed">
+                          Last changed:{" "}
+                          {(() => {
+                            const raw =
+                              supplierSession.supplier.portal_requested_at ||
+                              supplierSession.supplier.portal_approved_at;
+                            if (!raw) return "-";
+                            const s = String(raw).trim();
+                            const num = Number(s);
+                            const d =
+                              /^\d{10,13}$/.test(s) && Number.isFinite(num)
+                                ? new Date(s.length === 10 ? num * 1000 : num)
+                                : new Date(s);
+                            if (Number.isNaN(d.getTime())) return s;
+                            return `${String(d.getDate()).padStart(2, "0")}/${String(
+                              d.getMonth() + 1
+                            ).padStart(2, "0")}/${d.getFullYear()}`;
+                          })()}
+                        </Text>
+                      </Box>
+                    }
+                    action={
+                      <Button
+                        size="compact-xs"
+                        variant="default"
+                        onClick={() => {
+                          setCurrentPasswordInput("");
+                          setNewPasswordInput("");
+                          setConfirmPasswordInput("");
+                          setChangePasswordError("");
+                          setEditingAccountField("password");
+                        }}
+                      >
+                        Change
+                      </Button>
+                    }
+                  />
+                  <Divider />
+
+                  <ProfileFieldRow
+                    label="Status"
+                    value={
+                      <Text
+                        size="sm"
+                        fw={600}
+                        c={
+                          supplierSession.portal_access_level === "approved"
+                            ? "green.7"
+                            : "orange.7"
+                        }
+                      >
+                        {supplierSession.portal_access_level === "approved"
+                          ? "Active"
+                          : "Pending Activation"}
+                      </Text>
+                    }
+                  />
                 </Stack>
               </Box>
-            </Flex>
-
-            {/* Bottom Buyer Login / Log Out — full width of side panel */}
-            {!collapsed && (
-              <Stack
-                gap="xs"
-                px="sm"
-                pt="sm"
-                pb={14}
-                style={{
-                  flexShrink: 0,
-                  borderTop: "1px solid var(--mantine-color-default-border)",
-                }}
-              >
-                {session ? (
-                  <>
-                    <Box px={4}>
-                      <Text size="xs" fw={700} truncate>
-                        {session.buyer.buyer_name}
-                      </Text>
-                      <Text size="xs" c="dimmed" truncate>
-                        {session.contact.contact_name}
-                      </Text>
-                    </Box>
-                    <Button
-                      fullWidth
-                      variant="light"
-                      color="red"
-                      size="sm"
-                      leftSection={<IconLogout size={15} />}
-                      onClick={() => {
-                        closeMobileNav();
-                        handleSwitchBuyer();
-                      }}
-                    >
-                      Log Out
-                    </Button>
-                  </>
-                ) : (
-                  <Button
-                    fullWidth
-                    variant="light"
-                    size="sm"
-                    leftSection={<IconLogin size={15} />}
-                    onClick={() => {
-                      closeMobileNav();
-                      handleOpenGate();
-                    }}
-                  >
-                    Buyer Login
-                  </Button>
-                )}
-              </Stack>
-            )}
-
-            {!collapsed && (
-              <Group
-                px="md"
-                py="sm"
-                gap="sm"
-                wrap="nowrap"
-                align="center"
-                style={{
-                  flexShrink: 0,
-                  borderTop: "1px solid var(--mantine-color-default-border)",
-                }}
-              >
-                <Image
-                  src="/orbit-footer-logo.png"
-                  alt="Orbit"
-                  h={30}
-                  w="auto"
-                  fit="contain"
-                  style={{
-                    flexShrink: 0,
-                    filter:
-                      computedColorScheme === "dark" ? "invert(1)" : undefined,
-                  }}
-                />
-                <Box miw={0} flex={1}>
-                  <Text size="xs" fw={600} lh={1.3} truncate>
-                    HSG Global Pte Ltd
-                  </Text>
-                  <Text size="11px" c="dimmed" lh={1.3} truncate>
-                    {appVersions.ot_version}
-                  </Text>
-                </Box>
-              </Group>
-            )}
-          </Stack>
-        </AppShell.Navbar>
-
-        <AppShell.Header>
-          <Group h="100%" px="md" justify="space-between" wrap="nowrap" gap="sm">
-            {/* Left: Mobile Burger / Desktop Collapse Button (same as Project12) */}
-            <Group gap="sm" wrap="nowrap">
-              <Burger
-                opened={mobileNavOpened}
-                onClick={toggleMobileNav}
-                hiddenFrom="sm"
-                size="sm"
-              />
-              <Tooltip label={collapsed ? "Expand menu" : "Collapse menu"}>
-                <ActionIcon
-                  visibleFrom="sm"
-                  variant="default"
-                  size="lg"
-                  onClick={() => setCollapsed((c) => !c)}
-                  aria-label="Toggle sidebar"
-                >
-                  {collapsed ? (
-                    <IconLayoutSidebarLeftExpand size={18} stroke={1.6} />
-                  ) : (
-                    <IconLayoutSidebarLeftCollapse size={18} stroke={1.6} />
-                  )}
-                </ActionIcon>
-              </Tooltip>
-            </Group>
-
-            {/* Right: Catalog Search/Cart OR Global Refresh & Theme Toggle */}
-            <Group gap="sm" wrap="nowrap" justify="flex-end" flex={1} miw={0}>
-              {activeSection === "catalog" ? (
-                <>
-                  <TextInput
-                    placeholder="Search SKU, product, barcode..."
-                    leftSection={<IconSearch size={15} />}
-                    value={search}
-                    onChange={(e) => setSearch(e.currentTarget.value)}
-                    flex={1}
-                    maw={340}
-                    miw={120}
-                    size="sm"
-                  />
-
-                  {totalOrderUnits > 0 && (
-                    <Button
-                      size="sm"
-                      px={{ base: "xs", sm: "sm" }}
-                      color="hsg"
-                      leftSection={<IconShoppingCart size={16} />}
-                      onClick={() => {
-                        setSubmittedResult(null);
-                        setActiveModal("order");
-                      }}
-                      style={{ flexShrink: 0 }}
-                    >
-                      <Text span visibleFrom="sm" mr={4}>
-                        Order
-                      </Text>
-                      ({totalOrderUnits})
-                    </Button>
-                  )}
-
-                  {inquiryLines.length > 0 && (
-                    <Button
-                      size="sm"
-                      px={{ base: "xs", sm: "sm" }}
-                      color="orange"
-                      variant="light"
-                      leftSection={<IconMail size={16} />}
-                      onClick={() => {
-                        setSubmittedResult(null);
-                        setActiveModal("inquiry");
-                      }}
-                      style={{ flexShrink: 0 }}
-                    >
-                      <Text span visibleFrom="sm" mr={4}>
-                        Inquiry
-                      </Text>
-                      ({inquiryLines.length})
-                    </Button>
-                  )}
-                </>
-              ) : (
-                <Group gap="xs" wrap="nowrap">
-                  <Tooltip label="Refresh">
-                    <ActionIcon
-                      id="global-refresh-button"
-                      variant="default"
-                      size="lg"
-                      aria-label="Global Refresh"
-                      onClick={() => {
-                        window.dispatchEvent(new CustomEvent("db-refresh"));
-                      }}
-                    >
-                      <IconRefresh size={18} stroke={1.6} />
-                    </ActionIcon>
-                  </Tooltip>
-
-                  <Tooltip
-                    label={
-                      computedColorScheme === "dark"
-                        ? "Light mode"
-                        : "Dark mode"
-                    }
-                  >
-                    <ActionIcon
-                      variant="default"
-                      size="lg"
-                      aria-label="Toggle color scheme"
-                      onClick={() =>
-                        setColorScheme(
-                          computedColorScheme === "dark" ? "light" : "dark"
-                        )
-                      }
-                    >
-                      {computedColorScheme === "dark" ? (
-                        <IconSun size={18} stroke={1.6} />
-                      ) : (
-                        <IconMoon size={18} stroke={1.6} />
-                      )}
-                    </ActionIcon>
-                  </Tooltip>
-                </Group>
-              )}
-            </Group>
-          </Group>
-        </AppShell.Header>
-
-        <AppShell.Main
-          h="100dvh"
-          mih={0}
-          style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}
-        >
-          {activeSection === "orders" && session && canFullAccess ? (
+            </PageShell>
+          ) : activeSection === "consignment" && supplierSession?.supplier?.on_consignment ? (
+            <ConsignmentPage
+              supplier={supplierSession.supplier}
+              tab={consignmentPage}
+            />
+          ) : activeSection === "orders" && session && canFullAccess ? (
             ordersPage === "history" ? (
               <OrderHistoryPage session={session} isMobile={isMobile} />
             ) : ordersPage === "listing-price" ? (
@@ -1432,156 +1725,145 @@ export function App() {
                 }}
               />
             ) : (
-              <>
                 <PageShell
+                  scrollable
+                  mobileBottomPadding={120}
                   title="Profile"
                   subtitle="View and update your contact details and portal security."
                 >
                   <Box maw={640}>
                     <Stack gap="sm">
-                      <Group justify="space-between" py={6} wrap="nowrap">
-                        <Text size="xs" fw={600} c="dimmed" w={150}>
-                          Company
-                        </Text>
-                        <Text size="sm" fw={500} flex={1}>
-                          {session.buyer.buyer_name || "-"}
-                        </Text>
-                      </Group>
+                      <ProfileFieldRow
+                        label="Company"
+                        value={session.buyer.buyer_name || "-"}
+                      />
                       <Divider />
 
-                      <Group justify="space-between" py={6} wrap="nowrap">
-                        <Text size="xs" fw={600} c="dimmed" w={150}>
-                          Display Name
-                        </Text>
-                        <Text size="sm" fw={500} flex={1}>
-                          {session.contact.contact_name || "-"}
-                        </Text>
-                        <Button
-                          size="compact-xs"
-                          variant="default"
-                          onClick={() => {
-                            setAccountName(session.contact.contact_name || "");
-                            setEditingAccountField("name");
-                          }}
-                        >
-                          Edit
-                        </Button>
-                      </Group>
-                      <Divider />
-
-                      <Group justify="space-between" py={6} wrap="nowrap">
-                        <Text size="xs" fw={600} c="dimmed" w={150}>
-                          Email
-                        </Text>
-                        <Text size="sm" fw={500} flex={1}>
-                          {session.contact.email || "-"}
-                        </Text>
-                      </Group>
-                      <Divider />
-
-                      <Group justify="space-between" py={6} wrap="nowrap">
-                        <Text size="xs" fw={600} c="dimmed" w={150}>
-                          Phone Number
-                        </Text>
-                        <Text size="sm" fw={500} flex={1}>
-                          {session.contact.phone || "-"}
-                        </Text>
-                        <Button
-                          size="compact-xs"
-                          variant="default"
-                          onClick={() => {
-                            setAccountPhone(session.contact.phone || "");
-                            setEditingAccountField("phone");
-                          }}
-                        >
-                          Edit
-                        </Button>
-                      </Group>
-                      <Divider />
-
-                      <Group justify="space-between" py={6} wrap="nowrap">
-                        <Text size="xs" fw={600} c="dimmed" w={150}>
-                          Role
-                        </Text>
-                        <Text size="sm" fw={500} flex={1}>
-                          {session.contact.role || "-"}
-                        </Text>
-                        <Button
-                          size="compact-xs"
-                          variant="default"
-                          onClick={() => {
-                            setAccountRole(session.contact.role || "");
-                            setEditingAccountField("role");
-                          }}
-                        >
-                          Edit
-                        </Button>
-                      </Group>
-                      <Divider />
-
-                      {session.portal_access_level === "approved" ? (
-                        <Group justify="space-between" py={6} wrap="nowrap">
-                          <Text size="xs" fw={600} c="dimmed" w={150}>
-                            Password
-                          </Text>
-                          <Box flex={1}>
-                            <Text size="sm" fw={500}>
-                              Password Set
-                            </Text>
-                            <Text size="xs" c="dimmed">
-                              Last changed:{" "}
-                              {(() => {
-                                const raw =
-                                  session.contact.portal_requested_at ||
-                                  session.contact.portal_approved_at;
-                                if (!raw) return "-";
-                                const s = String(raw).trim();
-                                const num = Number(s);
-                                const d =
-                                  /^\d{10,13}$/.test(s) && Number.isFinite(num)
-                                    ? new Date(
-                                        s.length === 10 ? num * 1000 : num
-                                      )
-                                    : new Date(s);
-                                if (Number.isNaN(d.getTime())) return s;
-                                return `${String(d.getDate()).padStart(
-                                  2,
-                                  "0"
-                                )}/${String(d.getMonth() + 1).padStart(
-                                  2,
-                                  "0"
-                                )}/${d.getFullYear()}`;
-                              })()}
-                            </Text>
-                          </Box>
+                      <ProfileFieldRow
+                        label="Display Name"
+                        value={session.contact.contact_name || "-"}
+                        action={
                           <Button
                             size="compact-xs"
                             variant="default"
                             onClick={() => {
-                              setCurrentPasswordInput("");
-                              setNewPasswordInput("");
-                              setConfirmPasswordInput("");
-                              setChangePasswordError("");
-                              setEditingAccountField("password");
+                              setAccountName(session.contact.contact_name || "");
+                              setEditingAccountField("name");
                             }}
                           >
-                            Change
+                            Edit
                           </Button>
-                        </Group>
+                        }
+                      />
+                      <Divider />
+
+                      <ProfileFieldRow
+                        label="Email"
+                        value={session.contact.email || "-"}
+                      />
+                      <Divider />
+
+                      <ProfileFieldRow
+                        label="Phone Number"
+                        value={session.contact.phone || "-"}
+                        action={
+                          <Button
+                            size="compact-xs"
+                            variant="default"
+                            onClick={() => {
+                              setAccountPhone(session.contact.phone || "");
+                              setEditingAccountField("phone");
+                            }}
+                          >
+                            Edit
+                          </Button>
+                        }
+                      />
+                      <Divider />
+
+                      <ProfileFieldRow
+                        label="Role"
+                        value={session.contact.role || "-"}
+                        action={
+                          <Button
+                            size="compact-xs"
+                            variant="default"
+                            onClick={() => {
+                              setAccountRole(session.contact.role || "");
+                              setEditingAccountField("role");
+                            }}
+                          >
+                            Edit
+                          </Button>
+                        }
+                      />
+                      <Divider />
+
+                      {session.portal_access_level === "approved" ? (
+                        <ProfileFieldRow
+                          label="Password"
+                          value={
+                            <Box>
+                              <Text size="sm" fw={500}>
+                                Password Set
+                              </Text>
+                              <Text size="xs" c="dimmed">
+                                Last changed:{" "}
+                                {(() => {
+                                  const raw =
+                                    session.contact.portal_requested_at ||
+                                    session.contact.portal_approved_at;
+                                  if (!raw) return "-";
+                                  const s = String(raw).trim();
+                                  const num = Number(s);
+                                  const d =
+                                    /^\d{10,13}$/.test(s) && Number.isFinite(num)
+                                      ? new Date(
+                                          s.length === 10 ? num * 1000 : num
+                                        )
+                                      : new Date(s);
+                                  if (Number.isNaN(d.getTime())) return s;
+                                  return `${String(d.getDate()).padStart(
+                                    2,
+                                    "0"
+                                  )}/${String(d.getMonth() + 1).padStart(
+                                    2,
+                                    "0"
+                                  )}/${d.getFullYear()}`;
+                                })()}
+                              </Text>
+                            </Box>
+                          }
+                          action={
+                            <Button
+                              size="compact-xs"
+                              variant="default"
+                              onClick={() => {
+                                setCurrentPasswordInput("");
+                                setNewPasswordInput("");
+                                setConfirmPasswordInput("");
+                                setChangePasswordError("");
+                                setEditingAccountField("password");
+                              }}
+                            >
+                              Change
+                            </Button>
+                          }
+                        />
                       ) : (
                         <>
-                          <Group justify="space-between" py={6} wrap="nowrap">
-                            <Text size="xs" fw={600} c="dimmed" w={150}>
-                              Portal Access
-                            </Text>
-                            <Text size="sm" fw={600} flex={1}>
-                              {session.portal_status === "pending"
-                                ? "Pending Admin Approval"
-                                : session.portal_status === "revoked"
-                                ? "Revoked (Basic Mode)"
-                                : "Basic Mode (Catalog & Order Submission)"}
-                            </Text>
-                          </Group>
+                          <ProfileFieldRow
+                            label="Portal Access"
+                            value={
+                              <Text size="sm" fw={600}>
+                                {session.portal_status === "pending"
+                                  ? "Pending Admin Approval"
+                                  : session.portal_status === "revoked"
+                                  ? "Revoked (Basic Mode)"
+                                  : "Basic Mode (Catalog & Order Submission)"}
+                              </Text>
+                            }
+                          />
 
                           <Divider />
                           <Stack gap="xs" pt={4}>
@@ -1590,7 +1872,7 @@ export function App() {
                             </Text>
                             <Text size="xs" c="dimmed">
                               Set a password to request full access to Order
-                              History, Listing Price, and Outlet Address
+                              History, Listing Price, and Address Registry
                               management. An HSG Global administrator will
                               approve your request.
                             </Text>
@@ -1673,187 +1955,64 @@ export function App() {
                     </Stack>
                   </Box>
                 </PageShell>
-
-                <Modal
-                  opened={Boolean(editingAccountField)}
-                  onClose={() => setEditingAccountField(null)}
-                  title={
-                    editingAccountField === "name"
-                      ? "Edit Display Name"
-                      : editingAccountField === "phone"
-                      ? "Edit Phone Number"
-                      : editingAccountField === "password"
-                      ? "Change Password"
-                      : "Edit Role"
-                  }
-                  size="sm"
-                  centered
-                >
-                  {editingAccountField === "password" ? (
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        setChangePasswordError("");
-                        if (!currentPasswordInput) {
-                          setChangePasswordError("Current password is required.");
-                          return;
-                        }
-                        if (newPasswordInput.trim().length < 6) {
-                          setChangePasswordError(
-                            "New password must be at least 6 characters."
-                          );
-                          return;
-                        }
-                        if (newPasswordInput !== confirmPasswordInput) {
-                          setChangePasswordError("New passwords do not match.");
-                          return;
-                        }
-                        setChangingPassword(true);
-                        try {
-                          const res = await changePortalPassword({
-                            contact_id: session.contact.id,
-                            buyer_id: session.buyer.id,
-                            current_password: currentPasswordInput,
-                            new_password: newPasswordInput,
-                          });
-                          const updated: VerifiedBuyerSession = {
-                            ...session,
-                            contact: {
-                              ...session.contact,
-                              portal_requested_at: String(
-                                res.password_changed_at
-                              ),
-                            },
-                          };
-                          setSession(updated);
-                          localStorage.setItem(
-                            PORTAL_SESSION_KEY,
-                            JSON.stringify(updated)
-                          );
-                          setEditingAccountField(null);
-                          notifications.show({
-                            color: "green",
-                            title: "Password Updated",
-                            message: "Your portal password has been changed.",
-                          });
-                        } catch (err) {
-                          setChangePasswordError(
-                            err instanceof Error
-                              ? err.message
-                              : "Failed to change password."
-                          );
-                        } finally {
-                          setChangingPassword(false);
-                        }
-                      }}
-                    >
-                      <Stack gap="sm">
-                        <PasswordInput
-                          label="Current Password"
-                          required
-                          value={currentPasswordInput}
-                          onChange={(e) =>
-                            setCurrentPasswordInput(e.currentTarget.value)
-                          }
-                        />
-                        <PasswordInput
-                          label="New Password"
-                          required
-                          value={newPasswordInput}
-                          onChange={(e) =>
-                            setNewPasswordInput(e.currentTarget.value)
-                          }
-                        />
-                        <PasswordInput
-                          label="Confirm New Password"
-                          required
-                          value={confirmPasswordInput}
-                          onChange={(e) =>
-                            setConfirmPasswordInput(e.currentTarget.value)
-                          }
-                        />
-                        {changePasswordError && (
-                          <Text size="xs" c="red.7" fw={600}>
-                            {changePasswordError}
-                          </Text>
-                        )}
-                        <Group justify="flex-end" mt="xs">
-                          <Button
-                            variant="default"
-                            size="xs"
-                            disabled={changingPassword}
-                            onClick={() => setEditingAccountField(null)}
-                          >
-                            Cancel
-                          </Button>
-                          <Button
-                            type="submit"
-                            size="xs"
-                            loading={changingPassword}
-                          >
-                            Update Password
-                          </Button>
-                        </Group>
-                      </Stack>
-                    </form>
-                  ) : (
-                  <form onSubmit={handleSaveAccount}>
-                    <Stack gap="sm">
-                      {editingAccountField === "name" && (
-                        <TextInput
-                          label="Display Name"
-                          required
-                          value={accountName}
-                          onChange={(e) => setAccountName(e.currentTarget.value)}
-                        />
-                      )}
-                      {editingAccountField === "phone" && (
-                        <TextInput
-                          label="Phone Number"
-                          placeholder="+65 9123 4567"
-                          value={accountPhone}
-                          onChange={(e) => setAccountPhone(e.currentTarget.value)}
-                        />
-                      )}
-                      {editingAccountField === "role" && (
-                        <Select
-                          label="Role"
-                      placeholder="Select role"
-                      searchable
-                      data={
-                        accountRole && !ROLE_PRESETS.includes(accountRole)
-                          ? [accountRole, ...ROLE_PRESETS]
-                          : ROLE_PRESETS
-                      }
-                      value={accountRole || null}
-                      onChange={(v) => setAccountRole(v || "")}
-                    />
-                  )}
-                  <Group justify="flex-end" mt="xs">
-                    <Button
-                      variant="default"
-                      size="xs"
-                      onClick={() => setEditingAccountField(null)}
-                    >
-                      Cancel
-                    </Button>
-                    <Button type="submit" size="xs" loading={savingAccount}>
-                      Save
-                    </Button>
-                  </Group>
-                </Stack>
-              </form>
-                  )}
-            </Modal>
-            </>
             )
           ) : (
             <PageShell
+              scrollable
+              mobileBottomPadding={120}
               title={selectedBrand === "All" ? "Product Catalog" : selectedBrand}
               subtitle={
                 session
-                  ? `${session.buyer.buyer_name} · Browse catalog & place orders`
+                  ? "Browse catalog & place orders"
                   : "Browse B2B product catalog"
+              }
+              headerRight={
+                <>
+                  <TextInput
+                    visibleFrom="sm"
+                    placeholder="Search SKU, product, barcode..."
+                    leftSection={<IconSearch size={14} />}
+                    value={search}
+                    onChange={(e) => setSearch(e.currentTarget.value)}
+                    w={260}
+                    size="xs"
+                  />
+                  <ActionIcon
+                    hiddenFrom="sm"
+                    variant={mobileSearchOpen ? "filled" : "default"}
+                    color={mobileSearchOpen ? "hsg" : undefined}
+                    size="md"
+                    aria-label="Search products"
+                    onClick={() => setMobileSearchOpen((o) => !o)}
+                  >
+                    <IconSearch size={16} />
+                  </ActionIcon>
+                </>
+              }
+              headerBottom={
+                <Collapse expanded={mobileSearchOpen} hiddenFrom="sm">
+                  <Box px="md" pb="sm">
+                    <TextInput
+                      placeholder="Search SKU, product, barcode..."
+                      leftSection={<IconSearch size={14} />}
+                      rightSection={
+                        search ? (
+                          <ActionIcon
+                            variant="subtle"
+                            size="xs"
+                            aria-label="Clear search"
+                            onClick={() => setSearch("")}
+                          >
+                            <IconX size={12} />
+                          </ActionIcon>
+                        ) : null
+                      }
+                      value={search}
+                      onChange={(e) => setSearch(e.currentTarget.value)}
+                      size="sm"
+                    />
+                  </Box>
+                </Collapse>
               }
             >
               {loadingCatalog ? (
@@ -1873,7 +2032,7 @@ export function App() {
                   </Text>
                 </Center>
               ) : (
-                <SimpleGrid cols={{ base: 2, sm: 3, lg: 4 }} spacing={{ base: "xs", sm: "md" }}>
+                <SimpleGrid cols={{ base: 2, sm: 4, md: 5, lg: 6, xl: 7 }} spacing={{ base: "xs", sm: "sm" }}>
               {filteredProducts.map((p) => {
                 const skuKey = p.sku.trim().toUpperCase();
                 const priceEntry = priceBySku.get(skuKey);
@@ -1886,31 +2045,40 @@ export function App() {
                   <Card
                     key={p.id || p.sku}
                     withBorder
-                    padding="xs"
-                    radius="md"
+                    padding={8}
+                    radius="sm"
                     style={{ display: "flex", flexDirection: "column" }}
                   >
-                    <Card.Section>
+                    <Card.Section pos="relative">
+                      <Badge
+                        size="xs"
+                        variant="filled"
+                        color="hsg"
+                        radius="sm"
+                        style={{ position: "absolute", top: 6, left: 6, zIndex: 1 }}
+                      >
+                        {p.brand || "HSG Global"}
+                      </Badge>
                       <AspectRatio ratio={1} bg="gray.1">
                         {p.image_url ? (
                           <Image src={p.image_url} alt={p.product_name} fit="cover" />
                         ) : (
                           <Center>
-                            <IconPackage size={32} color="#94A3B8" />
+                            <IconPackage size={24} color="#94A3B8" />
                           </Center>
                         )}
                       </AspectRatio>
                     </Card.Section>
 
-                    <Stack gap={4} mt="xs" flex={1}>
-                      <Text fz={11} c="dimmed" fw={500} truncate>
-                        {p.brand || "HSG Global"} · {p.sku}
+                    <Stack gap={2} mt={6} flex={1}>
+                      <Text fz={10} c="dimmed" fw={500} truncate>
+                        {p.sku}
                       </Text>
-                      <Text size="sm" fw={500} lineClamp={2} lh={1.35}>
+                      <Text size="xs" fw={500} lineClamp={2} lh={1.3}>
                         {p.product_name}
                       </Text>
 
-                      <Box mt="auto" pt="xs" style={{ borderTop: "1px solid var(--mantine-color-gray-1)" }}>
+                      <Box mt="auto" pt={6} style={{ borderTop: "1px solid var(--mantine-color-gray-1)" }}>
                         {(() => {
                           const packQty = priceEntry?.packQty || parsePackQty(p.pack_size);
                           const uom = (p.uom || "CTN").trim() || "CTN";
@@ -1923,63 +2091,63 @@ export function App() {
                                 visibleFrom="sm"
                                 justify="space-between"
                                 align="center"
-                                gap="xs"
+                                gap={4}
                                 wrap="nowrap"
                               >
                                 <Stack gap={0} miw={0}>
                                   {showPrice ? (
-                                    <Text size="sm" fw={600} c="hsg.7" truncate>
+                                    <Text size="xs" fw={600} c="hsg.7" truncate>
                                       ${priceEntry!.price!.toFixed(2)}/{uom}
                                     </Text>
                                   ) : (
-                                    <Text size="xs" fw={500} c="orange.7" truncate>
+                                    <Text fz={11} fw={500} c="orange.7" truncate>
                                       Price on Inquiry
                                     </Text>
                                   )}
-                                  <Text fz={11} c="dimmed" fw={400}>
+                                  <Text fz={10} c="dimmed" fw={400}>
                                     {packLabel}
                                   </Text>
                                 </Stack>
 
                                 {showPrice ? (
                                   inOrderQty > 0 ? (
-                                    <Group gap={6} wrap="nowrap" style={{ flexShrink: 0 }}>
+                                    <Group gap={4} wrap="nowrap" style={{ flexShrink: 0 }}>
                                       <ActionIcon
                                         variant="default"
-                                        size="sm"
+                                        size="xs"
                                         onClick={() => handleAdjustOrderQty(p.sku, -1)}
                                       >
-                                        <IconMinus size={13} />
+                                        <IconMinus size={11} />
                                       </ActionIcon>
-                                      <Text size="xs" fw={600} w={20} ta="center">
+                                      <Text size="xs" fw={600} w={16} ta="center">
                                         {inOrderQty}
                                       </Text>
                                       <ActionIcon
                                         variant="default"
-                                        size="sm"
+                                        size="xs"
                                         onClick={() => handleAdjustOrderQty(p.sku, 1)}
                                       >
-                                        <IconPlus size={13} />
+                                        <IconPlus size={11} />
                                       </ActionIcon>
                                     </Group>
                                   ) : (
                                     <Button
-                                      size="xs"
+                                      size="compact-xs"
                                       variant="light"
                                       color="hsg"
-                                      leftSection={<IconPlus size={13} />}
+                                      leftSection={<IconPlus size={11} />}
                                       onClick={() => handleAddToOrder(p)}
                                       style={{ flexShrink: 0 }}
                                     >
-                                      Add to Order
+                                      Add
                                     </Button>
                                   )
                                 ) : inInquiry ? (
                                   <Button
-                                    size="xs"
+                                    size="compact-xs"
                                     variant="light"
                                     color="orange"
-                                    leftSection={<IconCheck size={13} />}
+                                    leftSection={<IconCheck size={11} />}
                                     onClick={() => handleToggleInquiry(p)}
                                     style={{ flexShrink: 0 }}
                                   >
@@ -1987,10 +2155,10 @@ export function App() {
                                   </Button>
                                 ) : (
                                   <Button
-                                    size="xs"
+                                    size="compact-xs"
                                     variant="light"
                                     color="orange"
-                                    leftSection={<IconPlus size={13} />}
+                                    leftSection={<IconPlus size={11} />}
                                     onClick={() => handleToggleInquiry(p)}
                                     style={{ flexShrink: 0 }}
                                   >
@@ -2090,8 +2258,195 @@ export function App() {
               )}
             </PageShell>
           )}
-        </AppShell.Main>
-      </AppShell>
+
+          <Modal
+            opened={Boolean(editingAccountField)}
+            onClose={() => setEditingAccountField(null)}
+            title={
+              editingAccountField === "name"
+                ? "Edit Display Name"
+                : editingAccountField === "phone"
+                ? "Edit Phone Number"
+                : editingAccountField === "password"
+                ? "Change Password"
+                : "Edit Role"
+            }
+            size="sm"
+            centered
+          >
+            {editingAccountField === "password" ? (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setChangePasswordError("");
+                  if (!currentPasswordInput) {
+                    setChangePasswordError("Current password is required.");
+                    return;
+                  }
+                  if (newPasswordInput.trim().length < 6) {
+                    setChangePasswordError(
+                      "New password must be at least 6 characters."
+                    );
+                    return;
+                  }
+                  if (newPasswordInput !== confirmPasswordInput) {
+                    setChangePasswordError("New passwords do not match.");
+                    return;
+                  }
+                  setChangingPassword(true);
+                  try {
+                    if (supplierSession) {
+                      const res = await changePortalPassword({
+                        account_type: "supplier",
+                        contact_id: supplierSession.supplier.contact_id || "",
+                        supplier_id: supplierSession.supplier.id,
+                        email: supplierSession.supplier.email,
+                        current_password: currentPasswordInput,
+                        new_password: newPasswordInput,
+                      });
+                      const updated: VerifiedSupplierSession = {
+                        ...supplierSession,
+                        supplier: {
+                          ...supplierSession.supplier,
+                          portal_requested_at: res.password_changed_at,
+                        },
+                      };
+                      setSupplierSession(updated);
+                      localStorage.setItem(
+                        PORTAL_SUPPLIER_SESSION_KEY,
+                        JSON.stringify(updated)
+                      );
+                    } else if (session) {
+                      const res = await changePortalPassword({
+                        account_type: "buyer",
+                        contact_id: session.contact.id,
+                        buyer_id: session.buyer.id,
+                        current_password: currentPasswordInput,
+                        new_password: newPasswordInput,
+                      });
+                      const updated: VerifiedBuyerSession = {
+                        ...session,
+                        contact: {
+                          ...session.contact,
+                          portal_requested_at: String(res.password_changed_at),
+                        },
+                      };
+                      setSession(updated);
+                      localStorage.setItem(
+                        PORTAL_SESSION_KEY,
+                        JSON.stringify(updated)
+                      );
+                    }
+                    setEditingAccountField(null);
+                    notifications.show({
+                      color: "green",
+                      title: "Password Updated",
+                      message: "Your portal password has been changed.",
+                    });
+                  } catch (err) {
+                    setChangePasswordError(
+                      err instanceof Error
+                        ? err.message
+                        : "Failed to change password."
+                    );
+                  } finally {
+                    setChangingPassword(false);
+                  }
+                }}
+              >
+                <Stack gap="sm">
+                  <PasswordInput
+                    label="Current Password"
+                    required
+                    value={currentPasswordInput}
+                    onChange={(e) =>
+                      setCurrentPasswordInput(e.currentTarget.value)
+                    }
+                  />
+                  <PasswordInput
+                    label="New Password"
+                    required
+                    value={newPasswordInput}
+                    onChange={(e) => setNewPasswordInput(e.currentTarget.value)}
+                  />
+                  <PasswordInput
+                    label="Confirm New Password"
+                    required
+                    value={confirmPasswordInput}
+                    onChange={(e) =>
+                      setConfirmPasswordInput(e.currentTarget.value)
+                    }
+                  />
+                  {changePasswordError && (
+                    <Text size="xs" c="red.7" fw={600}>
+                      {changePasswordError}
+                    </Text>
+                  )}
+                  <Group justify="flex-end" mt="xs">
+                    <Button
+                      variant="default"
+                      size="xs"
+                      disabled={changingPassword}
+                      onClick={() => setEditingAccountField(null)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button type="submit" size="xs" loading={changingPassword}>
+                      Update Password
+                    </Button>
+                  </Group>
+                </Stack>
+              </form>
+            ) : (
+              <form onSubmit={handleSaveAccount}>
+                <Stack gap="sm">
+                  {editingAccountField === "name" && (
+                    <TextInput
+                      label="Display Name"
+                      required
+                      value={accountName}
+                      onChange={(e) => setAccountName(e.currentTarget.value)}
+                    />
+                  )}
+                  {editingAccountField === "phone" && (
+                    <TextInput
+                      label="Phone Number"
+                      placeholder="+65 9123 4567"
+                      value={accountPhone}
+                      onChange={(e) => setAccountPhone(e.currentTarget.value)}
+                    />
+                  )}
+                  {editingAccountField === "role" && (
+                    <Select
+                      label="Role"
+                      placeholder="Select role"
+                      searchable
+                      data={
+                        accountRole && !ROLE_PRESETS.includes(accountRole)
+                          ? [accountRole, ...ROLE_PRESETS]
+                          : ROLE_PRESETS
+                      }
+                      value={accountRole || null}
+                      onChange={(v) => setAccountRole(v || "")}
+                    />
+                  )}
+                  <Group justify="flex-end" mt="xs">
+                    <Button
+                      variant="default"
+                      size="xs"
+                      onClick={() => setEditingAccountField(null)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button type="submit" size="xs" loading={savingAccount}>
+                      Save
+                    </Button>
+                  </Group>
+                </Stack>
+              </form>
+            )}
+          </Modal>
+      </OrbitAppShell>
 
       {/* Order / Inquiry Modal (100% matching Project12 Generate DO/INV Form) */}
       <Modal
@@ -2132,7 +2487,23 @@ export function App() {
                           <Button
                             variant="default"
                             leftSection={<IconSearch size={16} />}
-                            onClick={() => previewPortalOrderPdf(submittedResult.pdfPayload!)}
+                            onClick={() => {
+                              const payload = submittedResult.pdfPayload!;
+                              setPoPreview({
+                                title: `Purchase Order — ${payload.docNumber}`,
+                                url: null,
+                                loading: true,
+                              });
+                              void buildPortalOrderPdfBlobUrl(payload)
+                                .then((url) =>
+                                  setPoPreview({
+                                    title: `Purchase Order — ${payload.docNumber}`,
+                                    url,
+                                    loading: false,
+                                  })
+                                )
+                                .catch(() => setPoPreview(null));
+                            }}
                           >
                             Preview PO
                           </Button>
@@ -2485,6 +2856,16 @@ export function App() {
           );
         })()}
       </Modal>
+      <PdfModule
+        opened={Boolean(poPreview)}
+        onClose={() => {
+          if (poPreview?.url) URL.revokeObjectURL(poPreview.url);
+          setPoPreview(null);
+        }}
+        title={poPreview?.title || "Purchase Order"}
+        pdfUrl={poPreview?.url}
+        loading={poPreview?.loading}
+      />
     </>
   );
 }

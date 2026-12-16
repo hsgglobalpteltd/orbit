@@ -20,6 +20,7 @@ import { hashPassword, verifyPassword } from "./auth";
 import { uploadPickerProofToR2 } from "./picker";
 import { loadDocumentsFromKv } from "./documents";
 import { generateRunningDocNumber, type OrderRecord } from "./orders";
+import type { SupplierContactRecord, SupplierRegistryRecord } from "./suppliers";
 
 export const b2bPortalRoutes = new Hono<AppEnv>();
 
@@ -210,9 +211,33 @@ b2bPortalRoutes.get("/catalog", async (c) => {
       single_barcode: p.single_barcode || "",
       carton_barcode: p.carton_barcode || "",
       image_url: p.image_url || p.image_front_url || "",
+      image_front_url: p.image_front_url || "",
+      image_side_url: p.image_side_url || "",
+      image_back_url: p.image_back_url || "",
       description: p.description || "",
       shelf_life: p.shelf_life || "",
       storage_condition: p.storage_condition || "",
+      status: p.status || "Active",
+      is_salable: p.is_salable !== false,
+      packaging_material: p.packaging_material || "",
+      ea_unit_type: p.ea_unit_type || "",
+      single_weight_g: p.single_weight_g ?? null,
+      volume_ml: p.volume_ml ?? null,
+      carton_weight: p.carton_weight ?? null,
+      pallet_size: p.pallet_size ?? null,
+      carton_l_mm: p.carton_l_mm ?? null,
+      carton_w_mm: p.carton_w_mm ?? null,
+      carton_h_mm: p.carton_h_mm ?? null,
+      ea_facing_mm: p.ea_facing_mm ?? null,
+      ea_depth_mm: p.ea_depth_mm ?? null,
+      ea_height_mm: p.ea_height_mm ?? null,
+      has_display_box: Boolean(p.has_display_box),
+      display_box_same_as_carton: Boolean(p.display_box_same_as_carton),
+      display_box_l_mm: p.display_box_l_mm ?? null,
+      display_box_w_mm: p.display_box_w_mm ?? null,
+      display_box_h_mm: p.display_box_h_mm ?? null,
+      handling_flags: Array.isArray(p.handling_flags) ? p.handling_flags : [],
+      rsp: p.rsp ?? null,
     }));
   return c.json({ products });
 });
@@ -220,6 +245,7 @@ b2bPortalRoutes.get("/catalog", async (c) => {
 // POST /api/b2b-portal/gate — Lightweight entry gate by Company Code + Email (+ Password when approved)
 b2bPortalRoutes.post("/gate", async (c) => {
   const body = await readJsonBody(c);
+  const accountType = body.account_type === "supplier" ? "supplier" : "buyer";
   const code = typeof body.company_code === "string" ? body.company_code.trim() : "";
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const password = typeof body.password === "string" ? body.password : "";
@@ -229,12 +255,105 @@ b2bPortalRoutes.post("/gate", async (c) => {
     return c.json({ error: "Company Code and Email are required." }, 400);
   }
 
+  const norm = (s: string) => s.trim().toLowerCase();
+
+  if (accountType === "supplier") {
+    const [suppliers, supplierContacts] = await Promise.all([
+      supabaseQuery<SupplierRegistryRecord[]>(c.env, "supplier_registries", {
+        order: "supplier_name.asc",
+      }).then((r) => r || []),
+      cachedTableMirror<SupplierContactRecord[]>(c.env, "supplier_contacts", async () =>
+        (await supabaseQuery<SupplierContactRecord[]>(c.env, "supplier_contacts", {
+          order: "created_at.desc",
+          limit: 2000,
+        })) || []
+      ),
+    ]);
+    const supplier = suppliers.find(
+      (s) => norm(s.company_code || "") === norm(code) || norm(s.id) === norm(code)
+    );
+    if (!supplier) {
+      return c.json({ error: "Company Code not found." }, 404);
+    }
+
+    const matchedContact = supplierContacts.find(
+      (ct) =>
+        ct.supplier_id === supplier.id &&
+        ct.is_active !== false &&
+        norm(ct.email || "") === email
+    );
+    if (!matchedContact) {
+      return c.json({
+        status: "confirm_new_email",
+        account_type: "supplier",
+        supplier_id: supplier.id,
+        buyer_id: supplier.id,
+        buyer_name: supplier.supplier_name,
+        company_code: supplier.company_code,
+        email,
+      });
+    }
+
+    if (!matchedContact.portal_password_hash) {
+      return c.json({
+        status: "supplier_set_password",
+        account_type: "supplier",
+        supplier_id: supplier.id,
+        supplier_name: supplier.supplier_name,
+        company_code: supplier.company_code,
+        email,
+      });
+    }
+
+    if (!password) {
+      return c.json({
+        status: "password_required",
+        account_type: "supplier",
+        supplier_id: supplier.id,
+        supplier_name: supplier.supplier_name,
+        company_code: supplier.company_code,
+        email,
+        contact_name: matchedContact.contact_name || supplier.supplier_name,
+      });
+    }
+
+    const ok = await verifyPassword(password, String(matchedContact.portal_password_hash));
+    if (!ok) {
+      return c.json({ error: "Incorrect password." }, 403);
+    }
+
+    return c.json({
+      status: "verified",
+      account_type: "supplier",
+      portal_access_level:
+        matchedContact.portal_status === "approved" ? "approved" : "pending",
+      supplier: {
+        id: supplier.id,
+        contact_id: matchedContact.id,
+        company_code: supplier.company_code,
+        supplier_name: supplier.supplier_name,
+        contact_person: matchedContact.contact_name || supplier.contact_person || "",
+        role: matchedContact.role || "",
+        email,
+        phone: matchedContact.phone || supplier.phone || "",
+        portal_requested_at: matchedContact.portal_requested_at ?? undefined,
+        portal_approved_at: matchedContact.portal_approved_at ?? undefined,
+        on_consignment: Boolean(supplier.on_consignment),
+        consignment_buyer_ids: Array.isArray(supplier.consignment_buyer_ids)
+          ? supplier.consignment_buyer_ids
+          : [],
+        consignment_outlet_ids: Array.isArray(supplier.consignment_outlet_ids)
+          ? supplier.consignment_outlet_ids
+          : [],
+      },
+    });
+  }
+
   const [buyers, contacts] = await Promise.all([
     loadBuyersFromKv(c.env),
     loadContactsFromKv(c.env),
   ]);
 
-  const norm = (s: string) => s.trim().toLowerCase();
   const buyer = buyers.find(
     (b) => norm(b.company_code) === norm(code) || norm(b.id) === norm(code)
   );
@@ -284,6 +403,167 @@ b2bPortalRoutes.post("/gate", async (c) => {
   return c.json(session);
 });
 
+// POST /api/b2b-portal/refresh-buyer-session — Re-fetches fresh price_items/addresses for an active buyer session
+b2bPortalRoutes.post("/refresh-buyer-session", async (c) => {
+  const body = await readJsonBody(c);
+  const code = typeof body.company_code === "string" ? body.company_code.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!code || !email) {
+    return c.json({ error: "Company Code and Email are required." }, 400);
+  }
+  const norm = (s: string) => s.trim().toLowerCase();
+  const [buyers, contacts] = await Promise.all([
+    loadBuyersFromKv(c.env),
+    loadBuyerContactsFromKv(c.env),
+  ]);
+  const buyer = buyers.find(
+    (b) => norm(b.company_code || "") === norm(code) || norm(b.id) === norm(code)
+  );
+  if (!buyer) return c.json({ error: "Buyer not found." }, 404);
+  const matchedContact = contacts.find(
+    (ct) => ct.buyer_id === buyer.id && norm(ct.email) === norm(email)
+  );
+  if (!matchedContact || matchedContact.is_active === false) {
+    return c.json({ error: "Contact not found or inactive." }, 403);
+  }
+  const isApproved = matchedContact.portal_status === "approved";
+  const session = await buildVerifiedBuyerSession(c.env, buyer, matchedContact, isApproved);
+  return c.json(session);
+});
+
+// POST /api/b2b-portal/supplier/set-password — Supplier sets password & submits pending Trade activation request
+b2bPortalRoutes.post("/supplier/set-password", async (c) => {
+  const body = await readJsonBody(c);
+  const supplierId = typeof body.supplier_id === "string" ? body.supplier_id.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const password = typeof body.password === "string" ? body.password : "";
+
+  if (!supplierId || !email) {
+    return c.json({ error: "supplier_id and email are required." }, 400);
+  }
+  if (password.trim().length < 4) {
+    return c.json({ error: "Password must be at least 4 characters." }, 400);
+  }
+
+  const [existingSupplier, supplierContacts] = await Promise.all([
+    supabaseQuery<SupplierRegistryRecord>(c.env, "supplier_registries", {
+      filters: { id: supplierId },
+      single: true,
+    }),
+    cachedTableMirror<SupplierContactRecord[]>(c.env, "supplier_contacts", async () =>
+      (await supabaseQuery<SupplierContactRecord[]>(c.env, "supplier_contacts", {
+        order: "created_at.desc",
+        limit: 2000,
+      })) || []
+    ),
+  ]);
+  if (!existingSupplier) {
+    return c.json({ error: "Supplier not found." }, 404);
+  }
+
+  const contact = supplierContacts.find(
+    (ct) =>
+      ct.supplier_id === supplierId &&
+      ct.is_active !== false &&
+      ct.email.trim().toLowerCase() === email
+  );
+  if (!contact) {
+    return c.json({ error: "Supplier contact not found." }, 404);
+  }
+
+  const now = Date.now();
+  const passwordHash = await hashPassword(password);
+  const nextStatus = contact.portal_status === "approved" ? "approved" : "pending";
+
+  await supabaseQuery<SupplierContactRecord>(c.env, "supplier_contacts", {
+    method: "PATCH",
+    filters: { id: contact.id, supplier_id: supplierId },
+    body: {
+      portal_password_hash: passwordHash,
+      portal_status: nextStatus,
+      portal_requested_at: now,
+      updated_at: now,
+    },
+    single: true,
+  });
+  await invalidateTableCache(c.env, "supplier_contacts");
+
+  return c.json({
+    status: "verified",
+    account_type: "supplier",
+    portal_access_level: nextStatus === "approved" ? "approved" : "pending",
+    supplier: {
+      id: existingSupplier.id,
+      contact_id: contact.id,
+      company_code: existingSupplier.company_code,
+      supplier_name: existingSupplier.supplier_name,
+      contact_person: contact.contact_name || existingSupplier.contact_person || "",
+      role: contact.role || "",
+      email,
+      phone: contact.phone || existingSupplier.phone || "",
+      portal_requested_at: now,
+      portal_approved_at: contact.portal_approved_at ?? undefined,
+    },
+  });
+});
+
+// POST /api/b2b-portal/supplier/refresh — Refresh supplier session status & profile from Supabase
+b2bPortalRoutes.post("/supplier/refresh", async (c) => {
+  const body = await readJsonBody(c);
+  const supplierId = typeof body.supplier_id === "string" ? body.supplier_id.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!supplierId || !email) {
+    return c.json({ error: "supplier_id and email are required." }, 400);
+  }
+
+  const [existingSupplier, supplierContacts] = await Promise.all([
+    supabaseQuery<SupplierRegistryRecord>(c.env, "supplier_registries", {
+      filters: { id: supplierId },
+      single: true,
+    }),
+    supabaseQuery<SupplierContactRecord[]>(c.env, "supplier_contacts", {
+      filters: { supplier_id: supplierId },
+      order: "created_at.desc",
+      limit: 500,
+    }).then((r) => r || []),
+  ]);
+  if (!existingSupplier) {
+    return c.json({ error: "Supplier not found." }, 404);
+  }
+
+  const contact = supplierContacts.find(
+    (ct) => ct.is_active !== false && (ct.email || "").trim().toLowerCase() === email
+  );
+  if (!contact) {
+    return c.json({ error: "Supplier contact not found." }, 404);
+  }
+
+  return c.json({
+    status: "verified",
+    account_type: "supplier",
+    portal_access_level: contact.portal_status === "approved" ? "approved" : "pending",
+    supplier: {
+      id: existingSupplier.id,
+      contact_id: contact.id,
+      company_code: existingSupplier.company_code,
+      supplier_name: existingSupplier.supplier_name,
+      contact_person: contact.contact_name || existingSupplier.contact_person || "",
+      role: contact.role || "",
+      email,
+      phone: contact.phone || existingSupplier.phone || "",
+      portal_requested_at: contact.portal_requested_at ?? undefined,
+      portal_approved_at: contact.portal_approved_at ?? undefined,
+      on_consignment: Boolean(existingSupplier.on_consignment),
+      consignment_buyer_ids: Array.isArray(existingSupplier.consignment_buyer_ids)
+        ? existingSupplier.consignment_buyer_ids
+        : [],
+      consignment_outlet_ids: Array.isArray(existingSupplier.consignment_outlet_ids)
+        ? existingSupplier.consignment_outlet_ids
+        : [],
+    },
+  });
+});
+
 // POST /api/b2b-portal/request-access — Contact sets password & requests Admin approval for Phase 2
 b2bPortalRoutes.post("/request-access", async (c) => {
   const body = await readJsonBody(c);
@@ -330,20 +610,64 @@ b2bPortalRoutes.post("/request-access", async (c) => {
 // POST /api/b2b-portal/change-password — Verify current password & update portal password
 b2bPortalRoutes.post("/change-password", async (c) => {
   const body = await readJsonBody(c);
+  const accountType = body.account_type === "supplier" ? "supplier" : "buyer";
   const contactId = typeof body.contact_id === "string" ? body.contact_id.trim() : "";
   const buyerId = typeof body.buyer_id === "string" ? body.buyer_id.trim() : "";
+  const supplierId = typeof body.supplier_id === "string" ? body.supplier_id.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const currentPassword =
     typeof body.current_password === "string" ? body.current_password : "";
   const newPassword = typeof body.new_password === "string" ? body.new_password : "";
 
-  if (!contactId || !buyerId) {
-    return c.json({ error: "contact_id and buyer_id are required." }, 400);
-  }
   if (!currentPassword) {
     return c.json({ error: "Current password is required." }, 400);
   }
   if (newPassword.trim().length < 6) {
     return c.json({ error: "New password must be at least 6 characters." }, 400);
+  }
+
+  if (accountType === "supplier") {
+    if (!supplierId || (!contactId && !email)) {
+      return c.json({ error: "supplier_id and contact_id or email are required." }, 400);
+    }
+    const supplierContacts =
+      (await supabaseQuery<SupplierContactRecord[]>(c.env, "supplier_contacts", {
+        filters: { supplier_id: supplierId },
+        limit: 500,
+      })) || [];
+    const existing = supplierContacts.find(
+      (ct) =>
+        (contactId ? ct.id === contactId : true) &&
+        (email ? (ct.email || "").trim().toLowerCase() === email : true)
+    );
+    if (!existing) {
+      return c.json({ error: "Contact not found." }, 404);
+    }
+    if (!existing.portal_password_hash) {
+      return c.json({ error: "No password is set for this contact." }, 400);
+    }
+    const ok = await verifyPassword(currentPassword, existing.portal_password_hash);
+    if (!ok) {
+      return c.json({ error: "Current password is incorrect." }, 400);
+    }
+    const now = Date.now();
+    const nextHash = await hashPassword(newPassword);
+    await supabaseQuery<SupplierContactRecord>(c.env, "supplier_contacts", {
+      method: "PATCH",
+      filters: { id: existing.id, supplier_id: supplierId },
+      body: {
+        portal_password_hash: nextHash,
+        portal_requested_at: now,
+        updated_at: now,
+      },
+      single: true,
+    });
+    await invalidateTableCache(c.env, "supplier_contacts");
+    return c.json({ ok: true, password_changed_at: now });
+  }
+
+  if (!contactId || !buyerId) {
+    return c.json({ error: "contact_id and buyer_id are required." }, 400);
   }
 
   const contacts = await loadContactsFromKv(c.env);
@@ -715,19 +1039,95 @@ b2bPortalRoutes.patch("/outlets/:id", async (c) => {
 // POST /api/b2b-portal/gate/confirm — User confirms "Yes, I am from {Buyer Name}" for new email
 b2bPortalRoutes.post("/gate/confirm", async (c) => {
   const body = await readJsonBody(c);
+  const accountType = body.account_type === "supplier" ? "supplier" : "buyer";
   const code = typeof body.company_code === "string" ? body.company_code.trim() : "";
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const contactName =
     typeof body.contact_name === "string" ? body.contact_name.trim() : "";
   const phone = typeof body.phone === "string" ? body.phone.trim() : "";
-  const role = typeof body.role === "string" ? body.role.trim() : "Buyer";
+  const role =
+    typeof body.role === "string" && body.role.trim()
+      ? body.role.trim()
+      : accountType === "supplier"
+      ? "Supplier / Account"
+      : "Buyer";
 
   if (!code || !email) {
     return c.json({ error: "Company Code and Email are required." }, 400);
   }
 
-  const buyers = await loadBuyersFromKv(c.env);
   const norm = (s: string) => s.trim().toLowerCase();
+
+  if (accountType === "supplier") {
+    const [suppliers, supplierContacts] = await Promise.all([
+      supabaseQuery<SupplierRegistryRecord[]>(c.env, "supplier_registries", {
+        order: "supplier_name.asc",
+      }).then((r) => r || []),
+      cachedTableMirror<SupplierContactRecord[]>(c.env, "supplier_contacts", async () =>
+        (await supabaseQuery<SupplierContactRecord[]>(c.env, "supplier_contacts", {
+          order: "created_at.desc",
+          limit: 2000,
+        })) || []
+      ),
+    ]);
+    const supplier = suppliers.find(
+      (s) => norm(s.company_code || "") === norm(code) || norm(s.id) === norm(code)
+    );
+    if (!supplier) {
+      return c.json({ error: "Company Code not found." }, 404);
+    }
+
+    let contact = supplierContacts.find(
+      (ct) => ct.supplier_id === supplier.id && norm(ct.email || "") === email
+    );
+
+    if (!contact) {
+      const now = Date.now();
+      contact = (await supabaseQuery<SupplierContactRecord>(c.env, "supplier_contacts", {
+        method: "POST",
+        body: {
+          id: `SCON-${now}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+          supplier_id: supplier.id,
+          address_id: null,
+          contact_name: contactName || email.split("@")[0] || "Supplier Contact",
+          role,
+          description: "Added via Trade Portal Gate",
+          phone,
+          email,
+          is_active: true,
+          portal_status: "none",
+          portal_password_hash: "",
+          created_at: now,
+          updated_at: now,
+        },
+        single: true,
+      })) as SupplierContactRecord;
+      await invalidateTableCache(c.env, "supplier_contacts");
+    }
+
+    if (contact.portal_password_hash) {
+      return c.json({
+        status: "password_required",
+        account_type: "supplier",
+        supplier_id: supplier.id,
+        supplier_name: supplier.supplier_name,
+        company_code: supplier.company_code,
+        email,
+        contact_name: contact.contact_name || supplier.supplier_name,
+      });
+    }
+
+    return c.json({
+      status: "supplier_set_password",
+      account_type: "supplier",
+      supplier_id: supplier.id,
+      supplier_name: supplier.supplier_name,
+      company_code: supplier.company_code,
+      email,
+    });
+  }
+
+  const buyers = await loadBuyersFromKv(c.env);
   const buyer = buyers.find(
     (b) => norm(b.company_code) === norm(code) || norm(b.id) === norm(code)
   );
@@ -766,21 +1166,58 @@ b2bPortalRoutes.post("/gate/confirm", async (c) => {
   return c.json(session);
 });
 
-// PATCH /api/b2b-portal/account — Update verified buyer contact's name, phone, and role
+// PATCH /api/b2b-portal/account — Update verified buyer or supplier contact's name, phone, and role
 b2bPortalRoutes.patch("/account", async (c) => {
   const body = await readJsonBody(c);
+  const accountType = body.account_type === "supplier" ? "supplier" : "buyer";
   const contactId = typeof body.contact_id === "string" ? body.contact_id.trim() : "";
   const buyerId = typeof body.buyer_id === "string" ? body.buyer_id.trim() : "";
+  const supplierId = typeof body.supplier_id === "string" ? body.supplier_id.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const contactName =
     typeof body.contact_name === "string" ? body.contact_name.trim() : "";
   const phone = typeof body.phone === "string" ? body.phone.trim() : "";
   const role = typeof body.role === "string" ? body.role.trim() : "";
 
-  if (!contactId || !buyerId) {
-    return c.json({ error: "Contact ID and Buyer ID are required." }, 400);
-  }
   if (!contactName) {
     return c.json({ error: "Name is required." }, 400);
+  }
+
+  if (accountType === "supplier") {
+    if (!supplierId || (!contactId && !email)) {
+      return c.json({ error: "Supplier ID and Contact ID or Email are required." }, 400);
+    }
+    const supplierContacts =
+      (await supabaseQuery<SupplierContactRecord[]>(c.env, "supplier_contacts", {
+        filters: { supplier_id: supplierId },
+        limit: 500,
+      })) || [];
+    const existing = supplierContacts.find(
+      (ct) =>
+        ct.is_active !== false &&
+        (contactId ? ct.id === contactId : true) &&
+        (email ? (ct.email || "").trim().toLowerCase() === email : true)
+    );
+    if (!existing) {
+      return c.json({ error: "Supplier contact not found." }, 404);
+    }
+    const updated = (await supabaseQuery<SupplierContactRecord>(c.env, "supplier_contacts", {
+      method: "PATCH",
+      filters: { id: existing.id },
+      body: {
+        contact_name: contactName,
+        phone,
+        role,
+        updated_at: Date.now(),
+      },
+      single: true,
+    })) as SupplierContactRecord;
+    await invalidateTableCache(c.env, "supplier_contacts");
+    return c.json({ contact: updated });
+  }
+
+  if (!contactId || !buyerId) {
+    return c.json({ error: "Contact ID and Buyer ID are required." }, 400);
   }
 
   const contacts = await loadContactsFromKv(c.env);

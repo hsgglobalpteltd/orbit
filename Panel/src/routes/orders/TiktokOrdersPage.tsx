@@ -34,6 +34,7 @@ import {
   IconTrash,
   IconTruckDelivery,
 } from "@tabler/icons-react";
+import { TiktokOutputContent } from "../warehouse/TiktokOutputPage";
 import {
   editTiktokOrderSellerSku,
   fetchCatalogProducts,
@@ -45,6 +46,9 @@ import {
   type TiktokOrderRecord,
 } from "@/lib/api";
 import { getPagePermission, getStoredUser } from "@/lib/session";
+import { PdfModule } from "../../../../shared/components/PdfModule";
+import { SplitActionButton } from "../../../../shared/components/SplitActionButton";
+import { readLocalCache, writeLocalCache } from "../../../../shared/lib/local-cache";
 
 type OrderTab = "pending" | "awaiting_collection" | "in_transit" | "complete" | "cancel" | "all";
 
@@ -95,6 +99,7 @@ export function TiktokOrdersPage() {
   const currentUser = getStoredUser();
   const canEdit = getPagePermission(currentUser, "/orders/tiktok") === "edit";
 
+  const [parentTab, setParentTab] = useState<"orders" | "output">("orders");
   const [activeTab, setActiveTab] = useState<OrderTab>("pending");
   const [selectedShop, setSelectedShop] = useState<string>("all");
   const [searchInput, setSearchInput] = useState("");
@@ -105,10 +110,10 @@ export function TiktokOrdersPage() {
   const isDateRangeTab =
     activeTab === "complete" || activeTab === "cancel" || activeTab === "all";
 
-  // Date-to-date filter (max 3 months) for Complete, Cancel, All
+  // Date-to-date filter (default past 31 days, max 3 months) for Complete, Cancel, All
   const defaultEndStr = useMemo(() => toInputDate(Date.now()), []);
   const defaultStartStr = useMemo(
-    () => toInputDate(Date.now() - THREE_MONTHS_MS),
+    () => toInputDate(Date.now() - 31 * 24 * 60 * 60 * 1000),
     []
   );
   const [fromDateInput, setFromDateInput] = useState(defaultStartStr);
@@ -164,7 +169,14 @@ export function TiktokOrdersPage() {
 
   const shopsQuery = useQuery({
     queryKey: ["tiktok", "shops"],
-    queryFn: fetchTiktokShops,
+    initialData: () =>
+      readLocalCache<Awaited<ReturnType<typeof fetchTiktokShops>>>("tiktok_shops") ?? undefined,
+    initialDataUpdatedAt: 0,
+    queryFn: async () => {
+      const res = await fetchTiktokShops();
+      writeLocalCache("tiktok_shops", res);
+      return res;
+    },
   });
 
   const catalogQuery = useQuery({
@@ -174,6 +186,7 @@ export function TiktokOrdersPage() {
   });
 
   const pageLimit = Math.min(300, Math.max(50, Number(pageSize) || 50));
+  const ordersCacheKey = `tiktok_orders_${activeTab}_${selectedShop}_${appliedSearch}_${page}_${pageLimit}_${isDateRangeTab ? appliedFrom : ""}_${isDateRangeTab ? appliedTo : ""}`;
 
   const ordersQuery = useQuery({
     queryKey: [
@@ -187,8 +200,11 @@ export function TiktokOrdersPage() {
       isDateRangeTab ? appliedFrom : "",
       isDateRangeTab ? appliedTo : "",
     ],
-    queryFn: () =>
-      fetchTiktokOrders({
+    initialData: () =>
+      readLocalCache<Awaited<ReturnType<typeof fetchTiktokOrders>>>(ordersCacheKey) ?? undefined,
+    initialDataUpdatedAt: 0,
+    queryFn: async () => {
+      const res = await fetchTiktokOrders({
         tab: activeTab,
         shop_id: selectedShop,
         search: appliedSearch,
@@ -197,7 +213,10 @@ export function TiktokOrdersPage() {
         ...(isDateRangeTab
           ? { range_start: rangeStart, range_end: rangeEnd }
           : {}),
-      }),
+      });
+      writeLocalCache(ordersCacheKey, res);
+      return res;
+    },
   });
 
   const handleApplyFilterSearch = () => {
@@ -518,36 +537,42 @@ export function TiktokOrdersPage() {
       >
         <Box>
           <Text size="md" fw={700}>
-            TikTok Orders
+            {parentTab === "orders" ? "TikTok Orders" : "TikTok Output"}
           </Text>
           <Text size="xs" c="dimmed">
-            Review TikTok shop orders, track fulfillment status, and manage problem replacements.
+            {parentTab === "orders"
+              ? "Review TikTok shop orders, track fulfillment status, and manage problem replacements."
+              : "Monthly output summary per TikTok shop, Million Ref stock-out & single monthly invoice/payment."}
           </Text>
         </Box>
 
-        <Group gap="xs" wrap="nowrap">
-          <Select
-            aria-label="Filter by TikTok Shop"
-            placeholder="All TikTok Shops"
-            data={shopOptions}
-            value={selectedShop}
-            onChange={(val) => {
-              setSelectedShop(val || "all");
-              setPage(1);
-            }}
-            w={240}
-            size="xs"
-          />
+        <Group gap="sm" wrap="nowrap">
+          <Tabs
+            value={parentTab}
+            onChange={(v) => setParentTab((v as "orders" | "output") || "orders")}
+          >
+            <Tabs.List>
+              <Tabs.Tab value="orders">TikTok Orders</Tabs.Tab>
+              <Tabs.Tab value="output">TikTok Output</Tabs.Tab>
+            </Tabs.List>
+          </Tabs>
           <Button
             size="xs"
             leftSection={<IconRefresh size={14} />}
             loading={syncing}
             onClick={handleStartLiveSync}
           >
-            Sync Live
+            Re-Sync
           </Button>
         </Group>
       </Group>
+
+      {parentTab === "output" ? (
+        <Box flex={1} mih={0} p="md" style={{ display: "flex", flexDirection: "column" }}>
+          <TiktokOutputContent />
+        </Box>
+      ) : (
+        <>
 
       {(syncing || syncMessage) && (
         <Box
@@ -602,6 +627,18 @@ export function TiktokOrdersPage() {
           </Tabs>
 
           <Group gap="xs" wrap="wrap">
+            <Select
+              aria-label="Filter by TikTok Shop"
+              placeholder="All TikTok Shops"
+              data={shopOptions}
+              value={selectedShop}
+              onChange={(val) => {
+                setSelectedShop(val || "all");
+                setPage(1);
+              }}
+              w={210}
+              size="xs"
+            />
             {isDateRangeTab && (
               <Group gap="xs" wrap="nowrap">
                 <TextInput
@@ -801,78 +838,52 @@ export function TiktokOrdersPage() {
                         </Table.Td>
                         <Table.Td>
                           <Group justify="flex-end" wrap="nowrap">
-                            <Group gap={0} wrap="nowrap">
-                              <Button
-                                size="xs"
-                                variant="default"
-                                onClick={() => setDetailOrder(order)}
-                                style={{
-                                  borderTopRightRadius: 0,
-                                  borderBottomRightRadius: 0,
-                                }}
+                            <SplitActionButton
+                              label="View"
+                              onClick={() => setDetailOrder(order)}
+                            >
+                              <Menu.Item
+                                leftSection={<IconFileTypePdf size={14} />}
+                                onClick={() => void handleOpenAwb(order)}
                               >
-                                View
-                              </Button>
-                              <Menu position="bottom-end" withinPortal>
-                                <Menu.Target>
-                                  <ActionIcon
-                                    size={30}
-                                    variant="default"
-                                    aria-label="Order actions"
-                                    style={{
-                                      borderTopLeftRadius: 0,
-                                      borderBottomLeftRadius: 0,
-                                      borderLeft: 0,
-                                    }}
-                                  >
-                                    <IconChevronDown size={14} stroke={1.6} />
-                                  </ActionIcon>
-                                </Menu.Target>
-                                <Menu.Dropdown>
+                                Open AWB
+                              </Menu.Item>
+                              {activeTab === "all" && (
+                                <Menu.Item
+                                  leftSection={<IconEdit size={14} />}
+                                  style={!canEdit ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
+                                  onClick={() => openEditSkuModal(order)}
+                                >
+                                  Edit Seller SKU
+                                </Menu.Item>
+                              )}
+                              <Menu.Item
+                                leftSection={<IconHistory size={14} />}
+                                onClick={() => setLogsOrder(order)}
+                              >
+                                Logs
+                              </Menu.Item>
+                              {activeTab === "complete" && (
+                                <>
                                   <Menu.Item
-                                    leftSection={<IconFileTypePdf size={14} />}
-                                    onClick={() => void handleOpenAwb(order)}
+                                    color="orange"
+                                    leftSection={<IconAlertTriangle size={14} />}
+                                    onClick={() => openReportProblemModal(order)}
                                   >
-                                    Open AWB
+                                    Report Problem
                                   </Menu.Item>
-                                  {activeTab === "all" && (
+                                  {hasReportedProblem && !hasDo && (
                                     <Menu.Item
-                                      leftSection={<IconEdit size={14} />}
-                                      style={!canEdit ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
-                                      onClick={() => openEditSkuModal(order)}
+                                      color="teal"
+                                      leftSection={<IconTruckDelivery size={14} />}
+                                      onClick={() => openGenerateDoModal(order)}
                                     >
-                                      Edit Seller SKU
+                                      Generate Delivery Order
                                     </Menu.Item>
                                   )}
-                                  <Menu.Item
-                                    leftSection={<IconHistory size={14} />}
-                                    onClick={() => setLogsOrder(order)}
-                                  >
-                                    Logs
-                                  </Menu.Item>
-                                  {activeTab === "complete" && (
-                                    <>
-                                      <Menu.Item
-                                        color="orange"
-                                        leftSection={<IconAlertTriangle size={14} />}
-                                        onClick={() => openReportProblemModal(order)}
-                                      >
-                                        Report Problem
-                                      </Menu.Item>
-                                      {hasReportedProblem && !hasDo && (
-                                        <Menu.Item
-                                          color="teal"
-                                          leftSection={<IconTruckDelivery size={14} />}
-                                          onClick={() => openGenerateDoModal(order)}
-                                        >
-                                          Generate Delivery Order
-                                        </Menu.Item>
-                                      )}
-                                    </>
-                                  )}
-                                </Menu.Dropdown>
-                              </Menu>
-                            </Group>
+                                </>
+                              )}
+                            </SplitActionButton>
                           </Group>
                         </Table.Td>
                       </Table.Tr>
@@ -1030,11 +1041,56 @@ export function TiktokOrdersPage() {
         opened={Boolean(logsOrder)}
         onClose={() => setLogsOrder(null)}
         title={`Order Logs — ${logsOrder?.id || ""}`}
-        size="md"
+        size="lg"
         centered
       >
         {logsOrder && (
-          <Stack gap="xs">
+          <Stack gap="sm">
+            {(logsOrder.before_pack_photo || logsOrder.proof_photo) && (
+              <Group grow align="flex-start" gap="sm">
+                <Box>
+                  <Text size="xs" fw={700} c="dimmed" tt="uppercase" mb={4}>
+                    Before Pack (Picking)
+                  </Text>
+                  {logsOrder.before_pack_photo ? (
+                    <Image
+                      src={logsOrder.before_pack_photo}
+                      radius="sm"
+                      fit="cover"
+                      bg="#F8FAFC"
+                      style={{ width: "100%", maxWidth: 220, aspectRatio: "1 / 1", cursor: "pointer" }}
+                      onClick={() => window.open(logsOrder.before_pack_photo, "_blank")}
+                    />
+                  ) : (
+                    <Text size="xs" c="dimmed">
+                      No picking photo
+                    </Text>
+                  )}
+                </Box>
+                <Box>
+                  <Text size="xs" fw={700} c="dimmed" tt="uppercase" mb={4}>
+                    After Pack (Parcel)
+                  </Text>
+                  {logsOrder.proof_photo ? (
+                    <Image
+                      src={logsOrder.proof_photo}
+                      radius="sm"
+                      fit="cover"
+                      bg="#F8FAFC"
+                      style={{ width: "100%", maxWidth: 220, aspectRatio: "1 / 1", cursor: "pointer" }}
+                      onClick={() => window.open(logsOrder.proof_photo, "_blank")}
+                    />
+                  ) : (
+                    <Text size="xs" c="dimmed">
+                      No pack photo
+                    </Text>
+                  )}
+                </Box>
+              </Group>
+            )}
+
+            <Divider />
+
             {(logsOrder.logs || []).length === 0 ? (
               <Text size="xs" c="dimmed">
                 No logs recorded for this order.
@@ -1054,6 +1110,18 @@ export function TiktokOrdersPage() {
                     By: {log.actionBy || "-"}
                   </Text>
                   {log.remark && <Text size="xs" mt={4}>{log.remark}</Text>}
+                  {log.photoUrl && (
+                    <Image
+                      src={log.photoUrl}
+                      w={120}
+                      h={120}
+                      radius="sm"
+                      fit="cover"
+                      mt={6}
+                      style={{ cursor: "pointer" }}
+                      onClick={() => window.open(log.photoUrl, "_blank")}
+                    />
+                  )}
                 </Paper>
               ))
             )}
@@ -1128,35 +1196,14 @@ export function TiktokOrdersPage() {
       </Modal>
 
       {/* Open AWB PDF Blob Modal */}
-      <Modal
+      <PdfModule
         opened={Boolean(awbModalOrder)}
         onClose={closeAwbModal}
         title={`AWB PDF — ${awbModalOrder?.id || ""}`}
-        size="xl"
-        centered
-      >
-        {awbLoading ? (
-          <Group justify="center" py="xl">
-            <Loader size="sm" />
-            <Text size="xs" c="dimmed">
-              Loading AWB PDF...
-            </Text>
-          </Group>
-        ) : awbBlobUrl ? (
-          <Box style={{ height: "72vh" }}>
-            <iframe
-              src={awbBlobUrl}
-              title={`AWB ${awbModalOrder?.id || ""}`}
-              style={{
-                width: "100%",
-                height: "100%",
-                border: "1px solid var(--mantine-color-default-border)",
-                borderRadius: "var(--mantine-radius-default)",
-              }}
-            />
-          </Box>
-        ) : null}
-      </Modal>
+        pdfUrl={awbBlobUrl}
+        loading={awbLoading}
+        loadingText="Loading AWB PDF..."
+      />
 
       {/* Report Problem Modal (Remarks only) */}
       <Modal
@@ -1359,6 +1406,8 @@ export function TiktokOrdersPage() {
           </Group>
         </Stack>
       </Modal>
+        </>
+      )}
     </Paper>
   );
 }

@@ -79,3 +79,19 @@
 .hsg-spin {
   animation: hsg-spin 0.8s linear infinite;
 }
+
+/* Ensure empty/loading colspan table rows never show striped or hover background */
+.mantine-Table-tr:has(> td[colspan]),
+.mantine-Table-tr:has(> td[colspan]):hover {
+  background-color: var(--mantine-color-body) !important;
+  --table-hover-color: transparent;
+}
+
+@keyframes p12-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}

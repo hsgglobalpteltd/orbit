@@ -5,12 +5,19 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
 export class ApiError extends Error {
   status: number;
   code?: string;
+  data?: Record<string, unknown>;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    data?: Record<string, unknown>
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -44,7 +51,7 @@ export async function apiFetch<T = unknown>(
       (typeof data?.message === "string" && data.message) ||
       (typeof data?.error === "string" && data.error) ||
       `Request failed (${res.status})`;
-    throw new ApiError(message, res.status, data?.error);
+    throw new ApiError(message, res.status, data?.error, data);
   }
 
   return data as T;
@@ -105,7 +112,8 @@ export function loginWithEmailPassword(payload: { email: string; password: strin
 export function loginWithQuickTap(payload: { color: string; shape: string; pin: string }) {
   return apiFetch<{ token: string; user: SessionUser }>("/api/auth/quick-tap", {
     method: "POST",
-    body: JSON.stringify(payload),
+    headers: { "X-Client-App": "orbit-panel" },
+    body: JSON.stringify({ ...payload, client: "panel" }),
   });
 }
 
@@ -146,6 +154,14 @@ export function updateOwnProfile(payload: {
   emergency_contact_name?: string;
   emergency_contact_phone?: string;
   department?: string;
+  full_name?: string;
+  race?: string;
+  gender?: string;
+  nric_fin?: string;
+  dob?: string;
+  nationality?: string;
+  marital_status?: string;
+  home_address?: string;
 }) {
   return apiFetch<{ user: SessionUser }>("/api/auth/account/profile", {
     method: "POST",
@@ -164,11 +180,33 @@ export interface AuthAccountRecord {
   id: string;
   name: string;
   email: string;
-  role: "Director" | "Manager" | "Operator" | "Worker";
+  role: "Administrator" | "Director" | "Manager" | "Operator" | "Staff" | "Worker" | "Spectator";
+  worker_type?: "fulltime" | "parttime";
   quick_color: string;
   quick_shape: string;
   pin: string;
   permissions: Record<string, "none" | "view" | "edit">;
+  photo_url?: string;
+  phone?: string;
+  paynow_name?: string;
+  paynow_number?: string;
+  notification_email?: string;
+  emergency_email?: string;
+  emergency_contact_name?: string;
+  emergency_contact_phone?: string;
+  department?: string;
+  full_name?: string;
+  race?: string;
+  gender?: string;
+  nric_fin?: string;
+  dob?: string;
+  nationality?: string;
+  marital_status?: string;
+  home_address?: string;
+  delete_requested_at?: number | null;
+  delete_requested_by?: string;
+  delete_approvals?: Array<{ id: string; name: string; at: number }>;
+  delete_execute_at?: number | null;
   active: boolean;
   created_at: number;
   updated_at: number;
@@ -183,6 +221,8 @@ export function createAuthAccount(payload: {
   email?: string;
   password?: string;
   role: string;
+  department?: string;
+  worker_type?: "fulltime" | "parttime";
   quick_color: string;
   quick_shape: string;
   pin: string;
@@ -202,6 +242,8 @@ export function updateAuthAccount(
     email: string;
     password: string;
     role: string;
+    department: string;
+    worker_type: "fulltime" | "parttime";
     quick_color: string;
     quick_shape: string;
     pin: string;
@@ -223,6 +265,34 @@ export function deleteAuthAccount(id: string) {
     `/api/auth/accounts/${encodeURIComponent(id)}`,
     { method: "DELETE" }
   );
+}
+
+export function requestDeleteAuthAccount(id: string) {
+  return apiFetch<{ account: AuthAccountRecord }>(
+    `/api/auth/accounts/${encodeURIComponent(id)}/request-delete`,
+    { method: "POST" }
+  );
+}
+
+export function cancelDeleteAuthAccount(id: string) {
+  return apiFetch<{ account: AuthAccountRecord }>(
+    `/api/auth/accounts/${encodeURIComponent(id)}/cancel-delete`,
+    { method: "POST" }
+  );
+}
+
+export function sendAuthAccountResetEmail(id: string) {
+  return apiFetch<{ ok: boolean; sent_to: string }>(
+    `/api/auth/accounts/${encodeURIComponent(id)}/send-reset`,
+    { method: "POST" }
+  );
+}
+
+export function resetPasswordWithToken(token: string, new_password: string) {
+  return apiFetch<{ ok: boolean }>("/api/auth/reset-password", {
+    method: "POST",
+    body: JSON.stringify({ token, new_password }),
+  });
 }
 
 export interface OrderLineItem {
@@ -286,6 +356,7 @@ export interface OrderRecord {
     inv_tally_mismatches?: string[];
     gdn_resolution?: "revoke" | "counter_cn" | string;
     po_file_url?: string;
+    po_snapshot_urls?: string[];
     do_file_url?: string;
     do_img_url?: string;
     gdn_file_url?: string;
@@ -472,6 +543,16 @@ export function uploadOrderDoImage(docNumber: string, imageBase64: string) {
     {
       method: "POST",
       body: JSON.stringify({ image_base64: imageBase64 }),
+    }
+  );
+}
+
+export function uploadOrderPoSnapshots(docNumber: string, pages: string[]) {
+  return apiFetch<{ po_snapshot_urls: string[]; order: OrderRecord }>(
+    `/api/orders/${encodeURIComponent(docNumber)}/po-snapshots`,
+    {
+      method: "POST",
+      body: JSON.stringify({ pages }),
     }
   );
 }
@@ -737,19 +818,24 @@ export function deleteReturnOrder(docNumber: string) {
   );
 }
 
-export function sendOrdersToMillionBatch(docNumbers: string[], actionBy?: string) {
+export function sendOrdersToMillionBatch(
+  docNumbers: string[],
+  actionBy?: string,
+  mode: "order" | "invoice" = "order"
+) {
   return apiFetch<{
     batch_id: string;
     orders: OrderRecord[];
     skipped: Array<{ doc_number: string; reason: string }>;
     million_json: Array<{
-      purchase_order_number: string;
-      customer: string;
-      items: Array<{ sku: string; qty: number; unit_amount: number; total_amount: number }>;
+      doc_number?: string;
+      po_number: string;
+      customer_name: string;
+      items: Array<{ sku_code: string; qty: number; amount_pcs: number; total_amount: number }>;
     }>;
   }>("/api/orders/send-million-batch", {
     method: "POST",
-    body: JSON.stringify({ doc_numbers: docNumbers, action_by: actionBy }),
+    body: JSON.stringify({ doc_numbers: docNumbers, action_by: actionBy, mode }),
   });
 }
 
@@ -868,6 +954,8 @@ export interface BuyerRecord {
   buyer_name: string;
   channel: string;
   payment_terms_days?: number;
+  vendor_code?: string;
+  vendor_code_consignment?: string;
   company_details?: CompanyDetails;
 }
 
@@ -966,6 +1054,8 @@ export function createBuyer(payload: {
   buyer_name: string;
   channel: string;
   payment_terms_days?: number;
+  vendor_code?: string;
+  vendor_code_consignment?: string;
   company_details?: CompanyDetails;
 }) {
   return apiFetch<{ buyer: BuyerRecord }>("/api/buyers", {
@@ -981,6 +1071,8 @@ export function updateBuyer(
     buyer_name: string;
     channel: string;
     payment_terms_days?: number;
+    vendor_code?: string;
+    vendor_code_consignment?: string;
     company_details?: CompanyDetails;
   }
 ) {
@@ -1150,6 +1242,86 @@ export function updateBuyerContact(
 export function deleteBuyerContact(id: string) {
   return apiFetch<{ success: boolean }>(
     `/api/buyers/contacts/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export interface SupplierContactRecord {
+  id: string;
+  supplier_id: string;
+  address_id: string | null;
+  contact_name: string;
+  role: string;
+  description: string;
+  phone: string;
+  email: string;
+  is_active: boolean;
+  portal_status?: "none" | "pending" | "approved" | "revoked" | string;
+  portal_requested_at?: number | null;
+  portal_approved_by?: string;
+  portal_approved_at?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export function updateSupplierContactPortalAccess(
+  contactId: string,
+  action: "approve" | "revoke",
+  actionBy?: string
+) {
+  return apiFetch<{ contact: SupplierContactRecord }>(
+    `/api/suppliers/contacts/${encodeURIComponent(contactId)}/portal-access`,
+    {
+      method: "POST",
+      body: JSON.stringify({ action, action_by: actionBy || "Admin" }),
+    }
+  );
+}
+
+export function fetchSupplierContacts(supplierId?: string) {
+  const qs = supplierId ? `?supplier_id=${encodeURIComponent(supplierId)}` : "";
+  return apiFetch<{ contacts: SupplierContactRecord[] }>(`/api/suppliers/contacts${qs}`);
+}
+
+export function createSupplierContact(payload: {
+  supplier_id: string;
+  address_id?: string | null;
+  contact_name: string;
+  role?: string;
+  description?: string;
+  phone?: string;
+  email?: string;
+}) {
+  return apiFetch<{ contact: SupplierContactRecord }>("/api/suppliers/contacts", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSupplierContact(
+  id: string,
+  payload: {
+    address_id?: string | null;
+    contact_name?: string;
+    role?: string;
+    description?: string;
+    phone?: string;
+    email?: string;
+    is_active?: boolean;
+  }
+) {
+  return apiFetch<{ contact: SupplierContactRecord }>(
+    `/api/suppliers/contacts/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteSupplierContact(id: string) {
+  return apiFetch<{ success: boolean }>(
+    `/api/suppliers/contacts/${encodeURIComponent(id)}`,
     { method: "DELETE" }
   );
 }
@@ -1462,6 +1634,7 @@ export interface MillionSyncPollRow {
 export function pollMillionSync(payload?: {
   doc_numbers?: string[];
   action_by?: string;
+  inv_only?: boolean;
 }) {
   return apiFetch<{ results: MillionSyncPollRow[]; remaining_count: number }>(
     "/api/orders/million-sync-poll",
@@ -1511,6 +1684,9 @@ export interface SupplierRecord {
   contact_person: string;
   phone: string;
   email: string;
+  on_consignment?: boolean;
+  consignment_buyer_ids?: string[];
+  consignment_outlet_ids?: string[];
   created_at: number;
   updated_at: number;
 }
@@ -1755,8 +1931,42 @@ export interface CatalogProductRecord {
   handling_flags: string[];
   shelf_life: string;
   storage_condition: string;
+  land_price?: number;
+  price_logs?: Array<{
+    at: number;
+    by: string;
+    old_price: number;
+    new_price: number;
+    note?: string;
+  }>;
   created_at: number;
   updated_at: number;
+}
+
+export function bulkUpdateCatalogProducts(payload: {
+  items: Array<Record<string, unknown>>;
+  updated_by?: string;
+}) {
+  return apiFetch<{ ok: boolean; updated_count: number; skipped_count: number }>(
+    "/api/catalog-products/bulk-update",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function updateCatalogProductLandPrice(
+  id: string,
+  payload: { land_price: number; note?: string; updated_by?: string }
+) {
+  return apiFetch<{ product: CatalogProductRecord }>(
+    `/api/catalog-products/${encodeURIComponent(id)}/land-price`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export function fetchCatalogProductList(params: {
@@ -2136,10 +2346,25 @@ export function deleteNonSalesDo(id: string) {
 }
 
 export type B2BFlowMode = "finance_first" | "final_to_finance";
+export type PrintDocSlot = "DO" | "INV" | "PO";
+
+export interface B2BPrintRule {
+  id: string;
+  buyer_ids: string[];
+  sequence: PrintDocSlot[];
+}
+
+export interface B2BPrintConfig {
+  enabled: boolean;
+  print_mark_first_do: boolean;
+  default_sequence: PrintDocSlot[];
+  buyer_rules: B2BPrintRule[];
+}
 
 export interface OrdersSettingRecord {
   id: string;
   b2b_flow_mode: B2BFlowMode;
+  b2b_print_config?: B2BPrintConfig;
   logs?: Array<{
     from: string;
     to: string;
@@ -2165,7 +2390,19 @@ export function updateOrdersSetting(payload: {
   });
 }
 
-export type DocumentCategory = "company" | "personal" | "buyer" | "supplier";
+export function updateB2bPrintSettings(b2b_print_config: B2BPrintConfig) {
+  return apiFetch<{ setting: OrdersSettingRecord }>("/api/orders/print-settings", {
+    method: "PATCH",
+    body: JSON.stringify({ b2b_print_config }),
+  });
+}
+
+export type DocumentCategory =
+  | "my_document"
+  | "company"
+  | "personal"
+  | "buyer"
+  | "supplier";
 
 export interface DocumentRecord {
   id: string;
@@ -2181,6 +2418,9 @@ export interface DocumentRecord {
   r2_key: string;
   file_size: number;
   uploaded_by: string;
+  is_locked?: boolean;
+  file_hash?: string;
+  doc_number?: string;
   created_at: number;
   updated_at: number;
 }
@@ -2188,6 +2428,19 @@ export interface DocumentRecord {
 export function fetchDocuments(category: DocumentCategory) {
   return apiFetch<{ documents: DocumentRecord[] }>(
     `/api/documents?category=${encodeURIComponent(category)}`
+  );
+}
+
+export function fetchNextLetterheadNumber() {
+  return apiFetch<{ next_number: number; doc_number: string }>(
+    "/api/documents/letterhead/next-number"
+  );
+}
+
+export function allocateLetterheadNumber() {
+  return apiFetch<{ number: number; doc_number: string; next_number: number }>(
+    "/api/documents/letterhead/allocate",
+    { method: "POST" }
   );
 }
 
@@ -2304,7 +2557,7 @@ export interface TiktokOrderRecord {
   before_pack_photo: string;
   is_printed: boolean;
   issues: Array<{ id?: string; title?: string; note?: string; done?: boolean }>;
-  logs?: Array<{ action?: string; actionBy?: string; remark?: string; timestamp?: number }>;
+  logs?: Array<{ action?: string; actionBy?: string; remark?: string; timestamp?: number; photoUrl?: string }>;
   problem_report: {
     reason?: string;
     remark?: string;
@@ -2449,6 +2702,30 @@ export function updateAppVersions(payload: Partial<AppVersionsRecord>) {
   });
 }
 
+export interface CompanyDetailsRecord {
+  company_name: string;
+  reg_no: string;
+  address: string;
+  email: string;
+  phone: string;
+  updated_at?: number | null;
+}
+
+export function fetchCompanyDetails() {
+  return apiFetch<CompanyDetailsRecord>("/api/company-details");
+}
+
+export function updateCompanyDetails(payload: {
+  address: string;
+  email: string;
+  phone: string;
+}) {
+  return apiFetch<{ ok: boolean } & CompanyDetailsRecord>("/api/company-details", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function fetchTiktokAwbBlobUrl(orderId: string): Promise<string> {
   const token = getAuthToken();
   const sessionId = getOrCreateSessionId();
@@ -2468,6 +2745,547 @@ export async function fetchTiktokAwbBlobUrl(orderId: string): Promise<string> {
   const blob = await res.blob();
   return URL.createObjectURL(blob);
 }
+
+export interface ConsignmentSheetRecord {
+  id: string;
+  name: string;
+  buyer_id: string;
+  buyer_name: string;
+  accepted_outlets: string[];
+  status: string;
+  logs?: Array<{
+    at: number;
+    by: string;
+    source: "OP" | "OT";
+    action: string;
+    changes?: string[];
+  }>;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConsignmentGoodsRecord {
+  id: string;
+  sheet_id?: string;
+  supplier_id: string;
+  supplier_name: string;
+  buyer_id: string;
+  buyer_name: string;
+  sku: string;
+  barcode: string;
+  product_name: string;
+  description: string;
+  uom: string;
+  packing: number;
+  unit_price: number;
+  assigned_sku?: string;
+  image_url?: string;
+  accepted_outlet_ids: string[];
+  details: Record<string, unknown>;
+  status: string;
+  logs?: Array<{
+    at: number;
+    by: string;
+    source: "OP" | "OT";
+    action: string;
+    changes?: string[];
+  }>;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConsignmentLineItem {
+  sku: string;
+  buyer_sku?: string;
+  barcode?: string;
+  product_name: string;
+  uom: string;
+  qty: number;
+  packing?: number;
+  remark?: string;
+  unit_price?: number;
+}
+
+export interface ConsignmentOrderRecord {
+  id: string;
+  order_type: "CO" | "COR";
+  source?: "OP" | "OT";
+  doc_number: string;
+  gdn_number?: string;
+  grtn_number?: string;
+  supplier_id?: string;
+  supplier_name?: string;
+  buyer_id: string;
+  buyer_name: string;
+  chain_name?: string;
+  outlet_id: string | null;
+  outlet_name: string;
+  delivery_address: string;
+  delivery_date: string;
+  status: string;
+  fulfillment_status?: string;
+  driver_name?: string;
+  picked_by?: string;
+  items: ConsignmentLineItem[];
+  ref_document?: {
+    do_number?: string;
+    gdn_number?: string;
+    grtn_number?: string;
+    proof_images?: string[];
+    fulfillment_status?: string;
+    delivered_at?: number;
+    driver_name?: string;
+    [key: string]: unknown;
+  };
+  remark: string;
+  logs?: Array<{ action: string; actionBy: string; remark?: string; timestamp: number }>;
+  created_by: string;
+  confirmed_by?: string;
+  confirmed_at?: number | null;
+  delivered_at?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConsignmentInventoryRecord {
+  id: string;
+  supplier_id?: string;
+  supplier_name?: string;
+  buyer_id: string;
+  buyer_name: string;
+  outlet_id: string;
+  outlet_name: string;
+  delivery_address?: string;
+  sku: string;
+  buyer_sku?: string;
+  barcode?: string;
+  product_name: string;
+  delivered_qty: number;
+  sold_qty: number;
+  returned_qty: number;
+  balance_qty: number;
+  delivery_count?: number;
+  last_delivered_at?: number | null;
+  first_delivered_at?: number | null;
+  updated_at: number;
+}
+
+export interface ConsignmentScanSaleItem {
+  sku: string;
+  buyer_sku?: string;
+  barcode?: string;
+  product_name: string;
+  qty: number;
+  unit_price?: number;
+  amount: number;
+}
+
+export interface ConsignmentScanSaleRecord {
+  id: string;
+  ss_number: string;
+  inv_number: string;
+  supplier_id?: string;
+  supplier_name?: string;
+  buyer_id: string;
+  buyer_name: string;
+  outlet_id: string | null;
+  outlet_name: string;
+  period_start?: string;
+  period_end?: string;
+  sales_period?: string;
+  items: ConsignmentScanSaleItem[];
+  ss_total: number;
+  commission_type: "percent" | "fixed";
+  commission_value: number;
+  commission_amount: number;
+  net_balance: number;
+  gst_sr9: number;
+  total_invoice: number;
+  image_r2_key: string;
+  status: string;
+  logs?: Array<{
+    at: number;
+    by: string;
+    source: "OP" | "OT";
+    action: string;
+    changes?: string[];
+  }>;
+  created_by: string;
+  invoiced_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConsignmentLedgerRecord {
+  id: string;
+  supplier_id?: string;
+  supplier_name?: string;
+  buyer_id: string;
+  buyer_name: string;
+  outlet_id: string;
+  outlet_name: string;
+  sku: string;
+  buyer_sku?: string;
+  product_name: string;
+  ref_type?: "CO" | "COR" | "SCAN_SALES" | "ADJUST";
+  ref_doc?: string;
+  doc_type?: "GDN" | "SS" | "GRTN";
+  doc_number?: string;
+  qty_change: number;
+  balance_after: number;
+  remark: string;
+  action_by?: string;
+  created_by?: string;
+  created_at: number;
+}
+
+export function fetchConsignmentBuyerListing(buyerId: string) {
+  return apiFetch<{
+    items: Array<{
+      id?: string;
+      sku: string;
+      buyer_sku?: string;
+      product_name?: string;
+      uom?: string;
+    }>;
+  }>(`/api/consignment/buyer-listing/${encodeURIComponent(buyerId)}`);
+}
+
+export function fetchConsignmentOrders(orderType?: "CO" | "COR") {
+  const qs = orderType ? `?order_type=${orderType}` : "";
+  return apiFetch<{ orders: ConsignmentOrderRecord[] }>(`/api/consignment/orders${qs}`);
+}
+
+export function createConsignmentOrder(payload: {
+  order_type: "CO" | "COR";
+  source?: "OP" | "OT";
+  confirm_immediately?: boolean;
+  supplier_id?: string;
+  supplier_name?: string;
+  buyer_id: string;
+  buyer_name?: string;
+  chain_name?: string;
+  outlet_id?: string | null;
+  outlet_name?: string;
+  delivery_address?: string;
+  delivery_date?: string;
+  remark?: string;
+  items: Array<{
+    sku: string;
+    barcode?: string;
+    buyer_sku?: string;
+    product_name?: string;
+    uom?: string;
+    qty: number;
+    packing?: number;
+    remark?: string;
+    unit_price?: number;
+  }>;
+}) {
+  return apiFetch<{ order: ConsignmentOrderRecord }>("/api/consignment/orders", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function completeConsignmentOrder(id: string) {
+  return apiFetch<{ order: ConsignmentOrderRecord }>(
+    `/api/consignment/orders/${encodeURIComponent(id)}/complete`,
+    { method: "POST" }
+  );
+}
+
+export function updateConsignmentOrder(
+  id: string,
+  payload: {
+    buyer_id?: string;
+    buyer_name?: string;
+    outlet_id?: string | null;
+    outlet_name?: string;
+    delivery_address?: string;
+    delivery_date?: string;
+    remark?: string;
+    edit_source?: "OP" | "OT";
+    items?: Array<{
+      sku: string;
+      barcode?: string;
+      buyer_sku?: string;
+      product_name?: string;
+      uom?: string;
+      qty: number;
+      packing?: number;
+      remark?: string;
+      unit_price?: number;
+    }>;
+  }
+) {
+  return apiFetch<{ order: ConsignmentOrderRecord }>(
+    `/api/consignment/orders/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function sendConsignmentOrderToMf(id: string) {
+  return apiFetch<{ order: ConsignmentOrderRecord }>(
+    `/api/consignment/orders/${encodeURIComponent(id)}/send-to-mf`,
+    { method: "POST" }
+  );
+}
+
+export function generateConsignmentGdn(
+  id: string,
+  payload: { proof_images: string[]; source?: "OP" | "OT"; actor_name?: string }
+) {
+  return apiFetch<{ order: ConsignmentOrderRecord }>(
+    `/api/consignment/orders/${encodeURIComponent(id)}/generate-gdn`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function revokeConsignmentGdn(id: string) {
+  return apiFetch<{ order: ConsignmentOrderRecord }>(
+    `/api/consignment/orders/${encodeURIComponent(id)}/revoke-gdn`,
+    {
+      method: "POST",
+      body: JSON.stringify({ source: "OP" }),
+    }
+  );
+}
+
+export function deleteConsignmentOrder(id: string) {
+  return apiFetch<{ ok: boolean }>(
+    `/api/consignment/orders/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function fetchConsignmentInventory(buyerId?: string) {
+  const qs = buyerId ? `?buyer_id=${encodeURIComponent(buyerId)}` : "";
+  return apiFetch<{ inventory: ConsignmentInventoryRecord[] }>(
+    `/api/consignment/inventory${qs}`
+  );
+}
+
+export function fetchConsignmentLedger(params: {
+  buyer_id?: string;
+  outlet_id?: string;
+  sku?: string;
+}) {
+  const sp = new URLSearchParams();
+  if (params.buyer_id) sp.set("buyer_id", params.buyer_id);
+  if (params.outlet_id) sp.set("outlet_id", params.outlet_id);
+  if (params.sku) sp.set("sku", params.sku);
+  const qs = sp.toString();
+  return apiFetch<{ ledger: ConsignmentLedgerRecord[] }>(
+    `/api/consignment/ledger${qs ? `?${qs}` : ""}`
+  );
+}
+
+export function fetchConsignmentScanSales() {
+  return apiFetch<{ scan_sales: ConsignmentScanSaleRecord[] }>(
+    "/api/consignment/scan-sales"
+  );
+}
+
+export function ocrConsignmentScanSales(payload: {
+  image_base64: string;
+  mime_type: string;
+  buyer_id: string;
+}) {
+  return apiFetch<{
+    period_start?: string;
+    period_end?: string;
+    outlet_name?: string;
+    sales_period?: string;
+    items: ConsignmentScanSaleItem[];
+  }>("/api/consignment/scan-sales/ocr", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createConsignmentScanSale(payload: {
+  supplier_id?: string;
+  supplier_name?: string;
+  buyer_id: string;
+  buyer_name?: string;
+  outlet_id?: string | null;
+  outlet_name?: string;
+  period_start?: string;
+  period_end?: string;
+  sales_period?: string;
+  commission_type?: "percent" | "fixed";
+  commission_value?: number;
+  items: ConsignmentScanSaleItem[];
+  image_base64?: string;
+}) {
+  return apiFetch<{ scan_sale: ConsignmentScanSaleRecord }>(
+    "/api/consignment/scan-sales",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function invoiceConsignmentScanSale(
+  id: string,
+  payload: { inv_number?: string; commission_type?: "percent" | "fixed"; commission_value?: number }
+) {
+  return apiFetch<{ scan_sale: ConsignmentScanSaleRecord }>(
+    `/api/consignment/scan-sales/${encodeURIComponent(id)}/invoice`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function updateConsignmentScanSale(
+  id: string,
+  payload: {
+    outlet_id?: string | null;
+    outlet_name?: string;
+    sales_period?: string;
+    items: ConsignmentScanSaleItem[];
+  }
+) {
+  return apiFetch<{ scan_sale: ConsignmentScanSaleRecord }>(
+    `/api/consignment/scan-sales/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteConsignmentScanSale(id: string) {
+  return apiFetch<{ ok: boolean }>(
+    `/api/consignment/scan-sales/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function revokeConsignmentInvoice(id: string) {
+  return apiFetch<{ scan_sale: ConsignmentScanSaleRecord }>(
+    `/api/consignment/scan-sales/${encodeURIComponent(id)}/revoke-invoice`,
+    { method: "POST" }
+  );
+}
+
+export function fetchConsignmentSheets() {
+  return apiFetch<{ sheets: ConsignmentSheetRecord[] }>("/api/consignment/sheets");
+}
+
+export function createConsignmentSheet(payload: {
+  name: string;
+  buyer_id: string;
+  accepted_outlets?: string[];
+}) {
+  return apiFetch<{ sheet: ConsignmentSheetRecord }>("/api/consignment/sheets", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateConsignmentSheet(
+  id: string,
+  payload: Partial<{ name: string; buyer_id: string; accepted_outlets: string[]; status: string }>
+) {
+  return apiFetch<{ sheet: ConsignmentSheetRecord }>(
+    `/api/consignment/sheets/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteConsignmentSheet(id: string) {
+  return apiFetch<{ ok: boolean }>(
+    `/api/consignment/sheets/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function fetchConsignmentGoods(params?: {
+  sheet_id?: string;
+  supplier_id?: string;
+  buyer_id?: string;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.sheet_id) qs.set("sheet_id", params.sheet_id);
+  if (params?.supplier_id) qs.set("supplier_id", params.supplier_id);
+  if (params?.buyer_id) qs.set("buyer_id", params.buyer_id);
+  const q = qs.toString();
+  return apiFetch<{ goods: ConsignmentGoodsRecord[] }>(
+    `/api/consignment/goods${q ? `?${q}` : ""}`
+  );
+}
+
+export function createConsignmentGoods(payload: {
+  sheet_id?: string;
+  supplier_id?: string;
+  buyer_id: string;
+  accepted_outlet_ids?: string[];
+  items: Array<{
+    sheet_id?: string;
+    supplier_id?: string;
+    sku: string;
+    barcode?: string;
+    product_name: string;
+    description?: string;
+    uom?: string;
+    packing?: number;
+    unit_price?: number;
+    assigned_sku?: string;
+    image_url?: string;
+    accepted_outlet_ids?: string[];
+    details?: Record<string, unknown>;
+  }>;
+}) {
+  return apiFetch<{ goods: ConsignmentGoodsRecord[] }>("/api/consignment/goods", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateConsignmentGoods(
+  id: string,
+  payload: Partial<ConsignmentGoodsRecord> & { source?: "OP" | "OT" }
+) {
+  return apiFetch<{ goods: ConsignmentGoodsRecord }>(
+    `/api/consignment/goods/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteConsignmentGoods(id: string) {
+  return apiFetch<{ ok: boolean }>(
+    `/api/consignment/goods/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function confirmConsignmentOrder(id: string) {
+  return apiFetch<{ order: ConsignmentOrderRecord }>(
+    `/api/consignment/orders/${encodeURIComponent(id)}/confirm`,
+    { method: "POST" }
+  );
+}
+
+// ─── Consignment Done ───
 
 export interface TiktokSkuMappingItem {
   sku: string;

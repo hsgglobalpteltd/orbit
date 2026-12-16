@@ -7,31 +7,40 @@ import {
 } from "@tanstack/react-router";
 import { isAuthenticated } from "@/lib/session";
 import { AuthShellLayout, BlankHomePage } from "@/routes/_auth";
-import { LoginPage } from "@/routes/login";
-import { MyAccountPage } from "@/routes/account";
-import { UsersPermissionsPage } from "@/routes/settings/users";
-import { GeneralSettingsPage } from "@/routes/settings/general";
-import { B2BOrdersPage } from "@/routes/orders/b2b";
-import { ManageFulfillmentPage } from "@/routes/orders/FulfillmentOrders";
+import { LoginPage } from "@/routes/LoginPage";
+import { MyAccountPage } from "@/routes/AccountPage";
+import { UsersPermissionsPage } from "@/routes/settings/UsersSettingsPage";
+import { GeneralSettingsPage } from "@/routes/settings/GeneralSettingsPage";
+import { B2BOrdersPage } from "@/routes/orders/B2BOrdersPage";
+import { ManageFulfillmentPage } from "@/routes/orders/FulfillmentOrdersPage";
 import { NonSalesOrdersPage } from "@/routes/orders/NonSalesOrdersPage";
 import { TiktokOrdersPage } from "@/routes/orders/TiktokOrdersPage";
+import { ConsignmentGoodsPage } from "@/routes/consignment/ConsignmentGoodsPage";
+import { ConsignmentOrdersPage } from "@/routes/consignment/ConsignmentOrdersPage";
 import {
   OperationsDriverPage,
   OperationsMerchandiserPage,
   OperationsPickerPage,
   OperationsPromoterPage,
-} from "@/routes/operations";
-import { RegistryBuyersPage, RegistrySuppliersPage } from "@/routes/trade/buyers";
-import { BuyerListingPage } from "@/routes/trade/listing";
-import { CatalogProductsPage } from "@/routes/trade/catalog-products";
+} from "@/routes/dashboard/OverviewPage";
+import { RegistryBuyersPage, RegistrySuppliersPage } from "@/routes/trade/CompanyRegistryPage";
+import { BuyerListingPage } from "@/routes/trade/BuyerListingPage";
+import { CatalogProductsPage } from "@/routes/goods/CatalogProductsPage";
 import { TiktokProductsPage } from "@/routes/goods/TiktokProductsPage";
-import { SupplierListingPage } from "@/routes/trade/supplier-listing";
+import { SupplierListingPage } from "@/routes/trade/SupplierListingPage";
 import {
   BuyerDocumentsPage,
   CompanyDocumentsPage,
+  DocumentsPage,
   PersonalDocumentsPage,
   SupplierDocumentsPage,
-} from "@/routes/documents";
+} from "@/routes/documents/DocumentsPage";
+import { LetterheadPage } from "@/routes/documents/LetterheadPage";
+import { WarehouseInventoryPage } from "@/routes/warehouse/InventoryPage";
+import { WarehouseManageStockPage } from "@/routes/warehouse/ManageStockPage";
+import { WarehouseStockCardPage } from "@/routes/warehouse/StockCardPage";
+import { WarehouseDisposeRecordPage } from "@/routes/warehouse/DisposeRecordPage";
+import { WarehouseTiktokOutputPage } from "@/routes/warehouse/TiktokOutputPage";
 
 const rootRoute = createRootRoute({
   component: Outlet,
@@ -105,6 +114,50 @@ const operationsPickerRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/operations/picker",
   component: OperationsPickerPage,
+});
+
+const consignmentOrdersRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/orders/consignment",
+  component: ConsignmentOrdersPage,
+});
+
+const consignmentProductsRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/goods/consignment-products",
+  component: ConsignmentGoodsPage,
+});
+
+const consignmentGoodsRedirectRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/consignment/goods",
+  beforeLoad: () => {
+    throw redirect({ to: "/goods/consignment-products" });
+  },
+});
+
+const consignmentStockRedirectRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/consignment/stock",
+  beforeLoad: () => {
+    throw redirect({ to: "/goods/consignment-products" });
+  },
+});
+
+const consignmentOrdersLegacyRedirectRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/consignment/orders",
+  beforeLoad: () => {
+    throw redirect({ to: "/orders/consignment" });
+  },
+});
+
+const consignmentScanSalesRedirectRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/consignment/scan-sales",
+  beforeLoad: () => {
+    throw redirect({ to: "/orders/consignment" });
+  },
 });
 
 const operationsDriverRoute = createRoute({
@@ -189,6 +242,18 @@ const supplierListingRoute = createRoute({
   component: SupplierListingPage,
 });
 
+const documentsRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/documents",
+  component: DocumentsPage,
+});
+
+const letterheadRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/documents/letterhead",
+  component: LetterheadPage,
+});
+
 const companyDocumentsRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/documents/company",
@@ -213,6 +278,44 @@ const supplierDocumentsRoute = createRoute({
   component: SupplierDocumentsPage,
 });
 
+const warehouseInventoryRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/warehouse/inventory",
+  component: WarehouseInventoryPage,
+});
+
+const warehouseManageStockRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/warehouse/manage-stock",
+  component: WarehouseManageStockPage,
+});
+
+const warehouseStockCardRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/warehouse/stock-card",
+  component: WarehouseStockCardPage,
+});
+
+const warehouseDisposeRecordRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/warehouse/dispose-record",
+  component: WarehouseDisposeRecordPage,
+});
+
+const warehouseTiktokOutputRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/warehouse/tiktok-output",
+  component: WarehouseTiktokOutputPage,
+});
+
+const notFoundRedirectRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/$",
+  beforeLoad: () => {
+    throw redirect({ to: "/" });
+  },
+});
+
 const routeTree = rootRoute.addChildren([
   loginRoute,
   authLayoutRoute.addChildren([
@@ -222,6 +325,12 @@ const routeTree = rootRoute.addChildren([
     nonSalesOrdersRoute,
     b2cOrdersRoute,
     tiktokOrdersRoute,
+    consignmentOrdersRoute,
+    consignmentProductsRoute,
+    consignmentGoodsRedirectRoute,
+    consignmentStockRedirectRoute,
+    consignmentOrdersLegacyRedirectRoute,
+    consignmentScanSalesRedirectRoute,
   tiktokProductsRoute,
     operationsPickerRoute,
     operationsDriverRoute,
@@ -234,13 +343,21 @@ const routeTree = rootRoute.addChildren([
     catalogProductsRoute,
     supplierListingRoute,
     buyerListingRoute,
+    documentsRoute,
+    letterheadRoute,
     companyDocumentsRoute,
     personalDocumentsRoute,
     buyerDocumentsRoute,
     supplierDocumentsRoute,
+    warehouseInventoryRoute,
+    warehouseManageStockRoute,
+    warehouseStockCardRoute,
+    warehouseDisposeRecordRoute,
+    warehouseTiktokOutputRoute,
     accountRoute,
     usersPermissionsRoute,
     settingsRoute,
+    notFoundRedirectRoute,
   ]),
 ]);
 

@@ -21,6 +21,7 @@ import {
   notifications,
 } from "@/ui";
 import { IconChevronDown, IconSearch, IconTrash } from "@tabler/icons-react";
+import { SplitActionButton } from "../../../../shared/components/SplitActionButton";
 import {
   fetchCatalogProducts,
   fetchTiktokShops,
@@ -30,7 +31,7 @@ import {
   type TiktokSkuMappingRecord,
 } from "@/lib/api";
 import { getPagePermission, getStoredUser } from "@/lib/session";
-import { TablePaginationFooter } from "@/components/TablePaginationFooter";
+import { TablePaginationFooter } from "../../../../shared/components/DataTable";
 
 type MappingTab = "all" | "unmapped" | "mapped";
 
@@ -367,80 +368,51 @@ export function TiktokProductsPage() {
                         </Table.Td>
                         <Table.Td>
                           <Group justify="flex-end" wrap="nowrap">
-                            <Group gap={0} wrap="nowrap">
-                              <Button
-                                size="xs"
-                                variant="default"
-                                style={{
-                                  borderTopRightRadius: 0,
-                                  borderBottomRightRadius: 0,
-                                  ...(!isMapped && !canEdit
-                                    ? { opacity: 0.5, cursor: "not-allowed" }
-                                    : {}),
-                                }}
-                                onClick={() => {
-                                  if (isMapped) {
-                                    setViewRow(row);
-                                  } else {
-                                    openMapModal(row);
+                            <SplitActionButton
+                              label={isMapped ? "View" : "Assign SKU"}
+                              onClick={() => {
+                                if (isMapped) {
+                                  setViewRow(row);
+                                } else {
+                                  openMapModal(row);
+                                }
+                              }}
+                            >
+                              {isMapped ? (
+                                <Menu.Item
+                                  style={
+                                    !canEdit
+                                      ? { opacity: 0.5, cursor: "not-allowed" }
+                                      : undefined
                                   }
-                                }}
-                              >
-                                {isMapped ? "View" : "Assign SKU"}
-                              </Button>
-                              <Menu position="bottom-end" withinPortal>
-                                <Menu.Target>
-                                  <ActionIcon
-                                    size={30}
-                                    variant="default"
-                                    aria-label="Product actions"
-                                    style={{
-                                      borderTopLeftRadius: 0,
-                                      borderBottomLeftRadius: 0,
-                                      borderLeft: 0,
-                                    }}
-                                  >
-                                    <IconChevronDown size={14} stroke={1.6} />
-                                  </ActionIcon>
-                                </Menu.Target>
-                                <Menu.Dropdown>
-                                  {isMapped ? (
-                                    <Menu.Item
-                                      style={
-                                        !canEdit
-                                          ? { opacity: 0.5, cursor: "not-allowed" }
-                                          : undefined
-                                      }
-                                      onClick={() => openMapModal(row)}
-                                    >
-                                      Re-Assign SKU
-                                    </Menu.Item>
-                                  ) : (
-                                    <Menu.Item
-                                      style={
-                                        !canEdit
-                                          ? { opacity: 0.5, cursor: "not-allowed" }
-                                          : undefined
-                                      }
-                                      onClick={() => {
-                                        if (!canEdit) {
-                                          notifications.show({
-                                            color: "orange",
-                                            title: "Read-Only Access",
-                                            message:
-                                              "You do not have permission to edit TikTok Product mappings.",
-                                          });
-                                          return;
-                                        }
-                                        setFreeItemMutation.mutate(row);
-                                      }}
-                                    >
-                                      Set as Free Items
-                                    </Menu.Item>
-                                  )}
-                                </Menu.Dropdown>
-                              </Menu>
-                            </Group>
+                                  onClick={() => openMapModal(row)}
+                                >
+                                  Re-Assign SKU
+                                </Menu.Item>
+                              ) : (
+                                <Menu.Item
+                                  style={
+                                    !canEdit
+                                      ? { opacity: 0.5, cursor: "not-allowed" }
+                                      : undefined
+                                  }
+                                  onClick={() => {
+                                    if (!canEdit) {
+                                      notifications.show({
+                                        color: "orange",
+                                        title: "Read-Only Access",
+                                        message:
+                                          "You do not have permission to edit TikTok Product mappings.",
+                                      });
+                                      return;
+                                    }
+                                    setFreeItemMutation.mutate(row);
+                                  }}
+                                >
+                                  Set as Free Items
+                                </Menu.Item>
+                              )}
+                            </SplitActionButton>
                           </Group>
                         </Table.Td>
                       </Table.Tr>

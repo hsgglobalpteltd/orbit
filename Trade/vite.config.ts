@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { sharedOrbitLogos } from "../shared/vite-shared-logos";
+import { sharedOrbitLogos } from "../shared/lib/vite-shared-logos";
 
 export default defineConfig({
   plugins: [react(), sharedOrbitLogos()],

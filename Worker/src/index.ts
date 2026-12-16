@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { AppEnv } from "./routes/users";
-import { authRoutes } from "./routes/auth";
+import { authRoutes, resolveSessionAccount } from "./routes/auth";
 import { ordersRoutes } from "./routes/orders";
 import { returnOrdersRoutes } from "./routes/return-orders";
 import { pickerRoutes } from "./routes/picker";
@@ -15,9 +15,16 @@ import { ordersNonSalesRoutes } from "./routes/orders-non-sales";
 import { b2bPortalRoutes } from "./routes/b2b-portal";
 import { documentsRoutes } from "./routes/documents";
 import { tiktokRoutes, syncTiktokFromIb } from "./routes/tiktok";
+import { warehouseRoutes } from "./routes/warehouse";
+import { consignmentRoutes } from "./routes/consignment";
 import { cachedTableMirror, invalidateTableCache, supabaseQuery } from "./lib/supabase";
 
 const app = new Hono<AppEnv>();
+
+app.onError((err, c) => {
+  console.error("Worker unhandled error:", err);
+  return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+});
 
 app.use(
   "/api/*",
@@ -86,6 +93,78 @@ app.patch("/api/app-versions", async (c) => {
     oa_version: String(updated?.oa_version || patch.oa_version || "Orbit App - Demo Ver 26.1"),
   });
 });
+
+app.get("/api/company-details", async (c) => {
+  const rows = await cachedTableMirror<Array<Record<string, unknown>>>(
+    c.env,
+    "orders_setting_company",
+    async () =>
+      (await supabaseQuery<Array<Record<string, unknown>>>(c.env, "orders_setting", {
+        select: "id,company_address,company_email,company_phone,updated_at",
+        filters: { id: "default" },
+        limit: 1,
+      })) || []
+  );
+  const row = rows[0] || {};
+  return c.json({
+    company_name: "HSG GLOBAL PTE LTD",
+    reg_no: "201627632D",
+    address: String(
+      row.company_address || "NO. 9 EUNOS AVE 8A, #02-00, STIE BUILDING, SG 409461"
+    ),
+    email: String(row.company_email || "sales@hsg-global.com"),
+    phone: String(row.company_phone || "+65 8089 2248"),
+    updated_at: row.updated_at ? Number(row.updated_at) : null,
+  });
+});
+
+app.patch("/api/company-details", async (c) => {
+  const account = await resolveSessionAccount(
+    c.env,
+    c.req.header("Authorization")
+  );
+  if (!account) {
+    return c.json({ error: "Unauthorized." }, 401);
+  }
+  if (String(account.role || "").trim().toLowerCase() !== "administrator") {
+    return c.json({ error: "Only Administrator can update company details." }, 403);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const now = Date.now();
+  const patch: Record<string, unknown> = { updated_at: now };
+  if (typeof body.address === "string" && body.address.trim()) {
+    patch.company_address = body.address.trim();
+  }
+  if (typeof body.email === "string" && body.email.trim()) {
+    patch.company_email = body.email.trim();
+  }
+  if (typeof body.phone === "string" && body.phone.trim()) {
+    patch.company_phone = body.phone.trim();
+  }
+
+  const updated = await supabaseQuery<Record<string, unknown>>(c.env, "orders_setting", {
+    method: "PATCH",
+    filters: { id: "default" },
+    body: patch,
+    single: true,
+  });
+  await invalidateTableCache(c.env, "orders_setting_company");
+
+  return c.json({
+    ok: true,
+    company_name: "HSG GLOBAL PTE LTD",
+    reg_no: "201627632D",
+    address: String(
+      updated?.company_address ||
+        patch.company_address ||
+        "NO. 9 EUNOS AVE 8A, #02-00, STIE BUILDING, SG 409461"
+    ),
+    email: String(updated?.company_email || patch.company_email || "sales@hsg-global.com"),
+    phone: String(updated?.company_phone || patch.company_phone || "+65 8089 2248"),
+    updated_at: updated?.updated_at ? Number(updated.updated_at) : now,
+  });
+});
 app.get("/api/app-auth/accounts", async (c) => {
   const rows = await cachedTableMirror<Array<Record<string, unknown>>>(
     c.env,
@@ -122,6 +201,8 @@ app.route("/api/orders-non-sales", ordersNonSalesRoutes);
 app.route("/api/b2b-portal", b2bPortalRoutes);
 app.route("/api/documents", documentsRoutes);
 app.route("/api/tiktok", tiktokRoutes);
+app.route("/api/warehouse", warehouseRoutes);
+app.route("/api/consignment", consignmentRoutes);
 
 export default {
   fetch: app.fetch,

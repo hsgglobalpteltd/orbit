@@ -1,7 +1,7 @@
 import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
-import { sharedOrbitLogos } from '../shared/vite-shared-logos.js'
+import { sharedOrbitLogos } from '../shared/lib/vite-shared-logos.js'
 
 // https://vite.dev/config/
 export default defineConfig({

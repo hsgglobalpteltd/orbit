@@ -10,6 +10,7 @@ export {
   Checkbox,
   Container,
   Divider,
+  FileButton,
   FileInput,
   Flex,
   Group,

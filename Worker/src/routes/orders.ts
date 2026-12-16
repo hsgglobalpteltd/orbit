@@ -12,6 +12,20 @@ import type { AppEnv } from "./users";
 import type { OrderNonSalesRecord } from "./orders-non-sales";
 import { resolveSessionAccount, verifyPassword } from "./auth";
 import { uploadPickerProofToR2 } from "./picker";
+import {
+  aggregateOrderItemsQtyEa,
+  applyConsignmentWarehouseStock,
+  applyGdnStockOut,
+  getStockSnapshot,
+  moveBetweenBuckets,
+  recordStockMovement,
+  resolveLineItemQtyEa,
+  resolveWarehouseForChannel,
+} from "../lib/warehouse-ledger";
+import {
+  applyConsignmentInventoryMovement,
+  type ConsignmentOrderRecord,
+} from "./consignment";
 
 export interface OrderLineItem {
   sku: string;
@@ -65,6 +79,7 @@ export interface OrderRecord {
     gdn_resolution?: "revoke" | "counter_cn" | string;
     million_batch_id?: string;
     po_file_url?: string;
+    po_snapshot_urls?: string[];
     do_file_url?: string;
     do_img_url?: string;
     gdn_file_url?: string;
@@ -612,6 +627,7 @@ function formatMillionOrderJson(order: OrderRecord) {
     });
 
   return {
+    doc_number: order.ref_document?.do_number || order.doc_number,
     po_number: order.po_number,
     customer_name: order.buyer_details?.buyer_name?.trim() || "",
     items: includedItems,
@@ -630,26 +646,26 @@ ordersRoutes.get("/million-json", async (c) => {
   const rows =
     (await supabaseQuery<OrderRecord[]>(c.env, "orders", {
       filters,
-      rawParams:
-        docNumber || poNumber
-          ? undefined
-          : ["or=(ref_document->>do_number.is.null,ref_document->>do_number.eq.)"],
       order: "updated_at.desc",
-      limit: docNumber || poNumber ? 1 : 50,
+      limit: docNumber || poNumber ? 1 : 80,
     })) || [];
 
   if (docNumber || poNumber) {
     return c.json(rows.map(formatMillionOrderJson).filter((o) => o.items.length > 0));
   }
 
-  // Filter to latest pushed Million batch (or pending B2B orders without DO)
-  const noDoRows = rows.filter((r) => !r.ref_document?.do_number);
-  const pushedRows = noDoRows.filter(
+  // Latest pushed Million batch (either DO orders or INV* invoices pending Million save)
+  const pendingMillionRows = rows.filter(
+    (r) => !r.ref_document?.do_number || !r.ref_document?.million_inv_number
+  );
+  const pushedRows = pendingMillionRows.filter(
     (r) =>
       Array.isArray(r.logs) &&
-      r.logs.some((l) => l.action === "Sent Order to Million")
+      r.logs.some(
+        (l) => l.action === "Sent Order to Million" || l.action === "Sent Invoice to Million"
+      )
   );
-  let targetRows = noDoRows;
+  let targetRows = pendingMillionRows.filter((r) => !r.ref_document?.do_number);
   if (pushedRows.length > 0) {
     const latestBatchId = (pushedRows[0].ref_document as Record<string, unknown> | undefined)
       ?.million_batch_id;
@@ -666,9 +682,10 @@ ordersRoutes.get("/million-json", async (c) => {
   return c.json(orders);
 });
 
-// POST /api/orders/send-million-batch (Send multiple POs without DO to Million at once)
+// POST /api/orders/send-million-batch (Send multiple POs without DO, or INV* invoices, to Million at once)
 ordersRoutes.post("/send-million-batch", async (c) => {
   const body = await readJsonBody(c);
+  const mode = body.mode === "invoice" ? "invoice" : "order";
   const docNumbers = Array.isArray(body.doc_numbers)
     ? Array.from(
         new Set(body.doc_numbers.map((v) => String(v || "").trim()).filter(Boolean))
@@ -678,7 +695,10 @@ ordersRoutes.post("/send-million-batch", async (c) => {
     typeof body.action_by === "string" && body.action_by ? body.action_by : "Operator";
 
   if (docNumbers.length === 0) {
-    return c.json({ error: "Select at least one Purchase Order to send." }, 400);
+    return c.json(
+      { error: mode === "invoice" ? "Select at least one INV* order to send." : "Select at least one Purchase Order to send." },
+      400
+    );
   }
 
   const now = Date.now();
@@ -695,7 +715,12 @@ ordersRoutes.post("/send-million-batch", async (c) => {
       skipped.push({ doc_number: docNumber, reason: "Order not found." });
       continue;
     }
-    if (existing.ref_document?.do_number) {
+    if (mode === "invoice") {
+      if (existing.ref_document?.million_inv_number) {
+        skipped.push({ doc_number: docNumber, reason: "Million Invoice Number already assigned." });
+        continue;
+      }
+    } else if (existing.ref_document?.do_number) {
       skipped.push({ doc_number: docNumber, reason: "Delivery Order already exists." });
       continue;
     }
@@ -703,9 +728,12 @@ ordersRoutes.post("/send-million-batch", async (c) => {
     const nextLogs = [
       ...(Array.isArray(existing.logs) ? existing.logs : []),
       {
-        action: "Sent Order to Million",
+        action: mode === "invoice" ? "Sent Invoice to Million" : "Sent Order to Million",
         actionBy,
-        remark: `PO ${existing.po_number} queued for Million (Batch ${batchId})`,
+        remark:
+          mode === "invoice"
+            ? `Doc ${existing.ref_document?.do_number || existing.doc_number} / PO ${existing.po_number} queued for Million Invoice (Batch ${batchId})`
+            : `PO ${existing.po_number} queued for Million (Batch ${batchId})`,
         timestamp: now,
       },
     ];
@@ -729,10 +757,12 @@ ordersRoutes.post("/send-million-batch", async (c) => {
 
   if (updatedOrders.length === 0) {
     return c.json(
-      { error: skipped[0]?.reason || "No eligible Purchase Orders to send." },
+      { error: skipped[0]?.reason || "No eligible orders to send." },
       400
     );
   }
+
+  await invalidateTableCache(c.env, "orders");
 
   return c.json({
     batch_id: batchId,
@@ -1012,9 +1042,32 @@ ordersRoutes.put("/million-sync-settings", async (c) => {
   return c.json(updated);
 });
 
+export type PrintDocSlot = "DO" | "INV" | "PO";
+
+export interface B2BPrintRule {
+  id: string;
+  buyer_ids: string[];
+  sequence: PrintDocSlot[];
+}
+
+export interface B2BPrintConfig {
+  enabled: boolean;
+  print_mark_first_do: boolean;
+  default_sequence: PrintDocSlot[];
+  buyer_rules: B2BPrintRule[];
+}
+
+const DEFAULT_B2B_PRINT_CONFIG: B2BPrintConfig = {
+  enabled: false,
+  print_mark_first_do: false,
+  default_sequence: ["DO", "INV", "PO"],
+  buyer_rules: [],
+};
+
 export interface OrdersSettingRow {
   id: string;
   b2b_flow_mode: "finance_first" | "final_to_finance";
+  b2b_print_config?: B2BPrintConfig | null;
   logs?: Array<{
     from: string;
     to: string;
@@ -1038,12 +1091,103 @@ ordersRoutes.get("/settings", async (c) => {
       })) || null
   );
   return c.json({
-    setting: row || {
+    setting: row
+      ? {
+          ...row,
+          b2b_print_config: row.b2b_print_config || DEFAULT_B2B_PRINT_CONFIG,
+        }
+      : {
+          id: "default",
+          b2b_flow_mode: "finance_first",
+          b2b_print_config: DEFAULT_B2B_PRINT_CONFIG,
+          logs: [],
+          updated_by: "System",
+          updated_at: Date.now(),
+        },
+  });
+});
+
+// PATCH /api/orders/print-settings (Manager or above — save B2B Documentation Print Sequence)
+ordersRoutes.patch("/print-settings", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) {
+    return c.json({ error: "Unauthorized. Please sign in again." }, 401);
+  }
+  const roleLower = String(account.role || "").trim().toLowerCase();
+  const isManagerOrAbove =
+    roleLower === "director" || roleLower === "manager" || roleLower === "administrator";
+  if (!isManagerOrAbove) {
+    return c.json({ error: "Only Manager or above can change this setting." }, 403);
+  }
+
+  const body = await readJsonBody(c);
+  const rawCfg = (body.b2b_print_config && typeof body.b2b_print_config === "object"
+    ? body.b2b_print_config
+    : {}) as Record<string, unknown>;
+
+  const sanitizeSeq = (arr: unknown): PrintDocSlot[] => {
+    if (!Array.isArray(arr)) return ["DO", "INV", "PO"];
+    const valid = arr.filter(
+      (s): s is PrintDocSlot => s === "DO" || s === "INV" || s === "PO"
+    );
+    return valid.length > 0 ? valid : ["DO", "INV", "PO"];
+  };
+
+  const rawRules = Array.isArray(rawCfg.buyer_rules) ? rawCfg.buyer_rules : [];
+  const buyerRules: B2BPrintRule[] = rawRules
+    .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object"))
+    .map((r, idx) => ({
+      id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : `rule-${idx + 1}`,
+      buyer_ids: Array.isArray(r.buyer_ids)
+        ? r.buyer_ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        : [],
+      sequence: sanitizeSeq(r.sequence),
+    }))
+    .filter((r) => r.buyer_ids.length > 0);
+
+  const nextConfig: B2BPrintConfig = {
+    enabled: Boolean(rawCfg.enabled),
+    print_mark_first_do: Boolean(rawCfg.print_mark_first_do),
+    default_sequence: sanitizeSeq(rawCfg.default_sequence),
+    buyer_rules: buyerRules,
+  };
+
+  const updatedBy = account.name || account.email || "Manager";
+  const now = Date.now();
+  const existing = await supabaseQuery<OrdersSettingRow>(c.env, "orders_setting", {
+    filters: { id: "default" },
+    single: true,
+  });
+
+  const saved = existing
+    ? await supabaseQuery<OrdersSettingRow>(c.env, "orders_setting", {
+        method: "PATCH",
+        filters: { id: "default" },
+        body: { b2b_print_config: nextConfig, updated_by: updatedBy, updated_at: now },
+        single: true,
+      })
+    : await supabaseQuery<OrdersSettingRow>(c.env, "orders_setting", {
+        method: "POST",
+        body: {
+          id: "default",
+          b2b_flow_mode: "finance_first",
+          b2b_print_config: nextConfig,
+          logs: [],
+          updated_by: updatedBy,
+          updated_at: now,
+        },
+        single: true,
+      });
+
+  await invalidateTableCache(c.env, "orders_setting");
+  return c.json({
+    setting: saved || {
       id: "default",
-      b2b_flow_mode: "finance_first",
-      logs: [],
-      updated_by: "System",
-      updated_at: Date.now(),
+      b2b_flow_mode: existing?.b2b_flow_mode || "finance_first",
+      b2b_print_config: nextConfig,
+      logs: existing?.logs || [],
+      updated_by: updatedBy,
+      updated_at: now,
     },
   });
 });
@@ -1250,6 +1394,77 @@ ordersRoutes.get("/do-image/:filename", async (c) => {
   return new Response(obj.body, { headers });
 });
 
+// POST /api/orders/:docNumber/po-snapshots (Upload multi-page Retailer PO snapshots to R2)
+ordersRoutes.post("/:docNumber/po-snapshots", async (c) => {
+  if (!c.env.R2_BUCKET) {
+    return c.json({ error: "R2_BUCKET binding is not configured." }, 500);
+  }
+  const docNumber = c.req.param("docNumber");
+  const body = await readJsonBody(c);
+  const pages = Array.isArray(body.pages)
+    ? body.pages.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    : [];
+  if (pages.length === 0) {
+    return c.json({ error: "At least one page image is required." }, 400);
+  }
+
+  const existing = await supabaseQuery<OrderRecord>(c.env, "orders", {
+    filters: { doc_number: docNumber },
+    single: true,
+  });
+  if (!existing) {
+    return c.json({ error: "Order not found." }, 404);
+  }
+
+  const safeDoc = docNumber.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const urls: string[] = [];
+  const versionTs = Date.now();
+
+  for (let i = 0; i < pages.length; i++) {
+    const dataUrl = pages[i].trim();
+    const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!match) continue;
+    const mime = match[1];
+    const ext = mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : "png";
+    const binStr = atob(match[2]);
+    const bytes = new Uint8Array(binStr.length);
+    for (let j = 0; j < binStr.length; j++) bytes[j] = binStr.charCodeAt(j);
+
+    const filename = `${safeDoc}_p${i + 1}.${ext}`;
+    await c.env.R2_BUCKET.put(`orders/po-img/${filename}`, bytes, {
+      httpMetadata: { contentType: mime },
+    });
+    urls.push(`https://orbit.hsgglobalpteltd.workers.dev/api/orders/po-image/${filename}?v=${versionTs}`);
+  }
+
+  if (urls.length === 0) {
+    return c.json({ error: "No valid image pages provided." }, 400);
+  }
+
+  const nextRef = { ...(existing.ref_document || {}), po_snapshot_urls: urls };
+  const updated = await supabaseQuery<OrderRecord>(c.env, "orders", {
+    method: "PATCH",
+    filters: { doc_number: docNumber },
+    body: { ref_document: nextRef, updated_at: versionTs },
+    single: true,
+  });
+
+  return c.json({ po_snapshot_urls: urls, order: updated });
+});
+
+// GET /api/orders/po-image/:filename (Serve Retailer PO page snapshot from R2)
+ordersRoutes.get("/po-image/:filename", async (c) => {
+  if (!c.env.R2_BUCKET) return c.notFound();
+  const filename = c.req.param("filename").replace(/[^a-zA-Z0-9._-]/g, "");
+  const obj = await c.env.R2_BUCKET.get(`orders/po-img/${filename}`);
+  if (!obj) return c.notFound();
+  const headers = new Headers();
+  obj.writeHttpMetadata(headers);
+  headers.set("Cache-Control", "public, max-age=31536000");
+  headers.set("Access-Control-Allow-Origin", "*");
+  return new Response(obj.body, { headers });
+});
+
 // POST /api/orders/million-r2/inv (Million Assistant uploads INV JSON .txt files to R2)
 ordersRoutes.post("/million-r2/inv", async (c) => {
   if (!c.env.R2_BUCKET) {
@@ -1374,6 +1589,7 @@ async function runMillionR2Sync(
     actionBy?: string;
     docNumbers?: string[];
     poNumbers?: string[];
+    invOnly?: boolean;
   } = {}
 ) {
   if (!env.R2_BUCKET) {
@@ -1406,7 +1622,7 @@ async function runMillionR2Sync(
     }
   } else {
     rawParams.push(
-      "or=(ref_document->>do_number.is.null,ref_document->>do_number.eq.,ref_document->>inv_number.is.null,ref_document->>inv_number.eq.)"
+      "or=(ref_document->>do_number.is.null,ref_document->>do_number.eq.,ref_document->>inv_number.is.null,ref_document->>inv_number.eq.,ref_document->>million_inv_number.is.null,ref_document->>million_inv_number.eq.)"
     );
   }
 
@@ -1426,7 +1642,14 @@ async function runMillionR2Sync(
       const poKey = sanitizeR2PoKey(ord.po_number || "");
       if (!poKey || !filterPoKeys.has(poKey)) return false;
     }
-    return !ord.ref_document?.do_number || !ord.ref_document?.inv_number;
+    if (options.invOnly) {
+      return Boolean(ord.ref_document?.do_number) && !ord.ref_document?.million_inv_number;
+    }
+    return (
+      !ord.ref_document?.do_number ||
+      !ord.ref_document?.inv_number ||
+      !ord.ref_document?.million_inv_number
+    );
   });
 
   const buyerPackCache = new Map<string, Map<string, number>>();
@@ -1475,8 +1698,8 @@ async function runMillionR2Sync(
     let dirty = false;
     let tallyResult: { tally_ok: boolean; source: "GDN" | "DO" | "PO"; mismatches: string[] } | null = null;
 
-    // 1. Check DO JSON in R2 if missing DO
-    if (!currentRef.do_number) {
+    // 1. Check DO JSON in R2 if missing DO (skipped in invOnly mode)
+    if (!options.invOnly && !currentRef.do_number) {
       const doObj = await env.R2_BUCKET.get(`million/do/${poKey}.txt`);
       if (doObj) {
         try {
@@ -1516,8 +1739,8 @@ async function runMillionR2Sync(
       }
     }
 
-    // 2. Check INV JSON in R2 if DO exists and INV is missing
-    if (currentRef.do_number && !currentRef.inv_number) {
+    // 2. Check INV JSON in R2 if DO exists and Million INV is missing
+    if (currentRef.do_number && (!currentRef.inv_number || !currentRef.million_inv_number)) {
       const invObj = await env.R2_BUCKET.get(`million/inv/${poKey}.txt`);
       if (invObj) {
         try {
@@ -1616,7 +1839,7 @@ async function runMillionR2Sync(
     }
 
     const hasDo = Boolean(currentRef.do_number);
-    const hasInv = Boolean(currentRef.inv_number);
+    const hasInv = Boolean(currentRef.inv_number && currentRef.million_inv_number);
     results.push({
       doc_number: ord.doc_number,
       po_number: ord.po_number,
@@ -1625,11 +1848,11 @@ async function runMillionR2Sync(
       do_synced_now: doSyncedNow,
       inv_synced_now: invSyncedNow,
       do_number: currentRef.do_number,
-      inv_number: currentRef.inv_number,
+      inv_number: currentRef.million_inv_number || currentRef.inv_number,
       tally_ok: tallyResult?.tally_ok ?? currentRef.inv_tally_ok,
       tally_source: tallyResult?.source,
       tally_mismatches: tallyResult?.mismatches ?? currentRef.inv_tally_mismatches,
-      completed: hasDo && hasInv,
+      completed: options.invOnly ? hasInv : hasDo && hasInv,
     });
   }
 
@@ -1662,7 +1885,9 @@ ordersRoutes.post("/million-sync-poll", async (c) => {
     ? body.doc_numbers.map((v) => String(v || "").trim()).filter(Boolean)
     : undefined;
 
-  const res = await runMillionR2Sync(c.env, { actionBy, docNumbers });
+  const invOnly = body.inv_only === true;
+
+  const res = await runMillionR2Sync(c.env, { actionBy, docNumbers, invOnly });
   return c.json(res);
 });
 
@@ -2184,7 +2409,7 @@ ordersRoutes.post("/batch-po", async (c) => {
 // GET /api/orders/pending-counts (Lightweight counts for sidebar menu & Pending tabs)
 ordersRoutes.get("/pending-counts", async (c) => {
   const counts = await cachedKvValue(c.env, "orders_pending_counts_v1", 0, async () => {
-    const [b2bPendingRes, b2bIssueRes, b2bManageRes, nsManageRes] = await Promise.all([
+    const [b2bPendingRes, b2bIssueRes, b2bManageRes, nsManageRes, consManageRes] = await Promise.all([
       supabasePagedQuery<{ doc_number: string }>(c.env, "orders", {
         select: "doc_number",
         filters: { channel: "B2B", status: "Pending" },
@@ -2200,6 +2425,7 @@ ordersRoutes.get("/pending-counts", async (c) => {
         filters: { channel: "B2B" },
         rawParams: [
           "status=neq.Cancelled",
+          "status=neq.Deleted",
           "ref_document->>do_number=neq.",
           "ref_document->>inv_number=neq.",
           "fulfillment_status=neq.Delivered",
@@ -2211,12 +2437,17 @@ ordersRoutes.get("/pending-counts", async (c) => {
         rawParams: ["status=neq.Cancelled", "status=neq.Delivered"],
         limit: 1,
       }),
+      supabasePagedQuery<{ id: string }>(c.env, "consignment_orders", {
+        select: "id",
+        rawParams: ["supplier_id=eq.HSG", "status=eq.In Progress"],
+        limit: 1,
+      }),
     ]);
 
     return {
       b2b_pending: b2bPendingRes.total,
       b2b_issue: b2bIssueRes.total,
-      manage_pending: b2bManageRes.total + nsManageRes.total,
+      manage_pending: b2bManageRes.total + nsManageRes.total + consManageRes.total,
     };
   });
 
@@ -2282,7 +2513,7 @@ ordersRoutes.get("/", async (c) => {
   if (fulfillmentTab === "Pending" || fulfillmentTab === "Delivered") {
     const fourteenDaysAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
     const mfFetchLimit = search ? 200 : Math.min(250, Math.max(50, (offset + limit) * 2));
-    const [b2bRowsRaw, nonSalesRowsRaw] = await Promise.all([
+    const [b2bRowsRaw, nonSalesRowsRaw, consRowsRaw] = await Promise.all([
       supabaseQuery<OrderRecord[]>(c.env, "orders", {
         select: orderListSelect,
         filters: Object.keys(filters).length > 0 ? filters : undefined,
@@ -2298,6 +2529,16 @@ ordersRoutes.get("/", async (c) => {
           fulfillmentTab === "Delivered"
             ? `status=eq.Delivered&updated_at=gte.${fourteenDaysAgo}`
             : "status=neq.Delivered",
+        ],
+        order: fulfillmentTab === "Pending" ? "created_at.asc" : "updated_at.desc",
+        limit: mfFetchLimit,
+      }),
+      supabaseQuery<ConsignmentOrderRecord[]>(c.env, "consignment_orders", {
+        rawParams: [
+          "supplier_id=eq.HSG",
+          fulfillmentTab === "Delivered"
+            ? `status=in.(Delivered,Collected)&updated_at=gte.${fourteenDaysAgo}`
+            : "status=eq.In Progress",
         ],
         order: fulfillmentTab === "Pending" ? "created_at.asc" : "updated_at.desc",
         limit: mfFetchLimit,
@@ -2378,7 +2619,82 @@ ordersRoutes.get("/", async (c) => {
         return hay.includes(qLower);
       });
 
-    const combined = [...(b2bRowsRaw || []), ...mappedNs].sort((a, b) =>
+    const mapConsignmentToOrder = (r: ConsignmentOrderRecord): OrderRecord => {
+      const ref = (r.ref_document || {}) as Record<string, unknown>;
+      const refFulfillmentStatus = String(ref.fulfillment_status || r.fulfillment_status || "Pending Fulfillment");
+      const refDoNumber = String(ref.do_number || `DO-${r.doc_number}`);
+      const refGdnNumber = String(ref.gdn_number || r.gdn_number || "");
+      const refGrtnNumber = String(ref.grtn_number || r.grtn_number || "");
+      const refDeliveredAt = Number(ref.delivered_at || r.delivered_at || 0) || undefined;
+      const refDriver = String(ref.driver_name || r.driver_name || ref.picked_by || r.picked_by || "");
+      const isDone = r.status === "Delivered" || r.status === "Collected" || refFulfillmentStatus === "Delivered";
+      return {
+        doc_number: r.doc_number,
+        channel: r.order_type === "COR" ? "Consignment Return" : "Consignment",
+        source: "consignment",
+        po_number: r.doc_number,
+        status: isDone ? "Completed" : "Approved",
+        create_date: r.created_at,
+        delivery_date: r.created_at,
+        updated_at: r.updated_at || r.created_at,
+        fulfillment_status: isDone ? "Delivered" : refFulfillmentStatus,
+        fulfillment_type: "Normal",
+        last_handled_by: refDriver,
+        lat_lng: "",
+        buyer_details: {
+          buyer_name: r.buyer_name,
+          chain_name: r.buyer_name,
+          location_name: r.outlet_name || r.delivery_address || "",
+          delivery_address: r.delivery_address || "",
+          postal_code: "",
+        },
+        order_items: {
+          po_items: [],
+          do_items: (Array.isArray(r.items) ? r.items : []).map((it) => ({
+            sku: it.sku,
+            buyer_sku: it.buyer_sku || "",
+            product_name: it.product_name,
+            uom: it.uom || "EA",
+            unit_price: 0,
+            qty: Number(it.qty) || 0,
+            packing: Number(it.packing) || 1,
+          })),
+          gdn_items: [],
+        },
+        ref_document: {
+          do_number: refDoNumber,
+          ...(refGdnNumber ? { gdn_number: refGdnNumber } : {}),
+          ...(refGrtnNumber ? { grtn_number: refGrtnNumber } : {}),
+          do_date: r.created_at,
+          deliver_method: "Company Delivery",
+        },
+        pod_details: {
+          delivered_at: refDeliveredAt,
+        },
+        final_invoice: { subtotal: 0, tax_amount: 0, total: 0 },
+        logs: [],
+        created_by: r.created_by || "Admin",
+      };
+    };
+
+    const mappedCons = (consRowsRaw || [])
+      .map(mapConsignmentToOrder)
+      .filter((o) => {
+        if (!qLower) return true;
+        const hay = [
+          o.doc_number,
+          o.po_number,
+          o.buyer_details?.buyer_name,
+          o.buyer_details?.location_name,
+          o.buyer_details?.delivery_address,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(qLower);
+      });
+
+    const combined = [...(b2bRowsRaw || []), ...mappedNs, ...mappedCons].sort((a, b) =>
       fulfillmentTab === "Pending"
         ? (a.create_date || 0) - (b.create_date || 0)
         : (b.updated_at || b.create_date || 0) - (a.updated_at || a.create_date || 0)
@@ -2645,6 +2961,59 @@ ordersRoutes.patch("/:docNumber/delivery-order", async (c) => {
   const now = Date.now();
   const nextStatus = existing.status;
 
+  // Validate stock availability before creating or increasing a DO (cannot sell non-stock / negative items)
+  const wh = await resolveWarehouseForChannel(c.env, existing.channel || "B2B");
+  const newQtyBySku = aggregateOrderItemsQtyEa(doItems);
+  const prevQtyBySku = isEdit
+    ? aggregateOrderItemsQtyEa(existing.order_items?.do_items || [])
+    : new Map<string, { qty_ea: number; product_name: string }>();
+
+  const skuDeltas: Array<{ sku: string; product_name: string; delta: number }> = [];
+  const allDoSkus = new Set<string>([...newQtyBySku.keys(), ...prevQtyBySku.keys()]);
+  const insufficientItems: Array<{
+    sku: string;
+    product_name: string;
+    needed_ea: number;
+    available_ea: number;
+  }> = [];
+
+  for (const sku of allDoSkus) {
+    const nextEntry = newQtyBySku.get(sku);
+    const prevEntry = prevQtyBySku.get(sku);
+    const nextQty = nextEntry?.qty_ea || 0;
+    const prevQty = prevEntry?.qty_ea || 0;
+    const delta = nextQty - prevQty;
+    const productName = nextEntry?.product_name || prevEntry?.product_name || "";
+    if (delta !== 0) {
+      skuDeltas.push({ sku, product_name: productName, delta });
+    }
+    if (delta > 0) {
+      const snap = await getStockSnapshot(c.env, wh.warehouse_id, sku);
+      const avail = Number(snap.available_qty_ea) || 0;
+      if (avail <= 0 || avail < delta) {
+        insufficientItems.push({
+          sku,
+          product_name: productName,
+          needed_ea: delta,
+          available_ea: avail,
+        });
+      }
+    }
+  }
+
+  if (insufficientItems.length > 0) {
+    const summary = insufficientItems
+      .map((i) => `${i.sku} (need ${i.needed_ea} EA, available ${i.available_ea} EA)`)
+      .join("; ");
+    return c.json(
+      {
+        error: `Insufficient stock to create DO: ${summary}. Cannot sell out-of-stock or negative items.`,
+        insufficient_items: insufficientItems,
+      },
+      400
+    );
+  }
+
   const updatedRef = {
     ...(existing.ref_document || {}),
     do_number: doNumber,
@@ -2685,6 +3054,42 @@ ordersRoutes.patch("/:docNumber/delivery-order", async (c) => {
     },
     single: true,
   });
+
+  for (const entry of skuDeltas) {
+    if (entry.delta > 0) {
+      await moveBetweenBuckets(c.env, {
+        warehouse_id: wh.warehouse_id,
+        warehouse_name: wh.warehouse_name,
+        sku: entry.sku,
+        product_name: entry.product_name,
+        fromBucket: "AVAILABLE",
+        toBucket: "ON_HOLD",
+        doc_type: "DO",
+        doc_id: docNumber,
+        doc_no: doNumber,
+        qty_ea: entry.delta,
+        transacted_at: now,
+        created_by: actionBy,
+        remark: isEdit ? `DO ${doNumber} Updated - Added Hold` : `DO ${doNumber} On Hold`,
+      }).catch((err) => console.error("Warehouse DO hold hook failed:", err));
+    } else if (entry.delta < 0) {
+      await moveBetweenBuckets(c.env, {
+        warehouse_id: wh.warehouse_id,
+        warehouse_name: wh.warehouse_name,
+        sku: entry.sku,
+        product_name: entry.product_name,
+        fromBucket: "ON_HOLD",
+        toBucket: "AVAILABLE",
+        doc_type: "DO",
+        doc_id: docNumber,
+        doc_no: doNumber,
+        qty_ea: -entry.delta,
+        transacted_at: now,
+        created_by: actionBy,
+        remark: `DO ${doNumber} Updated - Released Excess Hold`,
+      }).catch((err) => console.error("Warehouse DO release hold hook failed:", err));
+    }
+  }
 
   return c.json({ order: updated });
 });
@@ -2919,6 +3324,95 @@ ordersRoutes.patch("/:docNumber/fulfillment", async (c) => {
     );
   }
 
+  if (/^COR?\d/i.test(docNumber) || docNumber.startsWith("CO-") || docNumber.startsWith("COR-")) {
+    const consExisting = await supabaseQuery<ConsignmentOrderRecord>(
+      c.env,
+      "consignment_orders",
+      { filters: { doc_number: docNumber }, single: true }
+    );
+    if (!consExisting) return c.json({ error: "Consignment order not found." }, 404);
+    const now = Date.now();
+    const isReturn = consExisting.order_type === "COR";
+    const existingRef = (consExisting.ref_document || {}) as Record<string, unknown>;
+    const alreadyDelivered =
+      consExisting.status === "Delivered" ||
+      consExisting.status === "Collected" ||
+      existingRef.fulfillment_status === "Delivered";
+    const isDeliveringNow = nextFulfillmentStatus === "Delivered" && !alreadyDelivered;
+    const doRef = String(existingRef.do_number || `DO-${consExisting.doc_number}`);
+    const generatedNote = isDeliveringNow
+      ? isReturn
+        ? String(existingRef.grtn_number || `GRTN-${consExisting.doc_number}`)
+        : String(existingRef.gdn_number || `GDN-${doRef}`)
+      : "";
+
+    const nextRef: Record<string, unknown> = {
+      ...existingRef,
+      ...(nextFulfillmentStatus ? { fulfillment_status: nextFulfillmentStatus } : {}),
+      ...(isDeliveringNow
+        ? {
+            delivered_at: now,
+            driver_name: actionBy,
+            ...(isReturn ? { grtn_number: generatedNote } : { gdn_number: generatedNote }),
+          }
+        : {}),
+    };
+
+    const consPatch: Record<string, unknown> = {
+      updated_at: now,
+      ref_document: nextRef,
+      logs: [
+        ...(Array.isArray(consExisting.logs) ? consExisting.logs : []),
+        {
+          action: isDeliveringNow
+            ? isReturn
+              ? "Collected (GRTN Issued via MF)"
+              : "Delivered (GDN Issued via MF)"
+            : `Fulfillment -> ${nextFulfillmentStatus || "Updated"}`,
+          actionBy,
+          remark: generatedNote || "Updated from Manage Fulfillment",
+          timestamp: now,
+        },
+      ],
+    };
+    if (isDeliveringNow) {
+      consPatch.status = isReturn ? "Collected" : "Delivered";
+      consPatch.confirmed_by = actionBy;
+      consPatch.confirmed_at = now;
+    }
+
+    const updatedCons = await supabaseQuery<ConsignmentOrderRecord>(
+      c.env,
+      "consignment_orders",
+      {
+        method: "PATCH",
+        filters: { id: consExisting.id },
+        body: consPatch,
+        single: true,
+      }
+    );
+    if (isDeliveringNow) {
+      await applyConsignmentInventoryMovement(c.env, consExisting, actionBy);
+      await applyConsignmentWarehouseStock(c.env, {
+        supplier_id: consExisting.supplier_id,
+        buyer_id: consExisting.buyer_id,
+        order_type: consExisting.order_type,
+        doc_number: consExisting.doc_number,
+        note_number: generatedNote,
+        items: Array.isArray(consExisting.items) ? consExisting.items : [],
+        actionBy,
+        transactedAt: now,
+      }).catch((err) => console.error("Consignment warehouse stock hook failed:", err));
+    }
+    await Promise.all([
+      invalidateTableCache(c.env, "consignment_orders"),
+      invalidateTableCache(c.env, "consignment_inventory"),
+      invalidateTableCache(c.env, "consignment_ledger"),
+      invalidateKvKeys(c.env, ["orders_pending_counts"]),
+    ]);
+    return c.json({ order: updatedCons });
+  }
+
   if (docNumber.startsWith("NSO") || docNumber.startsWith("SOV-DO-")) {
     const nsExisting = await supabaseQuery<OrderNonSalesRecord>(c.env, "orders_non_sales", {
       filters: { do_number: docNumber },
@@ -3146,12 +3640,27 @@ ordersRoutes.patch("/:docNumber/fulfillment", async (c) => {
         ...(discrepancies.length > 0 ? { discrepancies } : {}),
       };
       if (!existing.ref_document?.gdn_number) {
+        const gdnNo = existing.ref_document?.do_number
+          ? `GDN-${existing.ref_document.do_number}`
+          : `GDN-${docNumber}`;
         patchBody.ref_document = {
           ...(existing.ref_document || {}),
-          gdn_number: existing.ref_document?.do_number
-            ? `GDN-${existing.ref_document.do_number}`
-            : `GDN-${docNumber}`,
+          gdn_number: gdnNo,
         };
+        const gdnSourceItems =
+          (Array.isArray(existing.order_items?.gdn_items) && existing.order_items.gdn_items.length > 0
+            ? existing.order_items.gdn_items
+            : existing.order_items?.do_items) || [];
+        await applyGdnStockOut(c.env, {
+          channel: existing.channel || "B2B",
+          docNumber,
+          gdnNo,
+          hadDo: Boolean(existing.ref_document?.do_number),
+          doItems: existing.order_items?.do_items || [],
+          gdnItems: gdnSourceItems,
+          actionBy,
+          transactedAt: now,
+        }).catch((err) => console.error("Warehouse GDN out hook failed:", err));
       }
 
       const discNote =
@@ -3368,6 +3877,28 @@ ordersRoutes.delete("/:docNumber/do", async (c) => {
     single: true,
   });
 
+  const prevDoQtyBySku = aggregateOrderItemsQtyEa(existing.order_items?.do_items || []);
+  if (prevDoQtyBySku.size > 0) {
+    const wh = await resolveWarehouseForChannel(c.env, existing.channel || "B2B");
+    for (const [sku, entry] of prevDoQtyBySku.entries()) {
+      await moveBetweenBuckets(c.env, {
+        warehouse_id: wh.warehouse_id,
+        warehouse_name: wh.warehouse_name,
+        sku,
+        product_name: entry.product_name,
+        fromBucket: "ON_HOLD",
+        toBucket: "AVAILABLE",
+        doc_type: "DO",
+        doc_id: docNumber,
+        doc_no: prevDo,
+        qty_ea: entry.qty_ea,
+        transacted_at: now,
+        created_by: actionBy,
+        remark: `DO ${prevDo} Revoked - Released Hold`,
+      }).catch((err) => console.error("Warehouse DO revoke release hook failed:", err));
+    }
+  }
+
   return c.json({ order: updated });
 });
 
@@ -3424,6 +3955,15 @@ ordersRoutes.delete("/:docNumber/invoice", async (c) => {
 // GET /api/orders/:docNumber/logs (On-demand activity logs for a single order)
 ordersRoutes.get("/:docNumber/logs", async (c) => {
   const docNumber = c.req.param("docNumber");
+  if (/^COR?\d/i.test(docNumber) || docNumber.startsWith("CO-") || docNumber.startsWith("COR-")) {
+    const cons = await supabaseQuery<ConsignmentOrderRecord>(
+      c.env,
+      "consignment_orders",
+      { filters: { doc_number: docNumber }, single: true }
+    );
+    return c.json({ logs: Array.isArray(cons?.logs) ? cons.logs : [] });
+  }
+
   if (docNumber.startsWith("NSO") || docNumber.startsWith("SOV-DO-")) {
     const ns = await supabaseQuery<{ do_number: string; logs?: unknown[] }>(
       c.env,

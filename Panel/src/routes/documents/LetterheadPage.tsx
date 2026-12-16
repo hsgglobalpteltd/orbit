@@ -1,0 +1,773 @@
+import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  IconCheck,
+  IconDeviceFloppy,
+  IconEye,
+  IconTrash,
+  IconUpload,
+} from "@tabler/icons-react";
+import {
+  Box,
+  Button,
+  Divider,
+  FileButton,
+  Group,
+  Modal,
+  Paper,
+  ScrollArea,
+  Select,
+  Stack,
+  Switch,
+  Text,
+  Textarea,
+  TextInput,
+  notifications,
+} from "@/ui";
+import { PdfModule } from "../../../../shared/components/PdfModule";
+import {
+  allocateLetterheadNumber,
+  fetchNextLetterheadNumber,
+  uploadDocument,
+  type DocumentCategory,
+} from "@/lib/api";
+import { formatDateDMY } from "../../../../shared/lib/pdfGenerator";
+import {
+  buildLetterheadPdfBlob,
+  computeSha256Hex,
+  extractFileToHtml,
+  type LetterheadDraft,
+  type LetterheadSignatureMode,
+} from "../../../../shared/lib/pdfGenerator";
+import { getPagePermission, getStoredUser } from "@/lib/session";
+
+const DRAFT_STORAGE_KEY = "orbit_panel_letterhead_draft_v1";
+
+function createEmptyDraft(): LetterheadDraft {
+  return {
+    docNumber: "",
+    headerBoxTitle: "OFFICIAL LETTER",
+    docDate: formatDateDMY(Date.now()),
+    refNo: "",
+    recipient: "",
+    receivedName: "",
+    recipientAddress: "",
+    subject: "",
+    confidential: false,
+    signatureMode: "letter",
+    includeFirstPageInitial: false,
+    signatoryName: "",
+    signatoryRole: "",
+    signatureDate: formatDateDMY(Date.now()),
+    participantName: "",
+    participantRole: "",
+    participantDate: formatDateDMY(Date.now()),
+    htmlContent: "<p>Dear Sir / Madam,</p><p><br></p><p>Write or upload your document content here.</p>",
+    sourceFileName: "",
+  };
+}
+
+function loadDraftFromStorage(): LetterheadDraft {
+  try {
+    const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
+    if (!raw) return createEmptyDraft();
+    const parsed = JSON.parse(raw) as Partial<LetterheadDraft>;
+    return { ...createEmptyDraft(), ...parsed };
+  } catch {
+    return createEmptyDraft();
+  }
+}
+
+export function LetterheadPage() {
+  const queryClient = useQueryClient();
+  const user = getStoredUser();
+  const canEdit = getPagePermission(user, "/documents/letterhead") === "edit";
+
+  const [draft, setDraft] = useState<LetterheadDraft>(() => loadDraftFromStorage());
+  const [importing, setImporting] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [pdfPreview, setPdfPreview] = useState<{
+    title: string;
+    url: string;
+    blob: Blob;
+  } | null>(null);
+
+  const [saveOpen, setSaveOpen] = useState(false);
+  const [saveCategory, setSaveCategory] = useState<DocumentCategory>("my_document");
+  const [saveTitle, setSaveTitle] = useState("");
+  const [saveDescription, setSaveDescription] = useState("");
+  const [savingDoc, setSavingDoc] = useState(false);
+
+  const editorRef = useRef<HTMLDivElement | null>(null);
+
+  const nextNumberQuery = useQuery({
+    queryKey: ["letterhead", "next-number"],
+    queryFn: fetchNextLetterheadNumber,
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    } catch {
+      // Ignore quota exceeded
+    }
+  }, [draft]);
+
+  useEffect(() => {
+    if (editorRef.current && editorRef.current.innerHTML !== draft.htmlContent) {
+      editorRef.current.innerHTML = draft.htmlContent;
+    }
+  }, [draft.htmlContent]);
+
+  const syncEditorHtml = () => {
+    if (!editorRef.current) return;
+    const html = editorRef.current.innerHTML;
+    setDraft((prev) => ({ ...prev, htmlContent: html }));
+  };
+
+  const applyFormat = (command: string, value?: string) => {
+    editorRef.current?.focus();
+    document.execCommand(command, false, value);
+    syncEditorHtml();
+  };
+
+  const handleFileUpload = async (file: File | null) => {
+    if (!file) return;
+    setImporting(true);
+    try {
+      const html = await extractFileToHtml(file);
+      const baseName = file.name.replace(/\.(docx|pdf)$/i, "");
+      setDraft((prev) => ({
+        ...prev,
+        htmlContent: html,
+        sourceFileName: file.name,
+        subject: prev.subject || baseName,
+      }));
+      if (editorRef.current) {
+        editorRef.current.innerHTML = html;
+      }
+      notifications.show({
+        color: "green",
+        title: "Document Imported",
+        message: `Loaded content from ${file.name} into the editor.`,
+      });
+    } catch (err) {
+      notifications.show({
+        color: "red",
+        title: "Import Failed",
+        message: err instanceof Error ? err.message : "Could not read file.",
+      });
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handlePreviewPdf = async () => {
+    setGenerating(true);
+    try {
+      const blob = await buildLetterheadPdfBlob(draft, { isDraft: true });
+      if (pdfPreview?.url) URL.revokeObjectURL(pdfPreview.url);
+      const url = URL.createObjectURL(blob);
+      setPdfPreview({
+        title: `DRAFT — ${draft.subject.trim() || draft.headerBoxTitle || "Letterhead"}`,
+        url,
+        blob,
+      });
+    } catch (err) {
+      notifications.show({
+        color: "red",
+        title: "Preview Failed",
+        message: err instanceof Error ? err.message : "Could not generate PDF.",
+      });
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleClear = () => {
+    const fresh = createEmptyDraft();
+    setDraft(fresh);
+    if (editorRef.current) {
+      editorRef.current.innerHTML = fresh.htmlContent;
+    }
+    try {
+      localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    if (pdfPreview?.url) {
+      URL.revokeObjectURL(pdfPreview.url);
+    }
+    setPdfPreview(null);
+    notifications.show({
+      color: "gray",
+      title: "Cleared",
+      message: "Letterhead editor has been reset.",
+    });
+  };
+
+  const openSaveModal = () => {
+    const label = nextNumberQuery.data?.doc_number || "DOC-0001";
+    setSaveCategory("my_document");
+    setSaveTitle(
+      draft.subject.trim()
+        ? `${label} - ${draft.subject.trim()}.pdf`
+        : `${label}.pdf`
+    );
+    setSaveDescription(draft.subject.trim() || draft.headerBoxTitle || "");
+    setSaveOpen(true);
+  };
+
+  const handleSaveToDocuments = async () => {
+    if (!saveTitle.trim()) return;
+    setSavingDoc(true);
+    try {
+      const allocated = await allocateLetterheadNumber();
+      const docNumber = allocated.doc_number;
+      const publishedDraft: LetterheadDraft = { ...draft, docNumber };
+      const contentHash = await computeSha256Hex(
+        JSON.stringify({
+          docNumber,
+          headerBoxTitle: publishedDraft.headerBoxTitle,
+          docDate: publishedDraft.docDate,
+          refNo: publishedDraft.refNo,
+          recipient: publishedDraft.recipient,
+          receivedName: publishedDraft.receivedName,
+          recipientAddress: publishedDraft.recipientAddress,
+          subject: publishedDraft.subject,
+          htmlContent: publishedDraft.htmlContent,
+          signatoryName: publishedDraft.signatoryName,
+          participantName: publishedDraft.participantName,
+        })
+      );
+      const blob = await buildLetterheadPdfBlob(publishedDraft, {
+        isDraft: false,
+        contentHash,
+      });
+      const fileHash = await computeSha256Hex(await blob.arrayBuffer());
+      const fileName = saveTitle.trim().toLowerCase().endsWith(".pdf")
+        ? saveTitle.trim()
+        : `${saveTitle.trim()}.pdf`;
+      const pdfFile = new File([blob], fileName, { type: "application/pdf" });
+      const fd = new FormData();
+      fd.append("file", pdfFile);
+      fd.append("category", saveCategory);
+      fd.append("file_name", fileName);
+      fd.append(
+        "description",
+        `${saveDescription.trim() || docNumber} (Published · ${docNumber} · SHA-256: ${fileHash.slice(0, 16)})`
+      );
+      fd.append("is_locked", "true");
+      fd.append("file_hash", fileHash);
+      fd.append("doc_number", docNumber);
+
+      await uploadDocument(fd);
+      queryClient.invalidateQueries({ queryKey: ["documents"] });
+      queryClient.invalidateQueries({ queryKey: ["letterhead", "next-number"] });
+      setSaveOpen(false);
+      handleClear();
+      notifications.show({
+        color: "green",
+        title: "Document Published",
+        message: `${docNumber} (${fileName}) published & locked.`,
+      });
+    } catch (err) {
+      notifications.show({
+        color: "red",
+        title: "Publish Failed",
+        message: err instanceof Error ? err.message : "Could not publish document.",
+      });
+    } finally {
+      setSavingDoc(false);
+    }
+  };
+
+  const displayDocNo =
+    draft.docNumber || nextNumberQuery.data?.doc_number || "DOC-0001";
+
+  return (
+    <>
+      <Paper
+        withBorder
+        h="100%"
+        style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}
+      >
+        <Group
+          px="md"
+          py="sm"
+          justify="space-between"
+          wrap="wrap"
+          gap="sm"
+          style={{
+            borderBottom: "1px solid var(--mantine-color-default-border)",
+          }}
+        >
+          <Box>
+            <Text size="md" fw={700}>
+              Letterhead
+            </Text>
+            <Text size="xs" c="dimmed">
+              Upload .docx or .pdf, edit content in the editor, and preview or save on official HSG Global letterhead.
+            </Text>
+          </Box>
+
+          <Group gap="xs" wrap="nowrap">
+            <FileButton
+              accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+              onChange={(f) => void handleFileUpload(f)}
+            >
+              {(props) => (
+                <Button
+                  {...props}
+                  size="xs"
+                  variant="default"
+                  loading={importing}
+                  leftSection={<IconUpload size={14} />}
+                >
+                  Upload DOCX / PDF
+                </Button>
+              )}
+            </FileButton>
+            <Button
+              size="xs"
+              variant="default"
+              leftSection={<IconTrash size={14} />}
+              onClick={handleClear}
+            >
+              Clear
+            </Button>
+            {canEdit && (
+              <Button
+                size="xs"
+                variant="default"
+                leftSection={<IconDeviceFloppy size={14} />}
+                onClick={openSaveModal}
+              >
+                Publish Document
+              </Button>
+            )}
+            <Button
+              size="xs"
+              loading={generating}
+              leftSection={<IconEye size={14} />}
+              onClick={() => void handlePreviewPdf()}
+            >
+              Preview Draft PDF
+            </Button>
+          </Group>
+        </Group>
+
+        <Group
+          flex={1}
+          mih={0}
+          align="stretch"
+          gap={0}
+          wrap="nowrap"
+          style={{ overflow: "hidden" }}
+        >
+          {/* Left: Editable Document Content Editor */}
+          <Stack
+            flex={1}
+            miw={0}
+            h="100%"
+            gap={0}
+            style={{
+              borderRight: "1px solid var(--mantine-color-default-border)",
+              overflow: "hidden",
+            }}
+          >
+            <Group
+              px="sm"
+              py={8}
+              gap={6}
+              wrap="wrap"
+              style={{
+                borderBottom: "1px solid var(--mantine-color-default-border)",
+                backgroundColor: "var(--mantine-color-default)",
+              }}
+            >
+              <Button size="compact-xs" variant="default" onClick={() => applyFormat("bold")}>
+                Bold
+              </Button>
+              <Button size="compact-xs" variant="default" onClick={() => applyFormat("italic")}>
+                Italic
+              </Button>
+              <Button size="compact-xs" variant="default" onClick={() => applyFormat("underline")}>
+                Underline
+              </Button>
+              <Divider orientation="vertical" />
+              <Button
+                size="compact-xs"
+                variant="default"
+                onClick={() => applyFormat("formatBlock", "H1")}
+              >
+                H1
+              </Button>
+              <Button
+                size="compact-xs"
+                variant="default"
+                onClick={() => applyFormat("formatBlock", "H2")}
+              >
+                H2
+              </Button>
+              <Button
+                size="compact-xs"
+                variant="default"
+                onClick={() => applyFormat("formatBlock", "P")}
+              >
+                Body
+              </Button>
+              <Divider orientation="vertical" />
+              <Button
+                size="compact-xs"
+                variant="default"
+                onClick={() => applyFormat("insertUnorderedList")}
+              >
+                Bullet List
+              </Button>
+              <Button
+                size="compact-xs"
+                variant="default"
+                onClick={() => applyFormat("insertOrderedList")}
+              >
+                Number List
+              </Button>
+              <Divider orientation="vertical" />
+              <Button
+                size="compact-xs"
+                variant="default"
+                onClick={() => applyFormat("justifyLeft")}
+              >
+                Left
+              </Button>
+              <Button
+                size="compact-xs"
+                variant="default"
+                onClick={() => applyFormat("justifyCenter")}
+              >
+                Center
+              </Button>
+              <Button
+                size="compact-xs"
+                variant="default"
+                onClick={() => applyFormat("justifyRight")}
+              >
+                Right
+              </Button>
+              <Button
+                size="compact-xs"
+                variant="default"
+                onClick={() => applyFormat("removeFormat")}
+              >
+                Clear Format
+              </Button>
+              {draft.sourceFileName && (
+                <Text size="xs" c="dimmed" ml="auto">
+                  Source: {draft.sourceFileName}
+                </Text>
+              )}
+            </Group>
+
+            <ScrollArea flex={1} p="md">
+              <Box
+                ref={editorRef}
+                contentEditable
+                suppressContentEditableWarning
+                onInput={syncEditorHtml}
+                p="lg"
+                maw={794}
+                mx="auto"
+                mih={520}
+                style={{
+                  border: "1px solid var(--mantine-color-default-border)",
+                  borderRadius: "var(--mantine-radius-sm)",
+                  backgroundColor: "var(--mantine-color-body)",
+                  outline: "none",
+                  lineHeight: 1.6,
+                  fontSize: "14px",
+                }}
+              />
+            </ScrollArea>
+          </Stack>
+
+          {/* Right: Header Box, Confidential & Signature Settings */}
+          <ScrollArea w={340} h="100%" p="md" style={{ flexShrink: 0 }}>
+            <Stack gap="sm">
+              <Group justify="space-between" align="center">
+                <Text size="xs" fw={700} tt="uppercase" c="dimmed">
+                  Document Tracking
+                </Text>
+                <Text size="xs" fw={700}>
+                  {displayDocNo}
+                </Text>
+              </Group>
+              <Text size="xs" c="dimmed">
+                Preview uses DRAFT watermark. Running number ({displayDocNo}) is assigned only when you Publish Document.
+              </Text>
+
+              <Divider my={4} />
+
+              <Text size="xs" fw={700} tt="uppercase" c="dimmed">
+                Header Box
+              </Text>
+              <TextInput
+                label="Header Box Title (ALL CAPS)"
+                size="xs"
+                placeholder="OFFICIAL LETTER"
+                value={draft.headerBoxTitle}
+                onChange={(e) => {
+                  const v = e.currentTarget.value.toUpperCase();
+                  setDraft((p) => ({ ...p, headerBoxTitle: v }));
+                }}
+              />
+              <Switch
+                label="Confidential Mark"
+                description="Stamp CONFIDENTIAL mark and watermark"
+                size="xs"
+                checked={draft.confidential}
+                onChange={(e) => {
+                  const checked = e.currentTarget.checked;
+                  setDraft((p) => ({ ...p, confidential: checked }));
+                }}
+              />
+
+              <Divider my={4} />
+
+              <Text size="xs" fw={700} tt="uppercase" c="dimmed">
+                Sub Header (2 Columns)
+              </Text>
+              <TextInput
+                label="To (Received Name)"
+                size="xs"
+                placeholder="Recipient person name"
+                value={draft.receivedName}
+                onChange={(e) => {
+                  const v = e.currentTarget.value;
+                  setDraft((p) => ({ ...p, receivedName: v }));
+                }}
+              />
+              <TextInput
+                label="Company / Attention"
+                size="xs"
+                placeholder="Recipient company (optional)"
+                value={draft.recipient}
+                onChange={(e) => {
+                  const v = e.currentTarget.value;
+                  setDraft((p) => ({ ...p, recipient: v }));
+                }}
+              />
+              <Textarea
+                label="Address"
+                size="xs"
+                minRows={2}
+                placeholder="Recipient address"
+                value={draft.recipientAddress}
+                onChange={(e) => {
+                  const v = e.currentTarget.value;
+                  setDraft((p) => ({ ...p, recipientAddress: v }));
+                }}
+              />
+              <TextInput
+                label="Subject"
+                size="xs"
+                placeholder="Document subject"
+                value={draft.subject}
+                onChange={(e) => {
+                  const v = e.currentTarget.value;
+                  setDraft((p) => ({ ...p, subject: v }));
+                }}
+              />
+              <TextInput
+                label="Date"
+                size="xs"
+                placeholder="dd/mm/yyyy"
+                value={draft.docDate}
+                onChange={(e) => {
+                  const v = e.currentTarget.value;
+                  setDraft((p) => ({ ...p, docDate: v }));
+                }}
+              />
+              <TextInput
+                label="Ref No."
+                size="xs"
+                placeholder="Optional reference"
+                value={draft.refNo}
+                onChange={(e) => {
+                  const v = e.currentTarget.value;
+                  setDraft((p) => ({ ...p, refNo: v }));
+                }}
+              />
+
+              <Divider my={4} />
+
+              <Text size="xs" fw={700} tt="uppercase" c="dimmed">
+                Signature Box (Bottom)
+              </Text>
+              <Select
+                label="Signature Mode"
+                size="xs"
+                data={[
+                  { value: "none", label: "No Signature" },
+                  { value: "letter", label: "Regards / Prepared Letter (1 Box)" },
+                  { value: "contract", label: "Participant Contract (2 Boxes)" },
+                ]}
+                value={draft.signatureMode}
+                onChange={(val) =>
+                  setDraft((p) => ({
+                    ...p,
+                    signatureMode: (val as LetterheadSignatureMode) || "letter",
+                  }))
+                }
+              />
+              {draft.signatureMode !== "none" && (
+                <>
+                  <Switch
+                    label="Small Signature Box on Page 1"
+                    description="Shown at bottom-right of Page 1 when document has > 1 page"
+                    size="xs"
+                    checked={draft.includeFirstPageInitial}
+                    onChange={(e) => {
+                      const checked = e.currentTarget.checked;
+                      setDraft((p) => ({ ...p, includeFirstPageInitial: checked }));
+                    }}
+                  />
+                  <TextInput
+                    label="Signatory Name"
+                    size="xs"
+                    placeholder="Authorized Signatory"
+                    value={draft.signatoryName}
+                    onChange={(e) => {
+                      const v = e.currentTarget.value;
+                      setDraft((p) => ({ ...p, signatoryName: v }));
+                    }}
+                  />
+                  <TextInput
+                    label="Role Name"
+                    size="xs"
+                    placeholder="e.g. Director"
+                    value={draft.signatoryRole}
+                    onChange={(e) => {
+                      const v = e.currentTarget.value;
+                      setDraft((p) => ({ ...p, signatoryRole: v }));
+                    }}
+                  />
+                  <TextInput
+                    label="Date"
+                    size="xs"
+                    placeholder="dd/mm/yyyy"
+                    value={draft.signatureDate}
+                    onChange={(e) => {
+                      const v = e.currentTarget.value;
+                      setDraft((p) => ({ ...p, signatureDate: v }));
+                    }}
+                  />
+                  {draft.signatureMode === "contract" && (
+                    <>
+                      <Divider my={2} label="Participant Signature" labelPosition="left" />
+                      <TextInput
+                        label="Participant Name"
+                        size="xs"
+                        placeholder="Participant full name"
+                        value={draft.participantName}
+                        onChange={(e) => {
+                          const v = e.currentTarget.value;
+                          setDraft((p) => ({ ...p, participantName: v }));
+                        }}
+                      />
+                      <TextInput
+                        label="Participant Role / Company"
+                        size="xs"
+                        placeholder="e.g. Manager / Company"
+                        value={draft.participantRole}
+                        onChange={(e) => {
+                          const v = e.currentTarget.value;
+                          setDraft((p) => ({ ...p, participantRole: v }));
+                        }}
+                      />
+                      <TextInput
+                        label="Participant Date"
+                        size="xs"
+                        placeholder="dd/mm/yyyy"
+                        value={draft.participantDate}
+                        onChange={(e) => {
+                          const v = e.currentTarget.value;
+                          setDraft((p) => ({ ...p, participantDate: v }));
+                        }}
+                      />
+                    </>
+                  )}
+                </>
+              )}
+            </Stack>
+          </ScrollArea>
+        </Group>
+      </Paper>
+
+      <PdfModule
+        opened={Boolean(pdfPreview)}
+        onClose={() => {
+          if (pdfPreview?.url) URL.revokeObjectURL(pdfPreview.url);
+          setPdfPreview(null);
+        }}
+        title={pdfPreview?.title || "Letterhead Preview"}
+        pdfUrl={pdfPreview?.url}
+      />
+
+      <Modal
+        opened={saveOpen}
+        onClose={() => setSaveOpen(false)}
+        title="Publish Document"
+        size="sm"
+        centered
+      >
+        <Stack gap="sm">
+          <Text size="xs" c="dimmed">
+            Next running number: <strong>{displayDocNo}</strong>. Once published, this document is locked with a SHA-256 hash and cannot be edited.
+          </Text>
+          <Select
+            label="Save Location (Documents)"
+            data={[
+              { value: "my_document", label: "My Document (Private)" },
+              { value: "company", label: "Company Documents" },
+              { value: "personal", label: "Personal Documents" },
+              { value: "buyer", label: "Buyer Documents" },
+              { value: "supplier", label: "Supplier Documents" },
+            ]}
+            value={saveCategory}
+            onChange={(v) => setSaveCategory((v as DocumentCategory) || "my_document")}
+          />
+          <TextInput
+            label="File Name"
+            required
+            value={saveTitle}
+            onChange={(e) => setSaveTitle(e.currentTarget.value)}
+          />
+          <Textarea
+            label="Description"
+            minRows={2}
+            value={saveDescription}
+            onChange={(e) => setSaveDescription(e.currentTarget.value)}
+          />
+          <Group justify="flex-end" mt="xs">
+            <Button
+              variant="default"
+              size="xs"
+              onClick={() => setSaveOpen(false)}
+              disabled={savingDoc}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="xs"
+              loading={savingDoc}
+              leftSection={<IconCheck size={14} />}
+              onClick={() => void handleSaveToDocuments()}
+            >
+              Publish & Lock PDF
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
+    </>
+  );
+}

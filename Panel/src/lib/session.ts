@@ -1,4 +1,4 @@
-export type AuthRole = "Director" | "Manager" | "Operator" | "Worker";
+export type AuthRole = "Administrator" | "Director" | "Manager" | "Operator" | "Staff" | "Worker" | "Spectator";
 export type PermissionLevel = "none" | "view" | "edit";
 
 export interface SessionUser {
@@ -19,6 +19,14 @@ export interface SessionUser {
   emergency_contact_name?: string;
   emergency_contact_phone?: string;
   department?: string;
+  full_name?: string;
+  race?: string;
+  gender?: string;
+  nric_fin?: string;
+  dob?: string;
+  nationality?: string;
+  marital_status?: string;
+  home_address?: string;
   password_strength?: string;
   password_changed_at?: number;
   quick_tap_changed_at?: number;
@@ -29,35 +37,73 @@ export interface SessionUser {
   modules_access?: string | Record<string, { view?: boolean; edit?: boolean; delete?: boolean }>;
 }
 
+export const DEPARTMENT_OPTIONS = [
+  "Management",
+  "Operations",
+  "Warehouse & Logistics",
+  "Marketing",
+  "Sales & Trade",
+  "Finance & Admin",
+  "E-Commerce",
+  "Retail",
+];
+
 export const PERMISSION_PAGES: Array<{ key: string; label: string; group: string }> = [
   { key: "/orders/manage", label: "Manage Fulfillment", group: "Orders" },
   { key: "/orders/b2b", label: "B2B Orders", group: "Orders" },
   { key: "/orders/non-sales", label: "Non-Sales Orders", group: "Orders" },
   { key: "/orders/b2c", label: "B2C Orders", group: "Orders" },
   { key: "/orders/tiktok", label: "Tiktok Orders", group: "Orders" },
+  { key: "/orders/consignment", label: "Consignment Orders", group: "Orders" },
   { key: "/operations/picker", label: "Operations — Picker", group: "Operations" },
   { key: "/operations/driver", label: "Operations — Driver", group: "Operations" },
   { key: "/operations/merchandiser", label: "Operations — Merchandiser", group: "Operations" },
   { key: "/operations/promoter", label: "Operations — Promoter", group: "Operations" },
   { key: "/trade/registry/buyers", label: "Company Registry", group: "Trade" },
   { key: "/trade/catalog-products", label: "Catalog Products", group: "Goods" },
+  { key: "/goods/tiktok-products", label: "Tiktok Products", group: "Goods" },
+  { key: "/warehouse/inventory", label: "Inventory", group: "Warehouse" },
+  { key: "/warehouse/manage-stock", label: "Manage Stock", group: "Warehouse" },
+  { key: "/warehouse/stock-card", label: "Stock Card", group: "Warehouse" },
+  { key: "/warehouse/dispose-record", label: "Dispose Record", group: "Warehouse" },
   { key: "/trade/supplier-listing", label: "Supplier Listing", group: "Trade" },
   { key: "/trade/listing", label: "Buyer Listing", group: "Trade" },
-  { key: "/documents/company", label: "Company Documents", group: "Documents" },
-  { key: "/documents/personal", label: "Personal Documents", group: "Documents" },
-  { key: "/documents/buyer", label: "Buyer Documents", group: "Documents" },
-  { key: "/documents/supplier", label: "Supplier Documents", group: "Documents" },
+  { key: "/documents", label: "Documents", group: "Documents" },
+  { key: "/documents/letterhead", label: "Letterhead", group: "Documents" },
 ];
 
 export function getPagePermission(user: SessionUser | null, path: string): PermissionLevel {
   if (!user) return "none";
-  if (user.role === "Director" || user.role === "Manager" || user.role === "Administrator") {
-    return "edit";
-  }
   if (path === "/" || path === "/account") return "edit";
-  if (path === "/settings/users") return "none";
-  const normalized = path.startsWith("/trade/registry") ? "/trade/registry/buyers" : path;
+  const normalized = path.startsWith("/trade/registry")
+    ? "/trade/registry/buyers"
+    : path === "/documents/letterhead"
+      ? "/documents/letterhead"
+      : path.startsWith("/documents")
+        ? "/documents"
+        : path;
+  if (path === "/settings") {
+    return user.role === "Administrator" ||
+      user.role === "Director" ||
+      user.role === "Manager"
+      ? "edit"
+      : "none";
+  }
+  if (path === "/settings/users") {
+    return user.role === "Administrator" ||
+      user.role === "Director" ||
+      user.role === "Manager" ||
+      user.role === "Operator"
+      ? "edit"
+      : "none";
+  }
+  if (user.role === "Administrator" || user.role === "Director" || user.role === "Manager") {
+    return user.permissions?.[normalized] === "none" ? "none" : "edit";
+  }
   const level = user.permissions?.[normalized];
+  if (user.role === "Spectator") {
+    return level === "view" || level === "edit" ? "view" : "none";
+  }
   if (level === "view" || level === "edit") return level;
   return "none";
 }

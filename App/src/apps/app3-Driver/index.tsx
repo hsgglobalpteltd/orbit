@@ -1770,6 +1770,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                       selectedMapOrder.fulfillment_status === 'Loaded' ||
                       selectedMapOrder.fulfillment_status === 'Out for Delivery';
                     const isDispatched = selectedMapOrder.fulfillment_status === 'Out for Delivery';
+                    const isReadyToLoad = selectedMapOrder.fulfillment_status === 'Ready to Delivery';
                     const isMine =
                       !selectedMapOrder.last_handled_by ||
                       selectedMapOrder.last_handled_by === actorName;
@@ -1783,14 +1784,20 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         mark={selectedMapOrder.mark}
                         subMeta={`${selectedMapOrder.zone} · ${selectedMapOrder.delivery_address}`}
                         statusLines={
-                          <Text size="11px" fw={600} c={isOut ? '#166534' : 'orange.8'}>
+                          <Text
+                            size="11px"
+                            fw={600}
+                            c={isOut ? '#166534' : isReadyToLoad ? 'orange.8' : 'dimmed'}
+                          >
                             {isOut
                               ? isMine
                                 ? isDispatched
                                   ? 'Out for Delivery'
                                   : 'Loaded · In Vehicle'
                                 : `Loaded by ${selectedMapOrder.last_handled_by}`
-                              : 'Pending · Tap Load Goods to add to vehicle'}
+                              : isReadyToLoad
+                                ? 'Pending · Tap Load Goods to add to vehicle'
+                                : 'Pending Pick · Waiting for Picker'}
                           </Text>
                         }
                         footerActions={
@@ -1840,7 +1847,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                 >
                                   Deliver Goods
                                 </Button>
-                              ) : !isOut && !jobOn ? (
+                              ) : !isOut && !jobOn && isReadyToLoad ? (
                                 <Button
                                   size="compact-xs"
                                   color="hsgGreen"
@@ -2232,6 +2239,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 ord.fulfillment_status === 'Loaded' ||
                 ord.fulfillment_status === 'Out for Delivery';
               const isDispatched = ord.fulfillment_status === 'Out for Delivery';
+              const isReadyToLoad = ord.fulfillment_status === 'Ready to Delivery';
               const isMine = !ord.last_handled_by || ord.last_handled_by === actorName;
               const relTime = getRelativeTime(ord.updated_at || ord.create_date);
 
@@ -2262,6 +2270,11 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                       {ord.fulfillment_type === 'Urgent' && (
                         <Text size="11px" fw={600} c="red.7">
                           Urgent · Delivery by Today
+                        </Text>
+                      )}
+                      {!isOut && !isReadyToLoad && (
+                        <Text size="11px" fw={600} c="dimmed">
+                          Pending Pick · Waiting for Picker
                         </Text>
                       )}
                       {isOut && (
@@ -2321,7 +2334,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                           >
                             Deliver Goods
                           </Button>
-                        ) : !isOut && !jobOn ? (
+                        ) : !isOut && !jobOn && isReadyToLoad ? (
                           <Button
                             size="compact-xs"
                             color="hsgGreen"

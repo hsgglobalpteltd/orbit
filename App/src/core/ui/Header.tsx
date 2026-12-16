@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { IconChevronLeft, IconRefresh } from '@tabler/icons-react';
+import { ActionIcon, Box, Group, Text, UnstyledButton } from '@mantine/core';
 
 interface HeaderProps {
   title?: React.ReactNode;
@@ -13,9 +14,9 @@ interface HeaderProps {
 }
 
 export const Header: React.FC<HeaderProps> = ({
-  title = "Orbit Apps",
+  title = 'Orbit Apps',
   showBack = false,
-  backLabel = "Back",
+  backLabel = 'Back',
   onBack,
   leftAction,
   rightAction,
@@ -31,7 +32,6 @@ export const Header: React.FC<HeaderProps> = ({
       if (onRefresh) {
         await onRefresh();
       }
-      // Broadcast in-app refresh events for all active modules
       window.dispatchEvent(new CustomEvent('app-refresh'));
       window.dispatchEvent(new CustomEvent('db-refresh'));
     } catch (err) {
@@ -42,59 +42,91 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className="h-[44px] w-full shrink-0 bg-[#1C2818] text-white border-0 border-none outline-none shadow-none flex items-center justify-center z-50 select-none relative px-3">
+    <Box
+      component="header"
+      h={44}
+      w="100%"
+      bg="#1C2818"
+      c="#FFFFFF"
+      pos="relative"
+      px="sm"
+      style={{
+        flexShrink: 0,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        zIndex: 50,
+        userSelect: 'none',
+      }}
+    >
       {/* Left Action: Back Button or Custom Left Action */}
       {showBack && onBack ? (
-        <button
+        <UnstyledButton
           onClick={onBack}
-          className="absolute left-2 top-1/2 -translate-y-1/2 p-1.5 text-white/80 hover:text-white active:opacity-60 flex items-center gap-1 text-xs font-semibold cursor-pointer"
           aria-label="Back"
+          pos="absolute"
+          left={8}
+          top="50%"
+          c="#FFFFFF"
+          style={{
+            transform: 'translateY(-50%)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: 6,
+            fontSize: 12,
+            fontWeight: 600,
+          }}
         >
-          <svg
-            className="w-5 h-5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <polyline points="15 18 9 12 15 6"></polyline>
-          </svg>
+          <IconChevronLeft size={18} stroke={2.4} />
           <span>{backLabel}</span>
-        </button>
+        </UnstyledButton>
       ) : leftAction ? (
-        <div className="absolute left-2 top-1/2 -translate-y-1/2 flex items-center">
+        <Group
+          pos="absolute"
+          left={8}
+          top="50%"
+          gap={4}
+          style={{ transform: 'translateY(-50%)' }}
+        >
           {leftAction}
-        </div>
+        </Group>
       ) : null}
 
       {/* Center: Title */}
-      <span className="text-[15px] font-bold tracking-tight text-white max-w-[230px] truncate text-center">
+      <Text size="15px" fw={700} c="#FFFFFF" maw={230} truncate ta="center">
         {title}
-      </span>
+      </Text>
 
       {/* Right Action: Custom Action + Always Present Fresh (Refresh) Button */}
-      <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+      <Group
+        pos="absolute"
+        right={10}
+        top="50%"
+        gap={4}
+        style={{ transform: 'translateY(-50%)' }}
+      >
         {rightAction}
         {showRefresh && (
-          <button
-            type="button"
+          <ActionIcon
+            variant="transparent"
+            c={isSpinning ? 'blue.4' : '#FFFFFF'}
             onClick={handleRefresh}
             disabled={isSpinning}
-            className="p-1.5 text-white hover:text-white active:scale-90 transition-all rounded-lg cursor-pointer"
             aria-label="Refresh page or data"
             title="Refresh"
           >
-            <RefreshCw
-              strokeWidth={2.5}
-              className={`w-[18px] h-[18px] transition-transform ${
-                isSpinning ? 'animate-spin text-blue-400' : ''
-              }`}
+            <IconRefresh
+              size={18}
+              stroke={2.2}
+              style={{
+                transition: 'transform 600ms linear',
+                transform: isSpinning ? 'rotate(360deg)' : undefined,
+              }}
             />
-          </button>
+          </ActionIcon>
         )}
-      </div>
-    </header>
+      </Group>
+    </Box>
   );
 };

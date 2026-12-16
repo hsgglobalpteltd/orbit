@@ -19,9 +19,12 @@
     "firebase": "^11.0.2",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.9",
+    "mammoth": "^1.13.1",
+    "pdfjs-dist": "^6.5.438",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@types/qrcode": "^1.5.6",

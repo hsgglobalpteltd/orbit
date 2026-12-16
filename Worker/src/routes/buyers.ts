@@ -92,6 +92,8 @@ export interface BuyerRegistryRecord {
   buyer_name: string;
   channel: string;
   payment_terms_days?: number;
+  vendor_code?: string;
+  vendor_code_consignment?: string;
   created_at: number;
   updated_at: number;
 }
@@ -354,6 +356,11 @@ buyersRoutes.post("/", async (c) => {
       channel,
       payment_terms_days: paymentTermsDays,
       company_details: companyDetails,
+      vendor_code: typeof body.vendor_code === "string" ? body.vendor_code.trim() : "",
+      vendor_code_consignment:
+        typeof body.vendor_code_consignment === "string"
+          ? body.vendor_code_consignment.trim()
+          : "",
       created_at: now,
       updated_at: now,
     },
@@ -395,6 +402,10 @@ buyersRoutes.patch("/:id", async (c) => {
     updated_at: Date.now(),
   };
   if (companyCode) patchBody.company_code = companyCode;
+  if (typeof body.vendor_code === "string") patchBody.vendor_code = body.vendor_code.trim();
+  if (typeof body.vendor_code_consignment === "string") {
+    patchBody.vendor_code_consignment = body.vendor_code_consignment.trim();
+  }
   if (body.company_details !== undefined) {
     patchBody.company_details = parseCompanyDetails(body.company_details);
   }

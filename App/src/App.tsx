@@ -1,9 +1,13 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
-import { LogOut } from 'lucide-react';
+import { IconLogout } from '@tabler/icons-react';
+import { Box, Button, Center, Flex, Group, Loader, Text } from '@mantine/core';
 import { useAuth } from './core/context/AuthContext';
 import { Header } from './core/ui/Header';
 import { Footer } from './core/ui/Footer';
-import { DesktopView } from './portal/DesktopView';
+import {
+  forwardToOrbitPanel,
+  isDesktopViewport,
+} from '../../shared/lib/viewportRedirect';
 import { PinAuthOverlay } from './portal/PinAuthOverlay';
 import { AppsGrid } from './portal/AppsGrid';
 import { APP_REGISTRY, type AppRegistryItem } from './core/types/auth';
@@ -19,13 +23,13 @@ const TiktokApp = lazy(() =>
 );
 
 const PageLoader: React.FC = () => (
-  <div className="h-full w-full flex items-center justify-center bg-[#F8FAFC]">
-    <div className="w-8 h-8 rounded-full border-2 border-slate-300 border-t-blue-600 animate-spin" />
-  </div>
+  <Center h="100%" w="100%" bg="#F8FAFC">
+    <Loader size="sm" />
+  </Center>
 );
 
 export const App: React.FC = () => {
-  const [isDesktop, setIsDesktop] = useState(window.innerWidth > 600);
+  const [isDesktop, setIsDesktop] = useState(isDesktopViewport);
   const [activeApp, setActiveApp] = useState<AppRegistryItem | null>(() => {
     try {
       const path = window.location.pathname;
@@ -48,8 +52,18 @@ export const App: React.FC = () => {
   const { currentUser, isAuthenticated, isLoading, refreshAuth, logout } = useAuth();
 
   useEffect(() => {
+    if (isDesktop) {
+      forwardToOrbitPanel();
+    }
+  }, [isDesktop]);
+
+  useEffect(() => {
     const handleResize = () => {
-      setIsDesktop(window.innerWidth > 600);
+      const nextDesktop = isDesktopViewport();
+      setIsDesktop(nextDesktop);
+      if (nextDesktop) {
+        forwardToOrbitPanel();
+      }
     };
 
     window.addEventListener('resize', handleResize);
@@ -74,7 +88,7 @@ export const App: React.FC = () => {
   };
 
   if (isDesktop) {
-    return <DesktopView />;
+    return <PageLoader />;
   }
 
   if (isLoading) {
@@ -110,28 +124,45 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="flex flex-col h-full w-full bg-[#F8FAFC] select-none">
+    <Flex direction="column" h="100%" w="100%" bg="#F8FAFC" style={{ userSelect: 'none' }}>
       <Header title="Orbit Apps" onRefresh={refreshAuth} />
 
-      <main className="flex-1 flex flex-col px-5 pt-4 pb-6 max-w-[480px] w-full mx-auto overflow-y-auto">
+      <Box
+        component="main"
+        flex={1}
+        px="lg"
+        pt="md"
+        pb="xl"
+        w="100%"
+        maw={480}
+        mx="auto"
+        style={{ display: 'flex', flexDirection: 'column', overflowY: 'auto' }}
+      >
         {currentUser && (
-          <div className="flex items-center justify-between gap-2 mb-4">
-            <div className="text-[12px] font-medium text-slate-500 truncate">
-              Welcome, <span className="font-bold text-slate-800">{currentUser.name || 'User'}</span>
-            </div>
-            <button
+          <Group justify="space-between" align="center" gap="xs" mb="md" wrap="nowrap">
+            <Text size="xs" fw={500} c="dimmed" truncate>
+              Welcome,{' '}
+              <Text span fw={700} c="dark">
+                {currentUser.name || 'User'}
+              </Text>
+            </Text>
+            <Button
+              variant="default"
+              size="compact-xs"
+              color="red"
+              c="red.6"
+              leftSection={<IconLogout size={14} stroke={2} />}
               onClick={logout}
-              className="inline-flex items-center justify-center gap-1.5 py-1 px-3 rounded-lg border border-slate-200 bg-white text-red-500 text-[11px] font-bold cursor-pointer shrink-0 shadow-xs active:bg-red-50 active:border-red-200 active:scale-95 transition-all"
+              style={{ flexShrink: 0 }}
             >
-              <LogOut className="w-3.5 h-3.5 stroke-[2.5]" />
-              <span>Logout</span>
-            </button>
-          </div>
+              Logout
+            </Button>
+          </Group>
         )}
         <AppsGrid onSelectApp={(app) => setActiveApp(app)} />
-      </main>
+      </Box>
 
       <Footer showWelcome={false} showLogout={false} />
-    </div>
+    </Flex>
   );
 };

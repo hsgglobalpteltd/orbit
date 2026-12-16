@@ -1,7 +1,9 @@
 import { Hono } from "hono";
 import {
   cachedKvValue,
+  cachedTableMirror,
   invalidateKvKeys,
+  invalidateTableCache,
   supabasePagedQuery,
   supabaseQuery,
 } from "../lib/supabase";
@@ -25,6 +27,9 @@ export interface SupplierRegistryRecord {
   contact_person: string;
   phone: string;
   email: string;
+  on_consignment?: boolean;
+  consignment_buyer_ids?: string[];
+  consignment_outlet_ids?: string[];
   created_at: number;
   updated_at: number;
 }
@@ -50,6 +55,25 @@ export interface SupplierAddressRecord {
   country: string;
   contact_person: string;
   phone: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SupplierContactRecord {
+  id: string;
+  supplier_id: string;
+  address_id: string | null;
+  contact_name: string;
+  role: string;
+  description: string;
+  phone: string;
+  email: string;
+  is_active: boolean;
+  portal_status?: string;
+  portal_password_hash?: string;
+  portal_requested_at?: number | null;
+  portal_approved_by?: string;
+  portal_approved_at?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -206,6 +230,9 @@ suppliersRoutes.post("/", async (c) => {
       contact_person: contactPerson,
       phone,
       email,
+      on_consignment: Boolean(body.on_consignment),
+      consignment_buyer_ids: parseBrands(body.consignment_buyer_ids),
+      consignment_outlet_ids: parseBrands(body.consignment_outlet_ids),
       created_at: now,
       updated_at: now,
     },
@@ -241,6 +268,13 @@ suppliersRoutes.patch("/:id", async (c) => {
   if (typeof body.contact_person === "string") patch.contact_person = body.contact_person.trim();
   if (typeof body.phone === "string") patch.phone = body.phone.trim();
   if (typeof body.email === "string") patch.email = body.email.trim();
+  if (typeof body.on_consignment === "boolean") patch.on_consignment = body.on_consignment;
+  if (body.consignment_buyer_ids !== undefined) {
+    patch.consignment_buyer_ids = parseBrands(body.consignment_buyer_ids);
+  }
+  if (body.consignment_outlet_ids !== undefined) {
+    patch.consignment_outlet_ids = parseBrands(body.consignment_outlet_ids);
+  }
 
   const updated = await supabaseQuery<SupplierRegistryRecord>(c.env, "supplier_registries", {
     method: "PATCH",
@@ -558,4 +592,147 @@ suppliersRoutes.delete("/addresses/:id", async (c) => {
   });
   await invalidateKvKeys(c.env, SUPPLIER_KV_KEYS);
   return c.json({ deleted: true, id });
+});
+
+// GET /api/suppliers/contacts?supplier_id=&address_id=
+suppliersRoutes.get("/contacts", async (c) => {
+  const supplierId = (c.req.query("supplier_id") || "").trim();
+  const addressId = (c.req.query("address_id") || "").trim();
+  const allContacts = await cachedTableMirror<SupplierContactRecord[]>(
+    c.env,
+    "supplier_contacts",
+    async () =>
+      (await supabaseQuery<SupplierContactRecord[]>(c.env, "supplier_contacts", {
+        order: "created_at.desc",
+        limit: 2000,
+      })) || []
+  );
+  const filtered = allContacts
+    .filter((row) => {
+      if (supplierId && row.supplier_id !== supplierId) return false;
+      if (addressId && row.address_id !== addressId) return false;
+      return true;
+    })
+    .map(({ portal_password_hash: _hash, ...rest }) => rest);
+  return c.json({ contacts: filtered });
+});
+
+// POST /api/suppliers/contacts
+suppliersRoutes.post("/contacts", async (c) => {
+  const body = await readJsonBody(c);
+  const supplierId = typeof body.supplier_id === "string" ? body.supplier_id.trim() : "";
+  const addressId =
+    typeof body.address_id === "string" && body.address_id.trim()
+      ? body.address_id.trim()
+      : null;
+  const contactName =
+    typeof body.contact_name === "string" ? body.contact_name.trim() : "";
+  const role = typeof body.role === "string" ? body.role.trim() : "";
+  const description =
+    typeof body.description === "string" ? body.description.trim() : "";
+  const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+
+  if (!supplierId || (!contactName && !email)) {
+    return c.json({ error: "Supplier and Contact Name or Email are required." }, 400);
+  }
+
+  const now = Date.now();
+  const created = await supabaseQuery<SupplierContactRecord>(c.env, "supplier_contacts", {
+    method: "POST",
+    body: {
+      id: `SCON-${now}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+      supplier_id: supplierId,
+      address_id: addressId,
+      contact_name: contactName || email.split("@")[0] || "Contact",
+      role,
+      description,
+      phone,
+      email,
+      is_active: true,
+      created_at: now,
+      updated_at: now,
+    },
+    single: true,
+  });
+  await invalidateTableCache(c.env, "supplier_contacts");
+  return c.json({ contact: created }, 201);
+});
+
+// PATCH /api/suppliers/contacts/:id
+suppliersRoutes.patch("/contacts/:id", async (c) => {
+  const id = c.req.param("id");
+  const body = await readJsonBody(c);
+  const patch: Record<string, unknown> = { updated_at: Date.now() };
+
+  if (Object.prototype.hasOwnProperty.call(body, "address_id")) {
+    patch.address_id =
+      typeof body.address_id === "string" && body.address_id.trim()
+        ? body.address_id.trim()
+        : null;
+  }
+  if (typeof body.contact_name === "string") patch.contact_name = body.contact_name.trim();
+  if (typeof body.role === "string") patch.role = body.role.trim();
+  if (typeof body.description === "string") patch.description = body.description.trim();
+  if (typeof body.phone === "string") patch.phone = body.phone.trim();
+  if (typeof body.email === "string") patch.email = body.email.trim().toLowerCase();
+  if (typeof body.is_active === "boolean") patch.is_active = body.is_active;
+
+  const updated = await supabaseQuery<SupplierContactRecord>(c.env, "supplier_contacts", {
+    method: "PATCH",
+    filters: { id },
+    body: patch,
+    single: true,
+  });
+  if (!updated) return c.json({ error: "Contact not found." }, 404);
+  await invalidateTableCache(c.env, "supplier_contacts");
+  return c.json({ contact: updated });
+});
+
+// DELETE /api/suppliers/contacts/:id
+suppliersRoutes.delete("/contacts/:id", async (c) => {
+  const id = c.req.param("id");
+  await supabaseQuery(c.env, "supplier_contacts", {
+    method: "DELETE",
+    filters: { id },
+  });
+  await invalidateTableCache(c.env, "supplier_contacts");
+  return c.json({ success: true });
+});
+
+// POST /api/suppliers/contacts/:id/portal-access (Admin approve or revoke Trade portal login)
+suppliersRoutes.post("/contacts/:id/portal-access", async (c) => {
+  const id = c.req.param("id");
+  const body = await readJsonBody(c);
+  const action = body.action === "approve" ? "approve" : body.action === "revoke" ? "revoke" : "";
+  const actionBy =
+    typeof body.action_by === "string" && body.action_by.trim()
+      ? body.action_by.trim()
+      : "Admin";
+  if (!action) {
+    return c.json({ error: "action must be 'approve' or 'revoke'." }, 400);
+  }
+  const now = Date.now();
+  const patch: Record<string, unknown> =
+    action === "approve"
+      ? {
+          portal_status: "approved",
+          portal_approved_by: actionBy,
+          portal_approved_at: now,
+          updated_at: now,
+        }
+      : {
+          portal_status: "revoked",
+          updated_at: now,
+        };
+  const updated = await supabaseQuery<SupplierContactRecord>(c.env, "supplier_contacts", {
+    method: "PATCH",
+    filters: { id },
+    body: patch,
+    single: true,
+  });
+  if (!updated) return c.json({ error: "Contact not found." }, 404);
+  await invalidateTableCache(c.env, "supplier_contacts");
+  const { portal_password_hash: _hash, ...safeContact } = updated;
+  return c.json({ contact: safeContact });
 });

@@ -1,8 +1,9 @@
 import type { ComponentType } from "react";
 import {
   IconBuildingStore,
+  IconBuildingWarehouse,
   IconFiles,
-  IconHome,
+  IconLayoutDashboard,
   IconPackage,
   IconSettings,
   IconShoppingCart,
@@ -24,8 +25,8 @@ export interface NavSection {
 export const NAV_SECTIONS: NavSection[] = [
   {
     id: "home",
-    label: "Home",
-    icon: IconHome,
+    label: "Dashboard",
+    icon: IconLayoutDashboard,
     links: [{ label: "Overview", to: "/" }],
   },
   {
@@ -38,6 +39,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { label: "Non-Sales Orders", to: "/orders/non-sales" },
       { label: "B2C Orders", to: "/orders/b2c" },
       { label: "Tiktok Orders", to: "/orders/tiktok" },
+      { label: "Consignment Orders", to: "/orders/consignment" },
     ],
   },
   {
@@ -58,6 +60,18 @@ export const NAV_SECTIONS: NavSection[] = [
     links: [
       { label: "Catalog Products", to: "/trade/catalog-products" },
       { label: "TikTok Products", to: "/goods/tiktok-products" },
+      { label: "Consignment Products", to: "/goods/consignment-products" },
+    ],
+  },
+  {
+    id: "warehouse",
+    label: "Warehouse",
+    icon: IconBuildingWarehouse,
+    links: [
+      { label: "Inventory", to: "/warehouse/inventory" },
+      { label: "Manage Stock", to: "/warehouse/manage-stock" },
+      { label: "Stock Card", to: "/warehouse/stock-card" },
+      { label: "Dispose Record", to: "/warehouse/dispose-record" },
     ],
   },
   {
@@ -75,10 +89,8 @@ export const NAV_SECTIONS: NavSection[] = [
     label: "Documents",
     icon: IconFiles,
     links: [
-      { label: "Company Documents", to: "/documents/company" },
-      { label: "Personal Documents", to: "/documents/personal" },
-      { label: "Buyer Documents", to: "/documents/buyer" },
-      { label: "Supplier Documents", to: "/documents/supplier" },
+      { label: "Documents", to: "/documents" },
+      { label: "Letterhead", to: "/documents/letterhead" },
     ],
   },
   {

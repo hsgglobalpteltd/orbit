@@ -5,6 +5,7 @@ import {
   supabaseQuery,
 } from "../lib/supabase";
 import type { AppEnv } from "./users";
+import { resolveSessionAccount } from "./auth";
 
 export type CatalogProductStatus = "Active" | "Dormant" | "Delist";
 
@@ -50,6 +51,14 @@ export interface CatalogProductRecord {
   handling_flags: string[];
   shelf_life: string;
   storage_condition: string;
+  land_price?: number;
+  price_logs?: Array<{
+    at: number;
+    by: string;
+    old_price: number;
+    new_price: number;
+    note?: string;
+  }>;
   created_at: number;
   updated_at: number;
 }
@@ -374,6 +383,174 @@ catalogProductsRoutes.patch("/:id", async (c) => {
         })
       : Promise.resolve(),
   ]);
+
+  await invalidateTableCache(c.env, "catalog_products");
+  return c.json({ product: updated });
+});
+
+// POST /api/catalog-products/bulk-update (Bulk update from Excel Edit File)
+catalogProductsRoutes.post("/bulk-update", async (c) => {
+  const session = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  const body = await readJsonBody(c);
+  const rawItems = Array.isArray(body.items) ? body.items : [];
+  if (rawItems.length === 0) {
+    return c.json({ error: "No rows provided for update." }, 400);
+  }
+  const actorName =
+    session?.name || (typeof body.updated_by === "string" && body.updated_by.trim()) || "Admin";
+
+  const all =
+    (await supabaseQuery<CatalogProductRecord[]>(c.env, "catalog_products", {
+      limit: 5000,
+    })) || [];
+  const byId = new Map(all.map((p) => [p.id, p]));
+  const bySku = new Map(all.map((p) => [String(p.sku || "").trim().toUpperCase(), p]));
+
+  const toBool = (v: unknown, fallback: boolean) => {
+    if (typeof v === "boolean") return v;
+    const s = String(v ?? "").trim().toLowerCase();
+    if (s === "yes" || s === "true" || s === "1" || s === "y") return true;
+    if (s === "no" || s === "false" || s === "0" || s === "n") return false;
+    return fallback;
+  };
+
+  let updatedCount = 0;
+  let skippedCount = 0;
+  const now = Date.now();
+
+  for (const raw of rawItems) {
+    if (!raw || typeof raw !== "object") {
+      skippedCount++;
+      continue;
+    }
+    const r = raw as Record<string, unknown>;
+    const idVal = String(r.id || "").trim();
+    const skuVal = String(r.sku || "").trim().toUpperCase();
+    const existing = (idVal ? byId.get(idVal) : undefined) || (skuVal ? bySku.get(skuVal) : undefined);
+    if (!existing) {
+      skippedCount++;
+      continue;
+    }
+
+    const patch: Record<string, unknown> = { updated_at: now };
+    if (typeof r.product_name === "string" && r.product_name.trim()) {
+      patch.product_name = r.product_name.trim().toUpperCase();
+    }
+    if (r.brand !== undefined) patch.brand = String(r.brand ?? "").trim();
+    if (r.category !== undefined) patch.category = String(r.category ?? "").trim();
+    if (r.uom !== undefined && String(r.uom).trim()) patch.uom = String(r.uom).trim();
+    if (r.pack_size !== undefined) patch.pack_size = String(r.pack_size ?? "").trim();
+    if (r.single_barcode !== undefined) patch.single_barcode = String(r.single_barcode ?? "").trim();
+    if (r.carton_barcode !== undefined) patch.carton_barcode = String(r.carton_barcode ?? "").trim();
+    if (r.description !== undefined) patch.description = String(r.description ?? "").trim();
+    if (r.image_url !== undefined) patch.image_url = String(r.image_url ?? "").trim();
+    if (r.carton_weight !== undefined) patch.carton_weight = String(r.carton_weight ?? "").trim();
+    if (r.single_weight_g !== undefined) patch.single_weight_g = toNullableNumber(r.single_weight_g);
+    if (r.volume_ml !== undefined) patch.volume_ml = String(r.volume_ml ?? "").trim();
+    if (r.pallet_size !== undefined) patch.pallet_size = toNullableNumber(r.pallet_size);
+    if (r.carton_l_mm !== undefined) patch.carton_l_mm = toNullableNumber(r.carton_l_mm);
+    if (r.carton_w_mm !== undefined) patch.carton_w_mm = toNullableNumber(r.carton_w_mm);
+    if (r.carton_h_mm !== undefined) patch.carton_h_mm = toNullableNumber(r.carton_h_mm);
+    if (r.ea_facing_mm !== undefined) patch.ea_facing_mm = toNullableNumber(r.ea_facing_mm);
+    if (r.ea_depth_mm !== undefined) patch.ea_depth_mm = toNullableNumber(r.ea_depth_mm);
+    if (r.ea_height_mm !== undefined) patch.ea_height_mm = toNullableNumber(r.ea_height_mm);
+    if (r.ea_unit_type !== undefined) patch.ea_unit_type = String(r.ea_unit_type ?? "").trim();
+    if (r.packaging_material !== undefined) {
+      patch.packaging_material = String(r.packaging_material ?? "").trim();
+    }
+    if (r.shelf_life !== undefined) patch.shelf_life = String(r.shelf_life ?? "").trim();
+    if (r.storage_condition !== undefined) {
+      patch.storage_condition = String(r.storage_condition ?? "").trim();
+    }
+    if (typeof r.status === "string" && VALID_STATUSES.includes(r.status.trim() as CatalogProductStatus)) {
+      patch.status = r.status.trim();
+    }
+    if (r.is_salable !== undefined) patch.is_salable = toBool(r.is_salable, existing.is_salable !== false);
+    if (r.sell_b2b !== undefined) patch.sell_b2b = toBool(r.sell_b2b, existing.sell_b2b !== false);
+    if (r.sell_b2c !== undefined) patch.sell_b2c = toBool(r.sell_b2c, existing.sell_b2c !== false);
+    if (r.sell_tiktok !== undefined) patch.sell_tiktok = toBool(r.sell_tiktok, existing.sell_tiktok === true);
+    if (r.sell_shopee !== undefined) patch.sell_shopee = toBool(r.sell_shopee, existing.sell_shopee === true);
+
+    if (r.land_price !== undefined && r.land_price !== "") {
+      const nextPrice = Number(r.land_price);
+      if (Number.isFinite(nextPrice) && nextPrice >= 0) {
+        const oldPrice = Math.round((Number(existing.land_price) || 0) * 100) / 100;
+        const roundedNext = Math.round(nextPrice * 100) / 100;
+        patch.land_price = roundedNext;
+        if (roundedNext !== oldPrice) {
+          const prevLogs = Array.isArray(existing.price_logs) ? existing.price_logs : [];
+          patch.price_logs = [
+            ...prevLogs,
+            {
+              at: now,
+              by: actorName,
+              old_price: oldPrice,
+              new_price: roundedNext,
+              note: "Bulk Excel Upload",
+            },
+          ];
+        }
+      }
+    }
+
+    await supabaseQuery(c.env, "catalog_products", {
+      method: "PATCH",
+      filters: { id: existing.id },
+      body: patch,
+    });
+    updatedCount++;
+  }
+
+  await invalidateTableCache(c.env, "catalog_products");
+  return c.json({ ok: true, updated_count: updatedCount, skipped_count: skippedCount });
+});
+
+// POST /api/catalog-products/:id/land-price (Update Land Price + append JSON audit log)
+catalogProductsRoutes.post("/:id/land-price", async (c) => {
+  const id = c.req.param("id");
+  const session = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  const body = await readJsonBody(c);
+  const actorName =
+    session?.name || (typeof body.updated_by === "string" && body.updated_by.trim()) || "Admin";
+
+  const existing = await supabaseQuery<CatalogProductRecord>(c.env, "catalog_products", {
+    filters: { id },
+    single: true,
+  });
+  if (!existing) {
+    return c.json({ error: "Catalog product not found." }, 404);
+  }
+
+  const rawPrice = Number(body.land_price);
+  if (!Number.isFinite(rawPrice) || rawPrice < 0) {
+    return c.json({ error: "Valid non-negative land_price is required." }, 400);
+  }
+
+  const oldPrice = Math.round((Number(existing.land_price) || 0) * 100) / 100;
+  const newPrice = Math.round(rawPrice * 100) / 100;
+  const note = typeof body.note === "string" ? body.note.trim() : "";
+  const prevLogs = Array.isArray(existing.price_logs) ? existing.price_logs : [];
+  const nextLogs = [
+    ...prevLogs,
+    {
+      at: Date.now(),
+      by: actorName,
+      old_price: oldPrice,
+      new_price: newPrice,
+      ...(note ? { note } : {}),
+    },
+  ];
+
+  const updated = await supabaseQuery<CatalogProductRecord>(c.env, "catalog_products", {
+    method: "PATCH",
+    filters: { id },
+    body: {
+      land_price: newPrice,
+      price_logs: nextLogs,
+      updated_at: Date.now(),
+    },
+    single: true,
+  });
 
   await invalidateTableCache(c.env, "catalog_products");
   return c.json({ product: updated });

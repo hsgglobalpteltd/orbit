@@ -5,6 +5,7 @@ import type { OrderLineItem, OrderRecord } from "./orders";
 import type { ReturnOrderRecord } from "./return-orders";
 import type { OrderNonSalesRecord } from "./orders-non-sales";
 import { getZoneFromPostcode, uploadPickerProofToR2 } from "./picker";
+import { applyGdnStockOut } from "../lib/warehouse-ledger";
 
 export const driverRoutes = new Hono<AppEnv>();
 
@@ -237,9 +238,10 @@ driverRoutes.get("/orders", async (c) => {
   const markByDoc = new Map<string, string>();
   activeAll.forEach((item, i) => markByDoc.set(item.key, indexToAlphaMark(i)));
 
-  const pendingRaw = eligible.filter(
-    (o) => (o.fulfillment_status || "Ready to Pick") === "Ready to Delivery"
-  );
+  const pendingRaw = eligible.filter((o) => {
+    const st = o.fulfillment_status || "Ready to Pick";
+    return st === "Ready to Delivery" || st === "Ready to Pick" || st === "Picking";
+  });
   const inProgressRaw = eligible.filter((o) => {
     const st = o.fulfillment_status || "Ready to Pick";
     return st === "Loaded" || st === "Out for Delivery";
@@ -298,7 +300,10 @@ driverRoutes.get("/orders", async (c) => {
   });
 
   const nsPending = nonSalesList
-    .filter((r) => r.status === "Ready to Delivery")
+    .filter((r) => {
+      const st = r.status || "Ready to Pick";
+      return st === "Ready to Delivery" || st === "Ready to Pick" || st === "Picking";
+    })
     .map((r) => enrichNonSales(r, markByDoc.get(r.do_number)));
   const nsInProgress = nonSalesList
     .filter((r) => r.status === "Loaded" || r.status === "Out for Delivery")
@@ -698,6 +703,19 @@ driverRoutes.post("/orders/:docNumber/deliver", async (c) => {
     },
     single: true,
   });
+
+  if (!existing.ref_document?.gdn_number && nextRefDocument.gdn_number) {
+    await applyGdnStockOut(c.env, {
+      channel: existing.channel || "B2B",
+      docNumber,
+      gdnNo: nextRefDocument.gdn_number,
+      hadDo: Boolean(existing.ref_document?.do_number),
+      doItems: existing.order_items?.do_items || [],
+      gdnItems: nextGdnItems,
+      actionBy,
+      transactedAt: now,
+    }).catch((err) => console.error("Warehouse Driver GDN out hook failed:", err));
+  }
 
   await syncDriverLogOnCompletion(
     c.env,

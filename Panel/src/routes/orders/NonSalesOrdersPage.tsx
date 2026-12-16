@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { TablePaginationFooter } from "@/components/TablePaginationFooter";
+import { TablePaginationFooter } from "../../../../shared/components/DataTable";
+import { PdfModule } from "../../../../shared/components/PdfModule";
 import {
   IconBan,
   IconChevronDown,
@@ -52,7 +53,7 @@ import {
   formatDateDMY,
   generateNonSalesPdfBlobUrl,
   syncNonSalesDoSnapshot,
-} from "@/lib/b2bPdf";
+} from "../../../../shared/lib/pdfGenerator";
 import { getStoredUser } from "@/lib/session";
 
 type NonSalesTab = "Pending" | "In Progress" | "Complete" | "Cancelled" | "All";
@@ -2028,58 +2029,30 @@ export function NonSalesOrdersPage() {
         )}
       </Modal>
 
-      {/* PDF Blob Viewer Modal (identical to B2B Orders modal) */}
-      <Modal
+      {/* PDF Blob Viewer Modal */}
+      <PdfModule
         opened={Boolean(viewer)}
         onClose={closeViewer}
-        size="xl"
-        centered
-        padding={0}
-        title={
-          viewer ? (
-            <Tabs
-              value={viewer.docType}
-              onChange={(val) => {
-                if (val && val !== viewer.docType) {
-                  void handleOpenPdf(viewer.row, val as "DO" | "GDN" | "SOV");
-                }
-              }}
-            >
-              <Tabs.List style={{ borderBottom: "none" }}>
-                <Tabs.Tab value="DO">Delivery Order</Tabs.Tab>
-                {viewer.row.status === "Delivered" && (
-                  <Tabs.Tab value="GDN">Goods Delivery Note</Tabs.Tab>
-                )}
-                {Boolean(viewer.row.sov_number?.trim()) && (
-                  <Tabs.Tab value="SOV">Stock Out Voucher</Tabs.Tab>
-                )}
-              </Tabs.List>
-            </Tabs>
-          ) : null
+        blobUrl={viewer?.blobUrl}
+        iframeTitle={viewer ? `${viewer.row.do_number} ${viewer.docType}` : "Document Preview"}
+        tabs={
+          viewer
+            ? [
+                { value: "DO", label: "Delivery Order" },
+                ...(viewer.row.status === "Delivered"
+                  ? [{ value: "GDN", label: "Goods Delivery Note" }]
+                  : []),
+                ...(viewer.row.sov_number?.trim()
+                  ? [{ value: "SOV", label: "Stock Out Voucher" }]
+                  : []),
+              ]
+            : undefined
         }
-        styles={{
-          content: { overflow: "hidden" },
-          header: {
-            borderBottom: "1px solid var(--mantine-color-default-border)",
-            padding: "8px 16px 0 16px",
-          },
-          body: {
-            padding: 0,
-            height: "80vh",
-            overflow: "hidden",
-          },
+        activeTab={viewer?.docType}
+        onTabChange={(val) => {
+          if (viewer) void handleOpenPdf(viewer.row, val as "DO" | "GDN" | "SOV");
         }}
-      >
-        {viewer && (
-          <Box w="100%" h="100%" style={{ overflow: "hidden" }}>
-            <iframe
-              src={viewer.blobUrl}
-              title={`${viewer.row.do_number} ${viewer.docType}`}
-              style={{ width: "100%", height: "100%", border: 0, display: "block" }}
-            />
-          </Box>
-        )}
-      </Modal>
+      />
       </Stack>
     </Paper>
   );

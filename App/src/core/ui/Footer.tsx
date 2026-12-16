@@ -1,7 +1,8 @@
 import React from 'react';
-import { LogOut } from 'lucide-react';
+import { IconLogout } from '@tabler/icons-react';
+import { Box, Button, Group, Image, Text } from '@mantine/core';
 import { useAuth } from '../context/AuthContext';
-import { useOrbitAppVersions } from '../../../../shared/useAppVersions';
+import { useOrbitAppVersions } from '../../../../shared/lib/useAppVersions';
 
 interface FooterProps {
   showWelcome?: boolean;
@@ -13,7 +14,6 @@ interface FooterProps {
 export const Footer: React.FC<FooterProps> = ({
   showWelcome = true,
   showLogout = true,
-  compact = false,
   variant = 'light',
 }) => {
   const { currentUser, logout } = useAuth();
@@ -21,54 +21,61 @@ export const Footer: React.FC<FooterProps> = ({
   const isDark = variant === 'dark';
 
   return (
-    <footer
-      className={
-        isDark
-          ? 'pt-2 pb-[max(48px,calc(32px+env(safe-area-inset-bottom,0px)))] px-4 text-center mt-auto shrink-0'
-          : `${compact ? 'pt-2' : 'pt-4'} pb-[max(48px,calc(32px+env(safe-area-inset-bottom,0px)))] bg-[#F8FAFC] px-4 text-center mt-auto shrink-0`
-      }
+    <Box
+      component="footer"
+      mt="auto"
+      px="md"
+      pt={12}
+      bg={isDark ? undefined : '#F8FAFC'}
+      ta="center"
+      style={{
+        flexShrink: 0,
+        paddingBottom: 'max(48px, calc(32px + env(safe-area-inset-bottom, 0px)))',
+      }}
     >
       {showWelcome && currentUser && (
-        <div className="text-[11.5px] font-medium text-slate-500 mb-2 tracking-wide">
-          Welcome, <span className="font-bold text-slate-800">{currentUser.name || 'User'}</span>
-        </div>
+        <Text size="11.5px" fw={500} c="dimmed" mb="xs">
+          Welcome,{' '}
+          <Text span fw={700} c="dark">
+            {currentUser.name || 'User'}
+          </Text>
+        </Text>
       )}
 
       {showLogout && currentUser && (
-        <button
+        <Button
+          variant="default"
+          size="compact-xs"
+          c="red.6"
+          leftSection={<IconLogout size={14} stroke={2} />}
           onClick={logout}
-          className="inline-flex items-center justify-center gap-1.5 py-1.5 px-3.5 rounded-lg border border-slate-200 bg-white text-red-500 text-[11px] font-bold cursor-pointer mb-3 shadow-xs active:bg-red-50 active:border-red-200 active:scale-95 transition-all"
+          mb="sm"
         >
-          <LogOut className="w-3.5 h-3.5 stroke-[2.5]" />
-          <span>Logout</span>
-        </button>
+          Logout
+        </Button>
       )}
 
-      <div className="w-full flex items-center justify-center gap-2.5 text-left">
-        <img
+      <Group w="100%" justify="center" align="center" gap="xs" wrap="nowrap">
+        <Image
           src="/orbit-footer-logo.png"
           alt="Orbit"
-          className={`h-[28px] w-auto object-contain shrink-0 ${
-            isDark ? 'invert' : ''
-          }`}
+          w={28}
+          h={28}
+          fit="contain"
+          style={{
+            flexShrink: 0,
+            filter: isDark ? 'invert(1)' : undefined,
+          }}
         />
-        <div className="leading-[1.3]">
-          <div
-            className={`text-[11px] font-semibold ${
-              isDark ? 'text-white/90' : 'text-slate-800'
-            }`}
-          >
+        <Box ta="left" lh={1.3}>
+          <Text size="11px" fw={600} c={isDark ? 'rgba(255,255,255,0.9)' : 'dark'} lh={1.3}>
             HSG Global Pte Ltd
-          </div>
-          <div
-            className={`text-[10px] ${
-              isDark ? 'text-white/60' : 'text-slate-500'
-            }`}
-          >
+          </Text>
+          <Text size="10px" c={isDark ? 'rgba(255,255,255,0.6)' : 'dimmed'} lh={1.3}>
             {appVersions.oa_version}
-          </div>
-        </div>
-      </div>
-    </footer>
+          </Text>
+        </Box>
+      </Group>
+    </Box>
   );
 };

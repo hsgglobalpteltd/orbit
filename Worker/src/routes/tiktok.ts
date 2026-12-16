@@ -167,10 +167,11 @@ tiktokRoutes.get("/orders", async (c) => {
   const limit = Math.min(300, Math.max(10, Number(c.req.query("limit") || 50) || 50));
 
   const now = Date.now();
+  const THIRTY_ONE_DAYS_MS = 31 * 24 * 60 * 60 * 1000;
   const THREE_MONTHS_MS = 92 * 24 * 60 * 60 * 1000;
 
   let rangeEnd = Number(c.req.query("range_end") || 0) || now;
-  let rangeStart = Number(c.req.query("range_start") || 0) || rangeEnd - THREE_MONTHS_MS;
+  let rangeStart = Number(c.req.query("range_start") || 0) || rangeEnd - THIRTY_ONE_DAYS_MS;
   if (rangeEnd - rangeStart > THREE_MONTHS_MS) {
     rangeStart = rangeEnd - THREE_MONTHS_MS;
   }
@@ -194,7 +195,7 @@ tiktokRoutes.get("/orders", async (c) => {
           (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
             select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
             order: "create_time.desc",
-            limit: 1500,
+            limit: 500,
           })) || []
       );
 
@@ -560,6 +561,55 @@ async function ensureValidAccessToken(
 
 const IB_SUPABASE_URL = "https://vchycfmqbidakugpslup.supabase.co";
 
+async function pushPackToIb(
+  env: AppEnv["Bindings"],
+  orderId: string,
+  nextPack: Record<string, unknown>,
+  logs: Array<Record<string, unknown>>,
+  now: number
+): Promise<boolean> {
+  const ibKey = env.IB_SUPABASE_KEY || "";
+  if (!ibKey) return false;
+  try {
+    const getUrl = `${IB_SUPABASE_URL}/rest/v1/tiktok_orders?select=id,pack_data&id=eq.${encodeURIComponent(orderId)}&limit=1`;
+    const getRes = await fetch(getUrl, {
+      headers: {
+        apikey: ibKey,
+        Authorization: `Bearer ${ibKey}`,
+      },
+    });
+    if (!getRes.ok) return false;
+    const rows = (await getRes.json().catch(() => [])) as Array<{ id: string; pack_data?: string }>;
+    if (!rows || rows.length === 0) return false;
+
+    const ibPrevPack = safeParseJson<Record<string, unknown>>(rows[0].pack_data, {});
+    const mergedForIb: Record<string, unknown> = {
+      ...nextPack,
+      ...(ibPrevPack.sku_overrides ? { sku_overrides: ibPrevPack.sku_overrides } : {}),
+    };
+
+    const patchUrl = `${IB_SUPABASE_URL}/rest/v1/tiktok_orders?id=eq.${encodeURIComponent(orderId)}`;
+    const patchRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: {
+        apikey: ibKey,
+        Authorization: `Bearer ${ibKey}`,
+        "Content-Type": "application/json",
+        Prefer: "return=minimal",
+      },
+      body: JSON.stringify({
+        pack_data: JSON.stringify(mergedForIb),
+        logs: JSON.stringify(logs),
+        updated_at: now,
+      }),
+    });
+    return patchRes.ok;
+  } catch (err) {
+    console.warn("pushPackToIb failed:", err);
+    return false;
+  }
+}
+
 export async function syncTiktokFromIb(
   env: AppEnv["Bindings"],
   shopFilter = "all",
@@ -627,17 +677,32 @@ export async function syncTiktokFromIb(
       const ibRaw = safeParseJson<Record<string, unknown>>(ibRow.raw_data, {});
       const ibPack = safeParseJson<Record<string, unknown>>(ibRow.pack_data, {});
 
+      const prevLogs = prev ? safeParseJson<Array<Record<string, unknown>>>(prev.logs, []) : [];
+      const orbPackTs = Math.max(
+        Number(prevPack.packed_at || 0),
+        Number(prevPack.before_pack_at || 0),
+        Number(prevPack.last_repack_at || 0)
+      );
+      const ibPackTs = Math.max(
+        Number(ibPack.packed_at || 0),
+        Number(ibPack.before_pack_at || 0),
+        Number(ibPack.last_repack_at || 0)
+      );
+      const orbitIsNewer = orbPackTs > ibPackTs;
+      const winningPack = orbitIsNewer ? prevPack : ibPack;
       const mergedPack = {
-        ...ibPack,
-        ...prevPack,
+        ...(orbitIsNewer ? ibPack : prevPack),
+        ...winningPack,
         sku_overrides: prevPack.sku_overrides || ibPack.sku_overrides || undefined,
-        status: String(ibPack.status || ibRaw.system_status || prevPack.status || "Unpacked"),
-        packed_by: String(ibPack.packed_by || prevPack.packed_by || ""),
-        packed_at: Number(ibPack.packed_at || prevPack.packed_at || 0),
-        proof_photo: String(ibPack.proof_photo || prevPack.proof_photo || ""),
-        before_pack_photo: String(
-          ibPack.before_pack_photo || prevPack.before_pack_photo || ""
+        status: String(
+          winningPack.status ||
+            (orbitIsNewer ? prevPack.status : ibRaw.system_status) ||
+            "Unpacked"
         ),
+        packed_by: String(winningPack.packed_by || ""),
+        packed_at: Number(winningPack.packed_at || 0),
+        proof_photo: String(winningPack.proof_photo || ""),
+        before_pack_photo: String(winningPack.before_pack_photo || ""),
       };
 
       const nextRaw: Record<string, unknown> = {
@@ -660,12 +725,22 @@ export async function syncTiktokFromIb(
           body: {
             raw_data: JSON.stringify(nextRaw),
             pack_data: JSON.stringify(mergedPack),
+            ...(ibPackTs > orbPackTs && ibRow.logs
+              ? { logs: ibRow.logs }
+              : prevLogs.length > 0
+                ? {}
+                : ibRow.logs
+                  ? { logs: ibRow.logs }
+                  : {}),
             is_printed: Boolean(ibRow.is_printed ?? prev.is_printed),
             create_time: createTimeMs,
             updated_at: now,
           },
         });
         updatedCount++;
+        if (orbitIsNewer) {
+          await pushPackToIb(env, oid, mergedPack, prevLogs, now);
+        }
       } else {
         await supabaseQuery(env, "tiktok_orders", {
           method: "POST",
@@ -983,7 +1058,7 @@ tiktokRoutes.post("/orders/:id/edit-seller-sku", async (c) => {
       (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
         select: "id,raw_data,pack_data,logs",
         order: "create_time.desc",
-        limit: 1500,
+        limit: 500,
       })) || [];
 
     for (const row of recentRows) {
@@ -1084,7 +1159,7 @@ tiktokRoutes.get("/sku-mappings", async (c) => {
         (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
           select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
           order: "create_time.desc",
-          limit: 1500,
+          limit: 500,
         })) || []
     ),
   ]);
@@ -1220,7 +1295,7 @@ tiktokRoutes.get("/summary", async (c) => {
         (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
           select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
           order: "create_time.desc",
-          limit: 1500,
+          limit: 500,
         })) || []
     ),
     cachedTableMirror<TiktokSkuMappingRow[]>(
@@ -1389,7 +1464,7 @@ tiktokRoutes.post("/pack", async (c) => {
       (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
         select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
         order: "create_time.desc",
-        limit: 1500,
+        limit: 500,
       })) || []
   );
 
@@ -1418,6 +1493,29 @@ tiktokRoutes.post("/pack", async (c) => {
       {
         error: "ORDER_CANCELLED",
         message: "ORDER CANCELLED — DO NOT PACK!",
+        order: ord,
+      },
+      409
+    );
+  }
+  if (ord.tab === "awaiting_collection") {
+    return c.json(
+      {
+        error: "ALREADY_PACKED",
+        message: `Order already packed by ${ord.packed_by || "Staff"}. Go to Packed List → RePack if needed.`,
+        packed_by: ord.packed_by || "Staff",
+        packed_at: ord.packed_at || null,
+        order: ord,
+      },
+      409
+    );
+  }
+  if (ord.tab === "in_transit" || ord.tab === "complete") {
+    return c.json(
+      {
+        error: "ALREADY_IN_TRANSIT",
+        message: "Order already in transit / collected — cannot pack!",
+        status: ord.tab,
         order: ord,
       },
       409
@@ -1469,23 +1567,135 @@ tiktokRoutes.post("/pack", async (c) => {
     ...(photoUrl ? { photoUrl } : {}),
   });
 
-  const updated = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
-    method: "PATCH",
-    filters: { id: ord.id },
-    body: {
-      pack_data: JSON.stringify(nextPack),
-      logs: JSON.stringify(logs),
-      updated_at: now,
-    },
-    single: true,
-  });
+  const [updated, ibSynced] = await Promise.all([
+    supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+      method: "PATCH",
+      filters: { id: ord.id },
+      body: {
+        pack_data: JSON.stringify(nextPack),
+        logs: JSON.stringify(logs),
+        updated_at: now,
+      },
+      single: true,
+    }),
+    pushPackToIb(c.env, ord.id, nextPack, logs, now),
+  ]);
 
   await invalidateTableCache(c.env, "tiktok_orders_recent");
 
   return c.json({
     ok: true,
     stage,
+    ib_synced: ibSynced,
     photo_url: photoUrl,
+    order: updated ? normalizeOrder(updated) : ord,
+  });
+});
+
+// POST /api/tiktok/repack
+// Resets a packed (awaiting_collection) order back to Pending Pack with an audit reason
+tiktokRoutes.post("/repack", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const code = String(body.tracking_or_order_id || "").trim();
+  const operator = String(body.operator || "Staff").trim() || "Staff";
+  const reason = String(body.reason || "").trim();
+
+  if (!code) {
+    return c.json({ error: "Tracking number or Order ID is required." }, 400);
+  }
+  if (!reason) {
+    return c.json({ error: "RePack reason is required." }, 400);
+  }
+
+  const recentRows = await cachedTableMirror<TiktokOrderRow[]>(
+    c.env,
+    "tiktok_orders_recent",
+    async () =>
+      (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
+        select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
+        order: "create_time.desc",
+        limit: 500,
+      })) || []
+  );
+
+  const upperCode = code.toUpperCase();
+  let matchedRow = recentRows.find((r) => {
+    if (r.id.toUpperCase() === upperCode) return true;
+    const raw = safeParseJson<Record<string, unknown>>(r.raw_data, {});
+    return String(raw.tracking_number || "").trim().toUpperCase() === upperCode;
+  });
+
+  if (!matchedRow) {
+    matchedRow =
+      (await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+        filters: { id: code },
+        single: true,
+      })) || undefined;
+  }
+
+  if (!matchedRow) {
+    return c.json({ error: "Order / Tracking number not found in Orbit." }, 404);
+  }
+
+  const ord = normalizeOrder(matchedRow);
+  if (ord.tab === "cancel") {
+    return c.json(
+      { error: "ORDER_CANCELLED", message: "Order is cancelled — cannot repack." },
+      409
+    );
+  }
+  if (ord.tab === "in_transit" || ord.tab === "complete") {
+    return c.json(
+      {
+        error: "ALREADY_IN_TRANSIT",
+        message: "Order already in transit / collected — cannot repack.",
+      },
+      409
+    );
+  }
+
+  const now = Date.now();
+  const prevPack = safeParseJson<Record<string, unknown>>(matchedRow.pack_data, {});
+  const nextPack: Record<string, unknown> = {
+    ...(prevPack.sku_overrides ? { sku_overrides: prevPack.sku_overrides } : {}),
+    status: "Unpacked",
+    packed_by: "",
+    packed_at: 0,
+    proof_photo: "",
+    before_pack_photo: "",
+    repack_count: Number(prevPack.repack_count || 0) + 1,
+    last_repack_by: operator,
+    last_repack_at: now,
+    last_repack_reason: reason,
+  };
+
+  const logs = safeParseJson<Array<Record<string, unknown>>>(matchedRow.logs, []);
+  logs.push({
+    action: "RePack Reset",
+    actionBy: operator,
+    remark: reason,
+    timestamp: now,
+  });
+
+  const [updated, ibSynced] = await Promise.all([
+    supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+      method: "PATCH",
+      filters: { id: ord.id },
+      body: {
+        pack_data: JSON.stringify(nextPack),
+        logs: JSON.stringify(logs),
+        updated_at: now,
+      },
+      single: true,
+    }),
+    pushPackToIb(c.env, ord.id, nextPack, logs, now),
+  ]);
+
+  await invalidateTableCache(c.env, "tiktok_orders_recent");
+
+  return c.json({
+    ok: true,
+    ib_synced: ibSynced,
     order: updated ? normalizeOrder(updated) : ord,
   });
 });

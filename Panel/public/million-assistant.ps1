@@ -128,7 +128,9 @@ $script:invXmlPath   = "\\172.16.10.201\million\Account\HSG_Global\rptsinv1_gst.
 # --- Storage Paths ---
 $script:docsRoot      = [Environment]::GetFolderPath("MyDocuments")
 if ([string]::IsNullOrWhiteSpace($script:docsRoot)) { $script:docsRoot = $env:USERPROFILE }
-if ([string]::IsNullOrWhiteSpace($script:docsRoot)) { $script:docsRoot = $PSScriptRoot }
+if ([string]::IsNullOrWhiteSpace($script:docsRoot)) {
+    $script:docsRoot = if ($env:MILLION_ASSISTANT_HOME) { $env:MILLION_ASSISTANT_HOME } else { $PSScriptRoot }
+}
 $script:baseDir       = Join-Path $script:docsRoot "MillionAssistant"
 $script:seqDir        = Join-Path $script:baseDir "Sequences"
 $script:settingsPath  = Join-Path $script:baseDir "settings.json"
@@ -726,6 +728,11 @@ $form.Text = "Million Assistant"
 $form.Size = New-Object System.Drawing.Size(960, 740)
 $form.MinimumSize = New-Object System.Drawing.Size(860, 640)
 $form.StartPosition = "CenterScreen"
+if ($env:MILLION_ASSISTANT_EXE -and (Test-Path $env:MILLION_ASSISTANT_EXE)) {
+    try {
+        $form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($env:MILLION_ASSISTANT_EXE)
+    } catch {}
+}
 $form.BackColor = $cBg
 $form.ForeColor = $cText
 $form.Font = $fReg

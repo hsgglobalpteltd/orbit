@@ -4,6 +4,7 @@ import { cachedTableMirror, cachedWorkerValue, invalidateKvKeys, supabaseQuery }
 import type { AppEnv } from "./users";
 import type { OrderLineItem, OrderRecord } from "./orders";
 import type { OrderNonSalesRecord } from "./orders-non-sales";
+import { applyGdnStockOut } from "../lib/warehouse-ledger";
 
 export const pickerRoutes = new Hono<AppEnv>();
 
@@ -954,6 +955,19 @@ pickerRoutes.post("/orders/:docNumber/handover", async (c) => {
     },
     single: true,
   });
+
+  if (!existing.ref_document?.gdn_number && nextRefDocument.gdn_number) {
+    await applyGdnStockOut(c.env, {
+      channel: existing.channel || "B2B",
+      docNumber,
+      gdnNo: nextRefDocument.gdn_number,
+      hadDo: Boolean(existing.ref_document?.do_number),
+      doItems: existing.order_items?.do_items || [],
+      gdnItems: nextGdnItems,
+      actionBy,
+      transactedAt: now,
+    }).catch((err) => console.error("Warehouse Picker GDN out hook failed:", err));
+  }
 
   return c.json({ order: updated, photo_url: photoUrl });
 });

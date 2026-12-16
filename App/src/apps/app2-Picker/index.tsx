@@ -1496,13 +1496,30 @@ export const App2Picker: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 navigate({ view: 'pending' });
               }
             }}
-            className={`inline-flex items-center ${
-              data.pending.length > 0 ? 'cursor-pointer active:opacity-75' : 'cursor-default'
-            }`}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              cursor: data.pending.length > 0 ? 'pointer' : 'default',
+            }}
           >
             <span>Orbit Picker App</span>
             {data.pending.length > 0 && (
-              <span className="ml-1.5 inline-flex items-center justify-center w-4 h-4 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none">
+              <span
+                style={{
+                  marginLeft: 6,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  width: 16,
+                  height: 16,
+                  borderRadius: '50%',
+                  backgroundColor: '#DC2626',
+                  color: '#FFFFFF',
+                  fontSize: 10,
+                  fontWeight: 700,
+                  lineHeight: 1,
+                }}
+              >
                 {data.pending.length}
               </span>
             )}
