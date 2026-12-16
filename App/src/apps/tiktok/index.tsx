@@ -107,6 +107,61 @@ function playBeep(ok: boolean) {
   }
 }
 
+async function decodeBarcodeFromSource(
+  source: HTMLCanvasElement | HTMLVideoElement,
+  fallbackDataUrl?: string
+): Promise<string> {
+  try {
+    const Detector = (
+      window as unknown as {
+        BarcodeDetector?: new (opts?: { formats?: string[] }) => {
+          detect: (src: HTMLCanvasElement | HTMLVideoElement) => Promise<Array<{ rawValue?: string }>>;
+        };
+      }
+    ).BarcodeDetector;
+    if (Detector) {
+      const detector = new Detector({
+        formats: ['code_128', 'code_39', 'ean_13', 'upc_a', 'qr_code', 'itf', 'codabar'],
+      });
+      const codes = await detector.detect(source);
+      const found = codes.find((c) => c.rawValue)?.rawValue?.trim() || '';
+      if (found) return found;
+    }
+
+    let dataUrl = fallbackDataUrl || '';
+    if (!dataUrl && source instanceof HTMLVideoElement) {
+      const c = document.createElement('canvas');
+      c.width = source.videoWidth || 640;
+      c.height = source.videoHeight || 480;
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(source, 0, 0, c.width, c.height);
+        dataUrl = c.toDataURL('image/jpeg', 0.8);
+      }
+    }
+    if (!dataUrl) return '';
+
+    return await new Promise<string>((resolve) => {
+      Quagga.decodeSingle(
+        {
+          src: dataUrl,
+          numOfWorkers: 0,
+          inputStream: { size: 800 },
+          decoder: {
+            readers: ['code_128_reader', 'code_39_reader', 'ean_reader', 'upc_reader'],
+          },
+          locate: true,
+        },
+        (result) => {
+          resolve(result?.codeResult?.code?.trim() || '');
+        }
+      );
+    });
+  } catch {
+    return '';
+  }
+}
+
 const REPACK_QUICK_REASONS = [
   'Wrong Pack',
   'Damaged Item',
@@ -438,7 +493,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     [currentUser?.name, loadSummary, showToast]
   );
 
-  const snapFromLiveVideo = () => {
+  const snapFromLiveVideo = async () => {
     const video = videoRef.current;
     if (!video || !video.videoWidth || !video.videoHeight) {
       setStatusBanner({ type: 'error', text: 'Camera not ready yet.' });
@@ -463,6 +518,12 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     setSnappedPhoto(dataUrl);
     setManualCode('');
     setStatusBanner(null);
+
+    const detected = await decodeBarcodeFromSource(canvas, dataUrl);
+    if (detected) {
+      await handleScannedCode(detected);
+      return;
+    }
     setCameraStep('scan');
   };
 
@@ -623,21 +684,6 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     let stopped = false;
     let timerId: number | null = null;
 
-    const Detector = (
-      window as unknown as {
-        BarcodeDetector?: new (opts?: { formats?: string[] }) => {
-          detect: (source: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>>;
-        };
-      }
-    ).BarcodeDetector;
-    const nativeDetector = Detector
-      ? new Detector({
-          formats: ['code_128', 'code_39', 'ean_13', 'upc_a', 'qr_code', 'itf', 'codabar'],
-        })
-      : null;
-
-    const scanCanvas = document.createElement('canvas');
-
     const scanOnce = async () => {
       if (stopped) return;
       const video = videoRef.current;
@@ -646,41 +692,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         return;
       }
 
-      let foundCode = '';
-      try {
-        if (nativeDetector) {
-          const codes = await nativeDetector.detect(video);
-          foundCode = codes.find((c) => c.rawValue)?.rawValue?.trim() || '';
-        }
-
-        if (!foundCode) {
-          scanCanvas.width = video.videoWidth || 640;
-          scanCanvas.height = video.videoHeight || 480;
-          const ctx = scanCanvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, scanCanvas.width, scanCanvas.height);
-            const dataURL = scanCanvas.toDataURL('image/jpeg', 0.8);
-            foundCode = await new Promise<string>((resolve) => {
-              Quagga.decodeSingle(
-                {
-                  src: dataURL,
-                  numOfWorkers: 0,
-                  inputStream: { size: 800 },
-                  decoder: {
-                    readers: ['code_128_reader', 'code_39_reader', 'ean_reader', 'upc_reader'],
-                  },
-                  locate: true,
-                },
-                (result) => {
-                  resolve(result?.codeResult?.code?.trim() || '');
-                }
-              );
-            });
-          }
-        }
-      } catch {
-        // Ignore transient decode frame errors
-      }
+      const foundCode = await decodeBarcodeFromSource(video);
 
       if (foundCode && !stopped) {
         scanLockRef.current = true;
@@ -1815,7 +1827,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     color="green"
                     leftSection={<IconCamera size={24} />}
                     loading={submitting}
-                    onClick={snapFromLiveVideo}
+                    onClick={() => void snapFromLiveVideo()}
                   >
                     Snap Photo
                   </Button>

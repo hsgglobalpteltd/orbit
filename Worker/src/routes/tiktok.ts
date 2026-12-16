@@ -573,7 +573,7 @@ async function pushPackToIb(
   const ibKey = env.IB_SUPABASE_KEY || "";
   if (!ibKey) return false;
   try {
-    const getUrl = `${IB_SUPABASE_URL}/rest/v1/tiktok_orders?select=id,pack_data&id=eq.${encodeURIComponent(orderId)}&limit=1`;
+    const getUrl = `${IB_SUPABASE_URL}/rest/v1/tiktok_orders?select=id,raw_data,pack_data&id=eq.${encodeURIComponent(orderId)}&limit=1`;
     const getRes = await fetch(getUrl, {
       headers: {
         apikey: ibKey,
@@ -581,7 +581,11 @@ async function pushPackToIb(
       },
     });
     if (!getRes.ok) return false;
-    const rows = (await getRes.json().catch(() => [])) as Array<{ id: string; pack_data?: string }>;
+    const rows = (await getRes.json().catch(() => [])) as Array<{
+      id: string;
+      raw_data?: string;
+      pack_data?: string;
+    }>;
     if (!rows || rows.length === 0) return false;
 
     const ibPrevPack = safeParseJson<Record<string, unknown>>(rows[0].pack_data, {});
@@ -589,6 +593,20 @@ async function pushPackToIb(
       ...nextPack,
       ...(ibPrevPack.sku_overrides ? { sku_overrides: ibPrevPack.sku_overrides } : {}),
     };
+
+    const nextStatus = String(nextPack.status || "");
+    const patchBody: Record<string, unknown> = {
+      pack_data: JSON.stringify(mergedForIb),
+      logs: JSON.stringify(logs),
+      updated_at: now,
+    };
+    if (nextStatus === "Packed" || nextStatus === "Unpacked") {
+      const ibPrevRaw = safeParseJson<Record<string, unknown>>(rows[0].raw_data, {});
+      patchBody.raw_data = JSON.stringify({
+        ...ibPrevRaw,
+        system_status: nextStatus === "Packed" ? "Packed" : "Pending",
+      });
+    }
 
     const patchUrl = `${IB_SUPABASE_URL}/rest/v1/tiktok_orders?id=eq.${encodeURIComponent(orderId)}`;
     const patchRes = await fetch(patchUrl, {
@@ -599,11 +617,7 @@ async function pushPackToIb(
         "Content-Type": "application/json",
         Prefer: "return=minimal",
       },
-      body: JSON.stringify({
-        pack_data: JSON.stringify(mergedForIb),
-        logs: JSON.stringify(logs),
-        updated_at: now,
-      }),
+      body: JSON.stringify(patchBody),
     });
     return patchRes.ok;
   } catch (err) {
@@ -692,7 +706,9 @@ export async function syncTiktokFromIb(
         Number(ibPack.last_repack_at || 0),
         Number(ibPack.last_before_pack_redo_at || 0)
       );
-      const orbitIsNewer = orbPackTs > ibPackTs;
+      const ibUpdatedAt = Number(ibRow.updated_at || 0);
+      const ibWasResetMoreRecently = ibPackTs === 0 && ibUpdatedAt > orbPackTs;
+      const orbitIsNewer = !ibWasResetMoreRecently && orbPackTs > ibPackTs;
       const winningPack = orbitIsNewer ? prevPack : ibPack;
       const mergedPack = {
         ...(orbitIsNewer ? ibPack : prevPack),
@@ -1571,15 +1587,24 @@ tiktokRoutes.post("/pack", async (c) => {
     ...(photoUrl ? { photoUrl } : {}),
   });
 
+  const patchOrbitBody: Record<string, unknown> = {
+    pack_data: JSON.stringify(nextPack),
+    logs: JSON.stringify(logs),
+    updated_at: now,
+  };
+  if (stage !== "before_pack") {
+    const prevRaw = safeParseJson<Record<string, unknown>>(matchedRow.raw_data, {});
+    patchOrbitBody.raw_data = JSON.stringify({
+      ...prevRaw,
+      system_status: "Packed",
+    });
+  }
+
   const [updated, ibSynced] = await Promise.all([
     supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
       method: "PATCH",
       filters: { id: ord.id },
-      body: {
-        pack_data: JSON.stringify(nextPack),
-        logs: JSON.stringify(logs),
-        updated_at: now,
-      },
+      body: patchOrbitBody,
       single: true,
     }),
     pushPackToIb(c.env, ord.id, nextPack, logs, now),
@@ -1789,15 +1814,24 @@ tiktokRoutes.post("/redo-before-pack", async (c) => {
     timestamp: now,
   });
 
+  const patchOrbitBody: Record<string, unknown> = {
+    pack_data: JSON.stringify(nextPack),
+    logs: JSON.stringify(logs),
+    updated_at: now,
+  };
+  if (stage !== "before_pack") {
+    const prevRaw = safeParseJson<Record<string, unknown>>(matchedRow.raw_data, {});
+    patchOrbitBody.raw_data = JSON.stringify({
+      ...prevRaw,
+      system_status: "Packed",
+    });
+  }
+
   const [updated, ibSynced] = await Promise.all([
     supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
       method: "PATCH",
       filters: { id: ord.id },
-      body: {
-        pack_data: JSON.stringify(nextPack),
-        logs: JSON.stringify(logs),
-        updated_at: now,
-      },
+      body: patchOrbitBody,
       single: true,
     }),
     pushPackToIb(c.env, ord.id, nextPack, logs, now),
