@@ -683,12 +683,14 @@ export async function syncTiktokFromIb(
       const orbPackTs = Math.max(
         Number(prevPack.packed_at || 0),
         Number(prevPack.before_pack_at || 0),
-        Number(prevPack.last_repack_at || 0)
+        Number(prevPack.last_repack_at || 0),
+        Number(prevPack.last_before_pack_redo_at || 0)
       );
       const ibPackTs = Math.max(
         Number(ibPack.packed_at || 0),
         Number(ibPack.before_pack_at || 0),
-        Number(ibPack.last_repack_at || 0)
+        Number(ibPack.last_repack_at || 0),
+        Number(ibPack.last_before_pack_redo_at || 0)
       );
       const orbitIsNewer = orbPackTs > ibPackTs;
       const winningPack = orbitIsNewer ? prevPack : ibPack;
@@ -1690,6 +1692,108 @@ tiktokRoutes.post("/repack", async (c) => {
       filters: { id: ord.id },
       body: {
         raw_data: JSON.stringify(nextRaw),
+        pack_data: JSON.stringify(nextPack),
+        logs: JSON.stringify(logs),
+        updated_at: now,
+      },
+      single: true,
+    }),
+    pushPackToIb(c.env, ord.id, nextPack, logs, now),
+  ]);
+
+  await invalidateTableCache(c.env, "tiktok_orders_recent");
+
+  return c.json({
+    ok: true,
+    ib_synced: ibSynced,
+    order: updated ? normalizeOrder(updated) : ord,
+  });
+});
+
+// POST /api/tiktok/redo-before-pack
+// Clears Before Pack photo/state on an unpacked order (no reason required)
+tiktokRoutes.post("/redo-before-pack", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const code = String(body.tracking_or_order_id || "").trim();
+  const operator = String(body.operator || "Staff").trim() || "Staff";
+
+  if (!code) {
+    return c.json({ error: "Tracking number or Order ID is required." }, 400);
+  }
+
+  const recentRows = await cachedTableMirror<TiktokOrderRow[]>(
+    c.env,
+    "tiktok_orders_recent",
+    async () =>
+      (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
+        select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
+        order: "create_time.desc",
+        limit: 500,
+      })) || []
+  );
+
+  const upperCode = code.toUpperCase();
+  let matchedRow = recentRows.find((r) => {
+    if (r.id.toUpperCase() === upperCode) return true;
+    const raw = safeParseJson<Record<string, unknown>>(r.raw_data, {});
+    return String(raw.tracking_number || "").trim().toUpperCase() === upperCode;
+  });
+
+  if (!matchedRow) {
+    matchedRow =
+      (await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+        filters: { id: code },
+        single: true,
+      })) || undefined;
+  }
+
+  if (!matchedRow) {
+    return c.json({ error: "Order / Tracking number not found in Orbit." }, 404);
+  }
+
+  const ord = normalizeOrder(matchedRow);
+  if (ord.tab === "cancel") {
+    return c.json(
+      { error: "ORDER_CANCELLED", message: "Order is cancelled." },
+      409
+    );
+  }
+  if (ord.tab === "in_transit" || ord.tab === "complete") {
+    return c.json(
+      { error: "ALREADY_IN_TRANSIT", message: "Order already in transit / collected." },
+      409
+    );
+  }
+  if (ord.tab === "awaiting_collection") {
+    return c.json(
+      { error: "ALREADY_PACKED", message: "Order already packed — use RePack instead." },
+      409
+    );
+  }
+
+  const now = Date.now();
+  const prevPack = safeParseJson<Record<string, unknown>>(matchedRow.pack_data, {});
+  const nextPack: Record<string, unknown> = {
+    ...prevPack,
+    before_pack_by: "",
+    before_pack_at: 0,
+    before_pack_photo: "",
+    last_before_pack_redo_by: operator,
+    last_before_pack_redo_at: now,
+  };
+
+  const logs = safeParseJson<Array<Record<string, unknown>>>(matchedRow.logs, []);
+  logs.push({
+    action: "Before Pack Redo",
+    actionBy: operator,
+    timestamp: now,
+  });
+
+  const [updated, ibSynced] = await Promise.all([
+    supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+      method: "PATCH",
+      filters: { id: ord.id },
+      body: {
         pack_data: JSON.stringify(nextPack),
         logs: JSON.stringify(logs),
         updated_at: now,

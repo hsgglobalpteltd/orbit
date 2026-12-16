@@ -131,7 +131,7 @@ export const OrderItemCard: React.FC<OrderItemCardProps> = ({
             )}
             {isDiscrepancy && (
               <Text size="10px" fw={700} c="red.7">
-                Short: {effectiveQty}/{orderedQty} EA
+                Short: {effectiveQty}/{orderedQty}
               </Text>
             )}
           </Stack>
@@ -156,7 +156,7 @@ export const OrderItemCard: React.FC<OrderItemCardProps> = ({
               )}
               <Stack gap={0} align="flex-end" miw={62} style={{ whiteSpace: 'nowrap' }}>
                 <Text size="xs" fw={700} c="dark" style={{ whiteSpace: 'nowrap' }}>
-                  {orderedQty} EA
+                  {orderedQty}
                 </Text>
                 {ctnText && (
                   <Text size="11px" c="dimmed" style={{ whiteSpace: 'nowrap' }}>

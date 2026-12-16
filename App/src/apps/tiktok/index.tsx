@@ -4,7 +4,6 @@ import {
   Box,
   Button,
   Center,
-  Divider,
   Group,
   Image,
   Loader,
@@ -145,11 +144,13 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
 
   // Popups & Views
   const [verifyOrder, setVerifyOrder] = useState<TiktokOaOrder | null>(null);
+  const [beforePackOrder, setBeforePackOrder] = useState<TiktokOaOrder | null>(null);
   const [cancelledOrder, setCancelledOrder] = useState<TiktokOaOrder | null>(null);
   const [photoOrder, setPhotoOrder] = useState<TiktokOaOrder | null>(null);
   const [repackOrder, setRepackOrder] = useState<TiktokOaOrder | null>(null);
   const [repackReason, setRepackReason] = useState('');
   const [repackSubmitting, setRepackSubmitting] = useState(false);
+  const [redoSubmittingId, setRedoSubmittingId] = useState<string | null>(null);
   const [selectedCourier, setSelectedCourier] = useState<string>('ALL');
   const [packedSearch, setPackedSearch] = useState('');
 
@@ -198,14 +199,52 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     void loadSummary(false);
   }, [loadSummary]);
 
+  const turnOffTorch = useCallback(() => {
+    const tracks = streamRef.current?.getVideoTracks() || [];
+    for (const track of tracks) {
+      try {
+        void track
+          .applyConstraints({
+            advanced: [{ torch: false }] as unknown as MediaTrackConstraintSet[],
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore unsupported torch constraint
+      }
+    }
+    setTorchOn(false);
+  }, []);
+
   const stopLiveCamera = useCallback(() => {
+    turnOffTorch();
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
-    setTorchOn(false);
     setTorchSupported(false);
-  }, []);
+  }, [turnOffTorch]);
+
+  useEffect(() => {
+    if (cameraTargetList || verifyOrder || cancelledOrder) {
+      turnOffTorch();
+    }
+  }, [cameraTargetList, verifyOrder, cancelledOrder, turnOffTorch]);
+
+  useEffect(() => {
+    const handleHide = () => {
+      if (document.hidden) {
+        turnOffTorch();
+      }
+    };
+    const handlePageHide = () => stopLiveCamera();
+    document.addEventListener('visibilitychange', handleHide);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleHide);
+      window.removeEventListener('pagehide', handlePageHide);
+      stopLiveCamera();
+    };
+  }, [stopLiveCamera, turnOffTorch]);
 
   useEffect(() => {
     if (!activeMode) {
@@ -292,13 +331,17 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     setManualCode('');
     setStatusBanner(null);
     setCameraTargetList(null);
-    setCameraStep('snap');
+    setVerifyOrder(null);
+    setBeforePackOrder(null);
+    setCameraStep(mode === 'before_pack' ? 'scan' : 'snap');
     setActiveMode(mode);
   };
 
   const closeCameraMode = () => {
     setActiveMode(null);
     setCameraTargetList(null);
+    setVerifyOrder(null);
+    setBeforePackOrder(null);
     snappedPhotoRef.current = '';
     setSnappedPhoto('');
     setManualCode('');
@@ -323,6 +366,78 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     return map;
   }, [orders]);
 
+  const submitBeforePack = useCallback(
+    async (ord: TiktokOaOrder, photo: string) => {
+      setSubmitting(true);
+      try {
+        const res = await fetch(`${WORKER_URL}/api/tiktok/pack`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tracking_or_order_id: ord.tracking_number || ord.id,
+            stage: 'before_pack',
+            operator: currentUser?.name || 'Staff',
+            photo_base64: photo,
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          message?: string;
+          packed_by?: string;
+        };
+        if (!res.ok) {
+          if (json.error === 'ORDER_CANCELLED') {
+            setBeforePackOrder(null);
+            setCancelledOrder(ord);
+            setCameraStep('scan');
+            return;
+          }
+          if (json.error === 'ALREADY_PACKED') {
+            playBeep(false);
+            setBeforePackOrder(null);
+            showToast(
+              `Order Already Packed (${json.packed_by || 'Staff'}) — Go to Packed List → RePack`,
+              'warning',
+              4500
+            );
+            setCameraStep('scan');
+            return;
+          }
+          if (json.error === 'ALREADY_IN_TRANSIT') {
+            playBeep(false);
+            setBeforePackOrder(null);
+            showToast('Order Already In Transit / Collected — Cannot pack!', 'error', 4500);
+            setCameraStep('scan');
+            return;
+          }
+          throw new Error(json.message || json.error || `HTTP ${res.status}`);
+        }
+        playBeep(true);
+        navigator.vibrate?.(50);
+        setBeforePackOrder(null);
+        snappedPhotoRef.current = '';
+        setSnappedPhoto('');
+        setManualCode('');
+        showToast(`Verified: ${ord.tracking_number || ord.id}`, 'success', 2500);
+        setStatusBanner({
+          type: 'ok',
+          text: `Verified: ${ord.tracking_number || ord.id}. Scan next AWB!`,
+        });
+        setCameraStep('scan');
+        void loadSummary(true);
+      } catch (err) {
+        playBeep(false);
+        setStatusBanner({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Failed to submit Before Pack.',
+        });
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [currentUser?.name, loadSummary, showToast]
+  );
+
   const snapFromLiveVideo = () => {
     const video = videoRef.current;
     if (!video || !video.videoWidth || !video.videoHeight) {
@@ -340,6 +455,10 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     if (!ctx) return;
     ctx.drawImage(video, sx, sy, side, side, 0, 0, outSize, outSize);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+    if (activeMode === 'before_pack' && beforePackOrder) {
+      void submitBeforePack(beforePackOrder, dataUrl);
+      return;
+    }
     snappedPhotoRef.current = dataUrl;
     setSnappedPhoto(dataUrl);
     setManualCode('');
@@ -470,34 +589,34 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         return;
       }
 
+      if (activeMode === 'before_pack') {
+        playBeep(true);
+        navigator.vibrate?.(50);
+        setManualCode('');
+        setStatusBanner(null);
+        setVerifyOrder(matched);
+        return;
+      }
+
       const photo = snappedPhotoRef.current || snappedPhoto;
       if (!photo) {
         playBeep(false);
         setStatusBanner({
           type: 'error',
-          text:
-            activeMode === 'before_pack'
-              ? 'Snap photo of the picked items first.'
-              : 'Snap photo of the sealed parcel first.',
+          text: 'Snap photo of the sealed parcel first.',
         });
         setCameraStep('snap');
         return;
       }
 
-      if (activeMode === 'before_pack') {
-        playBeep(true);
-        navigator.vibrate?.(50);
-        setVerifyOrder(matched);
-      } else {
-        await submitAfterPack(matched, photo);
-      }
+      await submitAfterPack(matched, photo);
     },
-    [activeMode, orderLookup, snappedPhoto, submitAfterPack]
+    [activeMode, orderLookup, showToast, snappedPhoto, submitAfterPack]
   );
 
   // Continuous AWB Barcode Scanner while in cameraStep === 'scan'
   useEffect(() => {
-    if (!activeMode || cameraStep !== 'scan' || verifyOrder || cancelledOrder || submitting) {
+    if (!activeMode || cameraStep !== 'scan' || verifyOrder || cancelledOrder || submitting || cameraTargetList) {
       return;
     }
 
@@ -585,70 +704,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     };
   }, [activeMode, cameraStep, verifyOrder, cancelledOrder, submitting, handleScannedCode]);
 
-  const confirmBeforePack = async () => {
-    if (!verifyOrder) return;
-    setSubmitting(true);
-    try {
-      const res = await fetch(`${WORKER_URL}/api/tiktok/pack`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tracking_or_order_id: verifyOrder.tracking_number || verifyOrder.id,
-          stage: 'before_pack',
-          operator: currentUser?.name || 'Staff',
-          photo_base64: snappedPhotoRef.current || snappedPhoto,
-        }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        error?: string;
-        message?: string;
-        packed_by?: string;
-      };
-      if (!res.ok) {
-        if (json.error === 'ORDER_CANCELLED') {
-          setVerifyOrder(null);
-          setCancelledOrder(verifyOrder);
-          return;
-        }
-        if (json.error === 'ALREADY_PACKED') {
-          playBeep(false);
-          setVerifyOrder(null);
-          showToast(
-            `Order Already Packed (${json.packed_by || 'Staff'}) — Go to Packed List → RePack`,
-            'warning',
-            4500
-          );
-          resetToSnap();
-          return;
-        }
-        if (json.error === 'ALREADY_IN_TRANSIT') {
-          playBeep(false);
-          setVerifyOrder(null);
-          showToast('Order Already In Transit / Collected — Cannot pack!', 'error', 4500);
-          resetToSnap();
-          return;
-        }
-        throw new Error(json.message || json.error || `HTTP ${res.status}`);
-      }
-      playBeep(true);
-      setVerifyOrder(null);
-      showToast(`Verified: ${verifyOrder.tracking_number || verifyOrder.id}`, 'success', 2500);
-      setStatusBanner({
-        type: 'ok',
-        text: `Verified: ${verifyOrder.tracking_number || verifyOrder.id}. Ready for next!`,
-      });
-      resetToSnap();
-      void loadSummary(true);
-    } catch (err) {
-      playBeep(false);
-      setStatusBanner({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to confirm picking.',
-      });
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  // Continuous AWB Barcode Scanner effect ends above; Before Pack submits directly via submitBeforePack.
 
   const totalPendingPack = useMemo(
     () => shops.reduce((sum, s) => sum + (s.pending || 0), 0),
@@ -806,6 +862,35 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     }
     return ['ALL', ...Array.from(set)];
   }, [packedOrders]);
+
+  const handleRedoBeforePack = async (ord: TiktokOaOrder) => {
+    setRedoSubmittingId(ord.id);
+    try {
+      const res = await fetch(`${WORKER_URL}/api/tiktok/redo-before-pack`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tracking_or_order_id: ord.tracking_number || ord.id,
+          operator: currentUser?.name || 'Staff',
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+      if (!res.ok) {
+        throw new Error(json.message || json.error || `HTTP ${res.status}`);
+      }
+      playBeep(true);
+      setOrders((prev) =>
+        prev.map((item) => (item.id === ord.id ? { ...item, before_pack_photo: '' } : item))
+      );
+      showToast(`Before Pack cleared: ${ord.tracking_number || ord.id}`, 'success', 3000);
+      void loadSummary(true);
+    } catch (err) {
+      playBeep(false);
+      showToast(err instanceof Error ? err.message : 'Failed to redo Before Pack.', 'error', 4000);
+    } finally {
+      setRedoSubmittingId(null);
+    }
+  };
 
   const submitRepack = async () => {
     if (!repackOrder) return;
@@ -1377,7 +1462,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         <Stack gap={2} mt={6}>
                           {ord.catalog_items.map((it, idx) => (
                             <Text key={idx} size="11px" c="dark.6" truncate>
-                              {it.sku} × {it.qty} EA — {it.name}
+                              {it.sku} × {it.qty} — {it.name}
                             </Text>
                           ))}
                         </Stack>
@@ -1417,11 +1502,13 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   {activeMode === 'before_pack' ? 'Before Pack' : 'After Pack'}
                 </Text>
                 <Text size="xs" c="#94A3B8" truncate>
-                  {cameraStep === 'snap'
-                    ? activeMode === 'before_pack'
-                      ? 'Step 1: Snap picking goods'
-                      : 'Step 1: Snap sealed parcel'
-                    : 'Step 2: Scan AWB barcode'}
+                  {activeMode === 'before_pack'
+                    ? cameraStep === 'scan'
+                      ? 'Step 1: Scan AWB barcode'
+                      : `Step 3: Snap picking goods${beforePackOrder ? ` · ${beforePackOrder.tracking_number || beforePackOrder.id}` : ''}`
+                    : cameraStep === 'snap'
+                      ? 'Step 1: Snap sealed parcel'
+                      : 'Step 2: Scan AWB barcode'}
                 </Text>
               </Box>
 
@@ -1545,19 +1632,38 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                             </Text>
                           </Box>
                           {grp.items.map((ord) => (
-                            <Box
+                            <Group
                               key={ord.id}
                               px="md"
                               py="xs"
+                              justify="space-between"
+                              align="center"
+                              wrap="nowrap"
+                              gap="sm"
                               style={{ borderBottom: '1px solid #1E293B' }}
                             >
-                              <Text size="sm" fw={700} ff="monospace" c="white">
-                                {ord.tracking_number || ord.id}
-                              </Text>
-                              <Text size="xs" c="#94A3B8">
-                                ID: {ord.id}
-                              </Text>
-                            </Box>
+                              <Box miw={0} flex={1}>
+                                <Text size="sm" fw={700} ff="monospace" c="white" truncate>
+                                  {ord.tracking_number || ord.id}
+                                </Text>
+                                <Text size="xs" c="#94A3B8" truncate>
+                                  ID: {ord.id}
+                                </Text>
+                              </Box>
+                              {activeMode === 'before_pack' &&
+                                cameraTargetList === 'scanned' &&
+                                ord.tab === 'pending' && (
+                                  <Button
+                                    size="xs"
+                                    variant="light"
+                                    color="orange"
+                                    loading={redoSubmittingId === ord.id}
+                                    onClick={() => void handleRedoBeforePack(ord)}
+                                  >
+                                    Redo
+                                  </Button>
+                                )}
+                            </Group>
                           ))}
                         </Box>
                       ))}
@@ -1685,18 +1791,35 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             {/* Bottom Controls */}
             <Box p="md" bg="#0F172A" style={{ flexShrink: 0 }}>
               {cameraStep === 'snap' ? (
-                <Button
-                  fullWidth
-                  size="lg"
-                  h={64}
-                  fz="lg"
-                  fw={800}
-                  color="green"
-                  leftSection={<IconCamera size={24} />}
-                  onClick={snapFromLiveVideo}
-                >
-                  Snap Photo
-                </Button>
+                <Stack gap="xs">
+                  {activeMode === 'before_pack' && beforePackOrder && (
+                    <Group justify="space-between" align="center">
+                      <Text size="xs" c="#CBD5E1" fw={600} truncate flex={1}>
+                        {beforePackOrder.tracking_number || beforePackOrder.id}
+                      </Text>
+                      <Button
+                        size="xs"
+                        variant="default"
+                        onClick={() => setVerifyOrder(beforePackOrder)}
+                      >
+                        Picking List
+                      </Button>
+                    </Group>
+                  )}
+                  <Button
+                    fullWidth
+                    size="lg"
+                    h={64}
+                    fz="lg"
+                    fw={800}
+                    color="green"
+                    leftSection={<IconCamera size={24} />}
+                    loading={submitting}
+                    onClick={snapFromLiveVideo}
+                  >
+                    Snap Photo
+                  </Button>
+                </Stack>
               ) : (
                 <Stack gap="xs">
                   <Group gap="xs" wrap="nowrap">
@@ -1732,7 +1855,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         )}
       </Modal>
 
-      {/* Full-Screen Picking Items Verification Modal (Before Pack) */}
+      {/* Full-Screen Picking List Modal (Before Pack Step 2) */}
       <Modal
         opened={Boolean(verifyOrder)}
         onClose={() => setVerifyOrder(null)}
@@ -1748,10 +1871,10 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               style={{ borderBottom: '1px solid #E2E8F0', flexShrink: 0 }}
             >
               <Text size="sm" fw={700}>
-                Verify Picking Items
+                Picking List
               </Text>
               <Text size="xs" c="dimmed">
-                {verifyOrder.shop_name} · {verifyOrder.tracking_number || verifyOrder.id}
+                {verifyOrder.shop_name} · {verifyOrder.shipping_provider} · {verifyOrder.tracking_number || verifyOrder.id}
               </Text>
             </Box>
 
@@ -1770,23 +1893,6 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     showCheckbox={false}
                   />
                 ))}
-
-                <Divider label="Photo Snapped" labelPosition="center" my="xs" />
-
-                {snappedPhoto && (
-                  <Image
-                    src={snappedPhoto}
-                    radius="sm"
-                    fit="cover"
-                    bg="#F8FAFC"
-                    style={{
-                      width: '100%',
-                      maxWidth: 320,
-                      aspectRatio: '1 / 1',
-                      margin: '0 auto',
-                    }}
-                  />
-                )}
               </Stack>
             </ScrollArea>
 
@@ -1801,40 +1907,29 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 h={58}
                 fw={800}
                 color="green"
-                leftSection={<IconCheck size={20} />}
-                loading={submitting}
-                onClick={() => void confirmBeforePack()}
+                leftSection={<IconCamera size={20} />}
+                onClick={() => {
+                  setBeforePackOrder(verifyOrder);
+                  setVerifyOrder(null);
+                  setCameraStep('snap');
+                }}
               >
-                Confirm
+                Next: Snap Photo
               </Button>
-              <Group grow gap="xs">
-                <Button
-                  size="md"
-                  h={48}
-                  fw={700}
-                  variant="default"
-                  leftSection={<IconCamera size={18} />}
-                  onClick={() => {
-                    setVerifyOrder(null);
-                    resetToSnap();
-                  }}
-                >
-                  Retake Photo
-                </Button>
-                <Button
-                  size="md"
-                  h={48}
-                  fw={700}
-                  variant="light"
-                  color="red"
-                  onClick={() => {
-                    setVerifyOrder(null);
-                    resetToSnap();
-                  }}
-                >
-                  Cancel
-                </Button>
-              </Group>
+              <Button
+                fullWidth
+                size="md"
+                h={48}
+                fw={700}
+                variant="default"
+                onClick={() => {
+                  setVerifyOrder(null);
+                  setBeforePackOrder(null);
+                  setCameraStep('scan');
+                }}
+              >
+                Scan Another AWB
+              </Button>
             </Stack>
 
             <Footer showWelcome={false} showLogout={false} compact />
@@ -1950,7 +2045,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             <Stack gap={4} w="100%" mt="sm">
               {cancelledOrder.catalog_items.map((it, i) => (
                 <Text key={i} size="xs" c="#FEE2E2" fw={600}>
-                  {it.sku} — {it.name} × {it.qty} EA
+                  {it.sku} — {it.name} × {it.qty}
                 </Text>
               ))}
             </Stack>
