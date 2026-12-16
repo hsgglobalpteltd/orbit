@@ -432,6 +432,8 @@ export function fetchOrderPendingCounts() {
     b2b_pending: number;
     b2b_issue: number;
     manage_pending: number;
+    tiktok_pending?: number;
+    consignment_pending?: number;
   }>("/api/orders/pending-counts");
 }
 
@@ -2444,6 +2446,13 @@ export function allocateLetterheadNumber() {
   );
 }
 
+export function extractLetterheadPdfHtml(pdf_base64: string) {
+  return apiFetch<{ html: string }>("/api/documents/letterhead/extract-pdf", {
+    method: "POST",
+    body: JSON.stringify({ pdf_base64 }),
+  });
+}
+
 export async function uploadDocument(formData: FormData): Promise<{
   document: DocumentRecord;
 }> {
@@ -2600,7 +2609,6 @@ export interface TiktokSettingsResponse {
     ip: string;
     name: string;
     allowed_pages?: string;
-    auto_print?: boolean;
     created_at?: number;
   }>;
 }
@@ -2670,6 +2678,53 @@ export function generateTiktokDeliveryOrder(
 
 export function fetchTiktokSettings() {
   return apiFetch<TiktokSettingsResponse>("/api/tiktok/settings");
+}
+
+export interface TiktokTerminalRecord {
+  ip: string;
+  name: string;
+  pin?: string;
+  allowed_pages?: string;
+  created_at?: number | string | null;
+}
+
+export function fetchTiktokTerminals() {
+  return apiFetch<{ terminals: TiktokTerminalRecord[] }>("/api/tiktok/terminals");
+}
+
+export function createTiktokTerminal(payload: {
+  ip: string;
+  name: string;
+  pin: string;
+  allowed_pages: string[];
+}) {
+  return apiFetch<{ ok: boolean; terminal: TiktokTerminalRecord }>("/api/tiktok/terminals", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateTiktokTerminal(
+  ip: string,
+  payload: {
+    name: string;
+    pin: string;
+    allowed_pages: string[];
+  }
+) {
+  return apiFetch<{ ok: boolean; terminal: TiktokTerminalRecord }>(
+    `/api/tiktok/terminals/${encodeURIComponent(ip)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteTiktokTerminal(ip: string) {
+  return apiFetch<{ ok: boolean }>(`/api/tiktok/terminals/${encodeURIComponent(ip)}`, {
+    method: "DELETE",
+  });
 }
 
 export function updateTiktokSettings(payload: Partial<TiktokSettingsRecord>) {

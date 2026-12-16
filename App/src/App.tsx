@@ -28,6 +28,14 @@ const PageLoader: React.FC = () => (
   </Center>
 );
 
+function getGmt8Greeting(): string {
+  const gmt8Hour = new Date(Date.now() + 8 * 3_600_000).getUTCHours();
+  if (gmt8Hour >= 5 && gmt8Hour < 12) return 'Good Morning,';
+  if (gmt8Hour >= 12 && gmt8Hour < 17) return 'Good Afternoon,';
+  if (gmt8Hour >= 17 && gmt8Hour < 21) return 'Good Evening,';
+  return 'Good Night,';
+}
+
 export const App: React.FC = () => {
   const [isDesktop, setIsDesktop] = useState(isDesktopViewport);
   const [activeApp, setActiveApp] = useState<AppRegistryItem | null>(() => {
@@ -139,9 +147,17 @@ export const App: React.FC = () => {
         style={{ display: 'flex', flexDirection: 'column', overflowY: 'auto' }}
       >
         {currentUser && (
-          <Group justify="space-between" align="center" gap="xs" mb="md" wrap="nowrap">
+          <Group
+            justify="space-between"
+            align="center"
+            gap="xs"
+            pb="sm"
+            mb="lg"
+            wrap="nowrap"
+            style={{ borderBottom: '1px solid #E2E8F0' }}
+          >
             <Text size="xs" fw={500} c="dimmed" truncate>
-              Welcome,{' '}
+              {getGmt8Greeting()}{' '}
               <Text span fw={700} c="dark">
                 {currentUser.name || 'User'}
               </Text>

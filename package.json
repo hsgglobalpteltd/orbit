@@ -6,6 +6,7 @@
     "App",
     "Panel",
     "Trade",
+    "TiktokTerminal",
     "Worker"
   ],
   "devDependencies": {
@@ -15,11 +16,13 @@
     "dev:app": "npm run dev -w App",
     "dev:panel": "npm run dev -w Panel",
     "dev:trade": "npm run dev -w Trade",
+    "dev:tiktok-terminal": "npm run dev -w TiktokTerminal",
     "dev:worker": "npm run dev -w Worker",
     "build:app": "npm run build -w App",
     "build:panel": "npm run build -w Panel",
     "build:trade": "npm run build -w Trade",
-    "build:all": "npm run build:app && npm run build:panel && npm run build:trade",
+    "build:tiktok-terminal": "npm run build -w TiktokTerminal",
+    "build:all": "npm run build:app && npm run build:panel && npm run build:trade && npm run build:tiktok-terminal",
     "deploy:worker": "npm run deploy -w Worker"
   }
 }

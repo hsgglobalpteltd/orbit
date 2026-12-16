@@ -100,6 +100,7 @@ export const NAV_SECTIONS: NavSection[] = [
     links: [
       { label: "My Account", to: "/account" },
       { label: "Users & Permissions", to: "/settings/users" },
+      { label: "TikTok", to: "/settings/tiktok" },
       { label: "General", to: "/settings" },
     ],
   },

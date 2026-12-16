@@ -1487,44 +1487,7 @@ export const App2Picker: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   return (
     <Box h="100%" w="100%" bg="#F8FAFC" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <Header
-        title={
-          <button
-            type="button"
-            onClick={() => {
-              if (data.pending.length > 0) {
-                setSubTab('All');
-                navigate({ view: 'pending' });
-              }
-            }}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              cursor: data.pending.length > 0 ? 'pointer' : 'default',
-            }}
-          >
-            <span>Orbit Picker App</span>
-            {data.pending.length > 0 && (
-              <span
-                style={{
-                  marginLeft: 6,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  width: 16,
-                  height: 16,
-                  borderRadius: '50%',
-                  backgroundColor: '#DC2626',
-                  color: '#FFFFFF',
-                  fontSize: 10,
-                  fontWeight: 700,
-                  lineHeight: 1,
-                }}
-              >
-                {data.pending.length}
-              </span>
-            )}
-          </button>
-        }
+        title="Orbit Picker App"
         showRefresh
         onRefresh={loadOrders}
         leftAction={

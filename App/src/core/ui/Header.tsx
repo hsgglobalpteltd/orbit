@@ -110,11 +110,11 @@ export const Header: React.FC<HeaderProps> = ({
         {showRefresh && (
           <ActionIcon
             variant="transparent"
-            c={isSpinning ? 'blue.4' : '#FFFFFF'}
+            c="#FFFFFF"
             onClick={handleRefresh}
-            disabled={isSpinning}
             aria-label="Refresh page or data"
             title="Refresh"
+            style={{ backgroundColor: 'transparent' }}
           >
             <IconRefresh
               size={18}

@@ -1069,7 +1069,10 @@ consignmentRoutes.post("/orders", async (c) => {
     single: true,
   });
 
-  await invalidateTableCache(c.env, "consignment_orders");
+  await Promise.all([
+    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
+  ]);
   return c.json({ order: created }, 201);
 });
 
@@ -1141,7 +1144,10 @@ consignmentRoutes.patch("/orders/:id", async (c) => {
     body: patch,
     single: true,
   });
-  await invalidateTableCache(c.env, "consignment_orders");
+  await Promise.all([
+    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
+  ]);
   return c.json({ order: updated });
 });
 
@@ -1194,7 +1200,7 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
 
   await Promise.all([
     invalidateTableCache(c.env, "consignment_orders"),
-    invalidateKvKeys(c.env, ["orders_pending_counts"]),
+    invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
   ]);
   return c.json({ order: updated });
 });
@@ -1291,6 +1297,7 @@ consignmentRoutes.post("/orders/:id/generate-gdn", async (c) => {
     invalidateTableCache(c.env, "consignment_orders"),
     invalidateTableCache(c.env, "consignment_inventory"),
     invalidateTableCache(c.env, "consignment_ledger"),
+    invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
   ]);
   return c.json({ order: updated });
 });
@@ -1380,6 +1387,7 @@ consignmentRoutes.post("/orders/:id/revoke-gdn", async (c) => {
     invalidateTableCache(c.env, "consignment_orders"),
     invalidateTableCache(c.env, "consignment_inventory"),
     invalidateTableCache(c.env, "consignment_ledger"),
+    invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
   ]);
   return c.json({ order: updated });
 });
@@ -1461,7 +1469,10 @@ consignmentRoutes.delete("/orders/:id", async (c) => {
     method: "DELETE",
     filters: { id },
   });
-  await invalidateTableCache(c.env, "consignment_orders");
+  await Promise.all([
+    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
+  ]);
   return c.json({ ok: true });
 });
 

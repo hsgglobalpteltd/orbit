@@ -16,6 +16,7 @@ import {
 import {
   Box,
   Button,
+  Divider,
   FileButton,
   Group,
   Modal,
@@ -32,6 +33,7 @@ import {
 import { PdfModule } from "../../../../shared/components/PdfModule";
 import {
   allocateLetterheadNumber,
+  extractLetterheadPdfHtml,
   fetchNextLetterheadNumber,
   uploadDocument,
   type DocumentCategory,
@@ -136,7 +138,19 @@ export function LetterheadPage() {
     if (!file) return;
     setImporting(true);
     try {
-      const html = await extractFileToHtml(file);
+      let html = "";
+      if (file.name.toLowerCase().endsWith(".pdf")) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("Failed to read PDF file."));
+          reader.readAsDataURL(file);
+        });
+        const res = await extractLetterheadPdfHtml(dataUrl);
+        html = res.html;
+      } else {
+        html = await extractFileToHtml(file);
+      }
       const baseName = file.name.replace(/\.(docx|pdf)$/i, "");
       setDraft((prev) => ({
         ...prev,

@@ -11,6 +11,7 @@ import { LoginPage } from "@/routes/LoginPage";
 import { MyAccountPage } from "@/routes/AccountPage";
 import { UsersPermissionsPage } from "@/routes/settings/UsersSettingsPage";
 import { GeneralSettingsPage } from "@/routes/settings/GeneralSettingsPage";
+import { TiktokSettingsPage } from "@/routes/settings/TiktokSettingsPage";
 import { B2BOrdersPage } from "@/routes/orders/B2BOrdersPage";
 import { ManageFulfillmentPage } from "@/routes/orders/FulfillmentOrdersPage";
 import { NonSalesOrdersPage } from "@/routes/orders/NonSalesOrdersPage";
@@ -196,6 +197,12 @@ const usersPermissionsRoute = createRoute({
   component: UsersPermissionsPage,
 });
 
+const tiktokSettingsRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/settings/tiktok",
+  component: TiktokSettingsPage,
+});
+
 const buyerRegistryRedirectRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/trade/buyers",
@@ -356,6 +363,7 @@ const routeTree = rootRoute.addChildren([
     warehouseTiktokOutputRoute,
     accountRoute,
     usersPermissionsRoute,
+    tiktokSettingsRoute,
     settingsRoute,
     notFoundRedirectRoute,
   ]),

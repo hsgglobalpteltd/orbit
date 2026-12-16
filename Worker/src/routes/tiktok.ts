@@ -4,6 +4,14 @@ import {
   invalidateTableCache,
   supabaseQuery,
 } from "../lib/supabase";
+import {
+  ensureValidAccessToken,
+  generateTikTokSignature,
+  getOrbitTiktokAppCreds,
+  resolveShopList,
+  verifyTikTokWebhookSignature,
+  type TiktokAuthTokenRow,
+} from "../lib/tiktok-api";
 import type { AppEnv } from "./users";
 
 export const tiktokRoutes = new Hono<AppEnv>();
@@ -43,7 +51,6 @@ interface TiktokTerminalRow {
   name: string;
   pin?: string;
   allowed_pages?: string;
-  auto_print?: boolean;
   created_at?: number | string | null;
 }
 
@@ -85,6 +92,26 @@ function classifyOrderTab(
   return "awaiting_collection";
 }
 
+export async function getTiktokPendingCount(env: AppEnv["Bindings"]): Promise<number> {
+  const rows = await cachedTableMirror<TiktokOrderRow[]>(
+    env,
+    "tiktok_orders_recent",
+    async () =>
+      (await supabaseQuery<TiktokOrderRow[]>(env, "tiktok_orders", {
+        select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
+        order: "create_time.desc",
+        limit: 500,
+      })) || []
+  );
+  let count = 0;
+  for (const row of rows) {
+    const raw = safeParseJson<Record<string, unknown>>(row.raw_data, {});
+    const pack = safeParseJson<Record<string, unknown>>(row.pack_data, {});
+    if (classifyOrderTab(raw, pack) === "pending") count += 1;
+  }
+  return count;
+}
+
 function normalizeOrder(row: TiktokOrderRow) {
   const raw = safeParseJson<Record<string, unknown>>(row.raw_data, {});
   const pack = safeParseJson<Record<string, unknown>>(row.pack_data, {});
@@ -105,6 +132,30 @@ function normalizeOrder(row: TiktokOrderRow) {
     return it;
   });
 
+  const isUnpacked = String(pack.status || "").toLowerCase() === "unpacked";
+  const lastRedoTs = Number(pack.last_before_pack_redo_at || 0);
+  const lastBeforeLog = !isUnpacked
+    ? [...logs]
+        .reverse()
+        .find(
+          (l) =>
+            l.action === "Picking Items Verified" &&
+            typeof l.photoUrl === "string" &&
+            l.photoUrl &&
+            Number(l.timestamp || 0) > lastRedoTs
+        )
+    : undefined;
+  const lastPackLog = !isUnpacked
+    ? [...logs]
+        .reverse()
+        .find(
+          (l) =>
+            (l.action === "Parcel Packed" || l.action === "Parcel Packed (Without Before Pack)") &&
+            typeof l.photoUrl === "string" &&
+            l.photoUrl
+        )
+    : undefined;
+
   return {
     id: row.id,
     shop_id: String(raw.shop_id || ""),
@@ -121,8 +172,10 @@ function normalizeOrder(row: TiktokOrderRow) {
     items,
     packed_by: String(pack.packed_by || raw.packed_by || ""),
     packed_at: Number(pack.packed_at || raw.packed_at || 0),
-    proof_photo: String(pack.proof_photo || raw.proof_photo || ""),
-    before_pack_photo: String(pack.before_pack_photo || raw.before_pack_photo || ""),
+    proof_photo: String(pack.proof_photo || raw.proof_photo || lastPackLog?.photoUrl || ""),
+    before_pack_photo: String(
+      pack.before_pack_photo || raw.before_pack_photo || lastBeforeLog?.photoUrl || ""
+    ),
     is_printed: Boolean(row.is_printed ?? raw.is_printed),
     issues: Array.isArray(raw.issues) ? raw.issues : [],
     problem_report: (raw.problem_report as Record<string, unknown> | undefined) || null,
@@ -819,6 +872,9 @@ export async function syncTiktokFromIb(
       const ibWasResetMoreRecently = ibPackTs === 0 && ibUpdatedAt > orbPackTs;
       const orbitIsNewer = !ibWasResetMoreRecently && orbPackTs > ibPackTs;
       const winningPack = orbitIsNewer ? prevPack : ibPack;
+      const isReset =
+        String(winningPack.status || "").toLowerCase() === "unpacked" ||
+        Number(winningPack.last_before_pack_redo_at || 0) > Number(prevPack.before_pack_at || 0);
       const mergedPack = {
         ...(orbitIsNewer ? ibPack : prevPack),
         ...winningPack,
@@ -830,8 +886,16 @@ export async function syncTiktokFromIb(
         ),
         packed_by: String(winningPack.packed_by || ""),
         packed_at: Number(winningPack.packed_at || 0),
-        proof_photo: String(winningPack.proof_photo || ""),
-        before_pack_photo: String(winningPack.before_pack_photo || ""),
+        proof_photo: String(
+          winningPack.proof_photo ||
+            (isReset ? "" : orbitIsNewer ? ibPack.proof_photo : prevPack.proof_photo) ||
+            ""
+        ),
+        before_pack_photo: String(
+          winningPack.before_pack_photo ||
+            (isReset ? "" : orbitIsNewer ? ibPack.before_pack_photo : prevPack.before_pack_photo) ||
+            ""
+        ),
       };
 
       const nextRaw: Record<string, unknown> = {
@@ -2016,7 +2080,7 @@ tiktokRoutes.get("/settings", async (c) => {
       order: "seller_name.asc",
     }),
     supabaseQuery<TiktokTerminalRow[]>(c.env, "tiktok_terminals", {
-      select: "ip,name,allowed_pages,auto_print,created_at",
+      select: "ip,name,allowed_pages,created_at",
       order: "created_at.asc",
     }),
   ]);
@@ -2067,4 +2131,408 @@ tiktokRoutes.patch("/settings", async (c) => {
   });
 
   return c.json({ ok: true, settings: updated });
+});
+
+// GET /api/tiktok/terminals/verify-ip
+tiktokRoutes.get("/terminals/verify-ip", async (c) => {
+  const clientLocalIp = String(c.req.query("client_local_ip") || "").trim();
+  const clientIp =
+    clientLocalIp ||
+    c.req.header("CF-Connecting-IP") ||
+    c.req.header("x-real-ip") ||
+    "127.0.0.1";
+
+  const rows = await supabaseQuery<TiktokTerminalRow[]>(c.env, "tiktok_terminals", {
+    select: "ip,name,pin,allowed_pages",
+    filters: { ip: clientIp },
+    limit: 1,
+  });
+
+  if (rows && rows.length > 0) {
+    const terminal = rows[0];
+    let allowedPages: string[] = [];
+    try {
+      const parsed = JSON.parse(terminal.allowed_pages || "[]");
+      if (Array.isArray(parsed)) {
+        allowedPages = Array.from(
+          new Set(
+            parsed.map((p) => (String(p) === "Scan Handover" ? "Handover Parcel" : String(p)))
+          )
+        );
+      }
+    } catch {
+      allowedPages = [];
+    }
+
+    return c.json({
+      ip: clientIp,
+      registered: true,
+      name: terminal.name,
+      pin: terminal.pin || "",
+      allowedPages,
+    });
+  }
+
+  return c.json({
+    ip: clientIp,
+    registered: false,
+  });
+});
+
+// GET /api/tiktok/terminals
+tiktokRoutes.get("/terminals", async (c) => {
+  const rows = await supabaseQuery<TiktokTerminalRow[]>(c.env, "tiktok_terminals", {
+    select: "ip,name,pin,allowed_pages,created_at",
+    order: "created_at.asc",
+  });
+  return c.json({ terminals: rows || [] });
+});
+
+// POST /api/tiktok/terminals
+tiktokRoutes.post("/terminals", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const ip = String(body.ip || "").trim();
+  const name = String(body.name || "").trim();
+  const pin = String(body.pin || "").trim();
+  const allowedPages = Array.isArray(body.allowed_pages)
+    ? JSON.stringify(Array.from(new Set(body.allowed_pages.map((p) => String(p)))))
+    : typeof body.allowed_pages === "string"
+      ? body.allowed_pages
+      : JSON.stringify(["Orders"]);
+
+  if (!ip || !name || !pin) {
+    return c.json({ error: "IP Address, Terminal Name, and PIN are required." }, 400);
+  }
+  if (!/^\d{4}$/.test(pin)) {
+    return c.json({ error: "PIN must be a 4-digit number." }, 400);
+  }
+
+  const created = await supabaseQuery<TiktokTerminalRow>(c.env, "tiktok_terminals", {
+    method: "POST",
+    body: {
+      ip,
+      name,
+      pin,
+      allowed_pages: allowedPages,
+      created_at: Date.now(),
+    },
+    single: true,
+  });
+
+  return c.json({ ok: true, terminal: created });
+});
+
+// PATCH /api/tiktok/terminals/:ip
+tiktokRoutes.patch("/terminals/:ip", async (c) => {
+  const ip = decodeURIComponent(c.req.param("ip") || "").trim();
+  if (!ip) return c.json({ error: "Missing terminal IP." }, 400);
+
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const patch: Record<string, unknown> = {};
+  if (body.name !== undefined) {
+    const name = String(body.name || "").trim();
+    if (!name) return c.json({ error: "Terminal Name is required." }, 400);
+    patch.name = name;
+  }
+  if (body.pin !== undefined) {
+    const pin = String(body.pin || "").trim();
+    if (!/^\d{4}$/.test(pin)) return c.json({ error: "PIN must be a 4-digit number." }, 400);
+    patch.pin = pin;
+  }
+  if (body.allowed_pages !== undefined) {
+    patch.allowed_pages = Array.isArray(body.allowed_pages)
+      ? JSON.stringify(Array.from(new Set(body.allowed_pages.map((p) => String(p)))))
+      : String(body.allowed_pages);
+  }
+
+  const updated = await supabaseQuery<TiktokTerminalRow>(c.env, "tiktok_terminals", {
+    method: "PATCH",
+    filters: { ip },
+    body: patch,
+    single: true,
+  });
+
+  return c.json({ ok: true, terminal: updated });
+});
+
+// DELETE /api/tiktok/terminals/:ip
+tiktokRoutes.delete("/terminals/:ip", async (c) => {
+  const ip = decodeURIComponent(c.req.param("ip") || "").trim();
+  if (!ip) return c.json({ error: "Missing terminal IP." }, 400);
+
+  await supabaseQuery(c.env, "tiktok_terminals", {
+    method: "DELETE",
+    filters: { ip },
+  });
+
+  return c.json({ ok: true });
+});
+
+// GET /api/tiktok/auth/callback — OAuth callback for Orbit TikTok Partner App
+tiktokRoutes.get("/auth/callback", async (c) => {
+  const code = String(c.req.query("code") || c.req.query("auth_code") || "").trim();
+  if (!code) {
+    return c.text("Missing authorization code", 400);
+  }
+
+  try {
+    const { appKey, appSecret } = await getOrbitTiktokAppCreds(c.env);
+    if (!appKey || !appSecret) {
+      return c.text("Error: TikTok API keys are not configured in Orbit setting_api.", 500);
+    }
+
+    const tokenUrl = `https://auth.tiktok-shops.com/api/v2/token/get?app_key=${encodeURIComponent(appKey)}&app_secret=${encodeURIComponent(appSecret)}&auth_code=${encodeURIComponent(code)}&grant_type=authorized_code`;
+    const tokenRes = await fetch(tokenUrl);
+    if (!tokenRes.ok) {
+      const errText = await tokenRes.text();
+      return c.text(`Token request failed (${tokenRes.status}): ${errText}`, 500);
+    }
+
+    const tokenData = (await tokenRes.json()) as {
+      data?: Record<string, unknown>;
+      access_token?: string;
+      refresh_token?: string;
+      access_token_expire_in?: number;
+      refresh_token_expire_in?: number;
+      seller_id?: string;
+    };
+    const dataNode = (tokenData.data || tokenData) as Record<string, unknown>;
+    const accessToken = String(dataNode.access_token || "");
+    const refreshToken = String(dataNode.refresh_token || "");
+    if (!accessToken || !refreshToken) {
+      return c.text(`Invalid token response: ${JSON.stringify(tokenData)}`, 500);
+    }
+
+    const now = Date.now();
+    const accessExpRaw = Number(dataNode.access_token_expire_in || dataNode.access_token_expires_in || 0);
+    const refreshExpRaw = Number(dataNode.refresh_token_expire_in || dataNode.refresh_token_expires_in || 0);
+    const accessExpiresAt =
+      accessExpRaw > 1e11 ? accessExpRaw : accessExpRaw > 1e8 ? accessExpRaw * 1000 : now + accessExpRaw * 1000;
+    const refreshExpiresAt =
+      refreshExpRaw > 1e11
+        ? refreshExpRaw
+        : refreshExpRaw > 1e8
+          ? refreshExpRaw * 1000
+          : now + refreshExpRaw * 1000;
+    const sellerId = String(dataNode.seller_id || "");
+
+    const shops = await resolveShopList(appKey, appSecret, accessToken);
+    if (shops.length === 0) {
+      return c.text("No authorized shops returned from TikTok.", 400);
+    }
+
+    for (const shop of shops) {
+      const existing =
+        (await supabaseQuery<TiktokAuthRow>(c.env, "tiktok_auth", {
+          select: "id,sync_start_date",
+          filters: { id: shop.shop_id },
+          single: true,
+        })) || null;
+
+      const payload = {
+        id: shop.shop_id,
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        access_token_expires_at: accessExpiresAt,
+        refresh_token_expires_at: refreshExpiresAt,
+        seller_name: shop.name,
+        seller_id: sellerId || shop.shop_id,
+        shop_cipher: shop.cipher,
+        app_key: appKey,
+        updated_at: now,
+        sync_start_date: existing?.sync_start_date ? Number(existing.sync_start_date) : now,
+      };
+
+      if (existing) {
+        await supabaseQuery(c.env, "tiktok_auth", {
+          method: "PATCH",
+          filters: { id: shop.shop_id },
+          body: payload,
+        });
+      } else {
+        await supabaseQuery(c.env, "tiktok_auth", {
+          method: "POST",
+          body: payload,
+        });
+      }
+    }
+
+    await invalidateTableCache(c.env, "tiktok_auth");
+
+    return c.html(
+      `<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;">
+        <h2>Orbit TikTok Shop Authorized</h2>
+        <p>Authorized shops: ${shops.map((s) => s.name).join(", ")}</p>
+        <p>You can close this window.</p>
+      </body></html>`
+    );
+  } catch (err) {
+    return c.text(err instanceof Error ? err.message : "OAuth callback failed", 500);
+  }
+});
+
+// POST /api/tiktok/webhook — Real-time TikTok Shop Webhook for Orbit App
+tiktokRoutes.post("/webhook", async (c) => {
+  try {
+    const rawBody = await c.req.text();
+    const authHeader = c.req.header("Authorization") || null;
+    const { appKey, appSecret } = await getOrbitTiktokAppCreds(c.env);
+
+    if (appKey && appSecret && authHeader) {
+      const ok = await verifyTikTokWebhookSignature(rawBody, authHeader, appKey, appSecret);
+      if (!ok) {
+        return c.json({ success: false, error: "Invalid signature" }, 401);
+      }
+    }
+
+    const payload = safeParseJson<Record<string, unknown>>(rawBody, {});
+    const isStatusEvent = payload.event === "ORDER_STATUS_CHANGE" || payload.type === 1;
+    const dataNode = (payload.data as Record<string, unknown> | undefined) || {};
+    const orderId = String(dataNode.order_id || "").trim();
+    const shopId = String(payload.shop_id || "").trim();
+
+    if (isStatusEvent && orderId && shopId && appKey && appSecret) {
+      c.executionCtx.waitUntil(
+        (async () => {
+          try {
+            const [settingsRows, shopAuth] = await Promise.all([
+              supabaseQuery<TiktokSettingsRow[]>(c.env, "tiktok_settings", {
+                filters: { id: "global" },
+                limit: 1,
+              }),
+              supabaseQuery<TiktokAuthTokenRow>(c.env, "tiktok_auth", {
+                filters: { id: shopId },
+                single: true,
+              }),
+            ]);
+
+            if (!shopAuth || shopAuth.app_key !== appKey) return;
+
+            const token = await ensureValidAccessToken(c.env, shopAuth, appKey, appSecret);
+            if (!token) return;
+
+            const ts = Math.floor(Date.now() / 1000).toString();
+            const pathStr = "/order/202309/orders";
+            const qParams: Record<string, string> = {
+              app_key: appKey,
+              timestamp: ts,
+              ids: orderId,
+              ...(shopAuth.shop_cipher ? { shop_cipher: shopAuth.shop_cipher } : {}),
+            };
+            const sign = await generateTikTokSignature(pathStr, qParams, appSecret);
+            const qs = new URLSearchParams({ ...qParams, sign }).toString();
+            const orderRes = await fetch(`https://open-api.tiktokglobalshop.com${pathStr}?${qs}`, {
+              headers: { "x-tts-access-token": token },
+            });
+            const orderJson = (await orderRes.json().catch(() => ({}))) as {
+              code?: number;
+              data?: { orders?: Array<Record<string, unknown>> };
+            };
+            const detail = orderJson.data?.orders?.[0];
+            if (!detail) return;
+
+            const now = Date.now();
+            const existingOrder = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+              filters: { id: orderId },
+              single: true,
+            });
+            const prevRaw = existingOrder
+              ? safeParseJson<Record<string, unknown>>(existingOrder.raw_data, {})
+              : {};
+
+            const nextRaw: Record<string, unknown> = {
+              ...prevRaw,
+              id: orderId,
+              shop_id: shopId,
+              shop_name: shopAuth.seller_name || prevRaw.shop_name || "",
+              actual_status: String(detail.status || prevRaw.actual_status || ""),
+              create_time: normalizeCreateTimeMs(detail.create_time || prevRaw.create_time || now),
+              tracking_number: String(detail.tracking_number || prevRaw.tracking_number || "N/A"),
+              shipping_provider: String(detail.shipping_provider || prevRaw.shipping_provider || "N/A"),
+              total_amount: String(
+                (detail.payment as Record<string, unknown> | undefined)?.total_amount ||
+                  prevRaw.total_amount ||
+                  "0"
+              ),
+              currency: String(
+                (detail.payment as Record<string, unknown> | undefined)?.currency ||
+                  prevRaw.currency ||
+                  "SGD"
+              ),
+              items: Array.isArray(detail.line_items) ? detail.line_items : prevRaw.items || [],
+            };
+
+            const isAutoAwb = Boolean(settingsRows?.[0]?.webhook_auto_awb);
+            if (isAutoAwb && String(detail.status || "").toUpperCase() === "AWAITING_SHIPMENT") {
+              const pkgs = Array.isArray(detail.packages)
+                ? (detail.packages as Array<Record<string, unknown>>)
+                : [];
+              const packageId = String(pkgs[0]?.id || "");
+              if (packageId) {
+                const shipTs = Math.floor(Date.now() / 1000).toString();
+                const shipPath = `/fulfillment/202309/packages/${packageId}/ship`;
+                const shipParams: Record<string, string> = {
+                  app_key: appKey,
+                  timestamp: shipTs,
+                  ...(shopAuth.shop_cipher ? { shop_cipher: shopAuth.shop_cipher } : {}),
+                };
+                const shipBody = { handover_method: "PICKUP" };
+                const shipSign = await generateTikTokSignature(shipPath, shipParams, appSecret, shipBody);
+                const shipQs = new URLSearchParams({ ...shipParams, sign: shipSign }).toString();
+                await fetch(`https://open-api.tiktokglobalshop.com${shipPath}?${shipQs}`, {
+                  method: "POST",
+                  headers: {
+                    "x-tts-access-token": token,
+                    "Content-Type": "application/json",
+                  },
+                  body: JSON.stringify(shipBody),
+                }).catch(() => {});
+              }
+            }
+
+            if (existingOrder) {
+              await supabaseQuery(c.env, "tiktok_orders", {
+                method: "PATCH",
+                filters: { id: orderId },
+                body: {
+                  raw_data: JSON.stringify(nextRaw),
+                  updated_at: now,
+                },
+              });
+            } else {
+              await supabaseQuery(c.env, "tiktok_orders", {
+                method: "POST",
+                body: {
+                  id: orderId,
+                  create_time: nextRaw.create_time,
+                  updated_at: now,
+                  is_printed: false,
+                  raw_data: JSON.stringify(nextRaw),
+                  pack_data: JSON.stringify({ status: "Unpacked" }),
+                  logs: JSON.stringify([
+                    {
+                      action: "Order Webhook",
+                      actionBy: "Orbit Webhook",
+                      remark: `Status: ${nextRaw.actual_status}`,
+                      timestamp: now,
+                    },
+                  ]),
+                },
+              });
+            }
+            await invalidateTableCache(c.env, "tiktok_orders_recent");
+          } catch (bgErr) {
+            console.error("Orbit TikTok webhook background error:", bgErr);
+          }
+        })()
+      );
+    }
+
+    return c.json({ success: true, message: "Webhook accepted" });
+  } catch (err) {
+    return c.json(
+      { success: false, error: err instanceof Error ? err.message : "Webhook failed" },
+      500
+    );
+  }
 });

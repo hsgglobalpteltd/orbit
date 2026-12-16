@@ -15,7 +15,10 @@ import {
   TextInput,
 } from '@mantine/core';
 import {
+  IconAlertCircle,
   IconAlertTriangle,
+  IconBolt,
+  IconBoltOff,
   IconCamera,
   IconCheck,
   IconListCheck,
@@ -25,7 +28,6 @@ import {
   IconReportAnalytics,
   IconX,
 } from '@tabler/icons-react';
-import { AlertCircle, Flashlight, FlashlightOff } from 'lucide-react';
 import Quagga from '@ericblade/quagga2';
 import { useAuth } from '../../core/context/AuthContext';
 import { AppDrawer, type AppDrawerItem } from '../../core/ui/AppDrawer';
@@ -1392,7 +1394,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         onClick={() => setPhotoOrder(ord)}
                         aria-label="View pack photos"
                       >
-                        <AlertCircle size={18} />
+                        <IconAlertCircle size={18} />
                       </ActionIcon>
                       <Button
                         size="xs"
@@ -1575,7 +1577,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     onClick={() => void toggleTorch()}
                     aria-label="Toggle flashlight"
                   >
-                    {torchOn ? <Flashlight size={22} /> : <FlashlightOff size={22} />}
+                    {torchOn ? <IconBolt size={22} /> : <IconBoltOff size={22} />}
                   </ActionIcon>
                 )}
                 <ActionIcon

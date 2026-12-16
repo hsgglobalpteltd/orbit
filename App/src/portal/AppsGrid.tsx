@@ -1,6 +1,6 @@
 import React from 'react';
 import { Box, Center, SimpleGrid, Stack, Text, UnstyledButton } from '@mantine/core';
-import { IconPackage, IconShoppingBag, IconTruck } from '@tabler/icons-react';
+import { IconBrandTiktok, IconPackage, IconTruck } from '@tabler/icons-react';
 import { APP_REGISTRY, type AppRegistryItem } from '../core/types/auth';
 import { useAuth } from '../core/context/AuthContext';
 
@@ -45,44 +45,41 @@ export const AppsGrid: React.FC<AppsGridProps> = ({ onSelectApp }) => {
   }
 
   return (
-    <SimpleGrid cols={3} spacing="sm" w="100%">
+    <SimpleGrid cols={3} spacing="md" mt="xs" w="100%">
       {authorizedApps.map((app) => (
         <UnstyledButton
           key={app.id}
           onClick={() => onSelectApp(app)}
-          p="md"
+          py="xs"
+          px={4}
           style={{
-            aspectRatio: '1 / 1',
-            backgroundColor: '#FFFFFF',
-            border: '1px solid #E2E8F0',
-            borderRadius: 10,
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'center',
-            justifyContent: 'center',
-            gap: 10,
+            justifyContent: 'flex-start',
+            gap: 8,
           }}
         >
           <Box
-            w={46}
-            h={46}
+            w={64}
+            h={64}
             style={{
-              backgroundColor: app.bgLight,
-              borderRadius: '50%',
+              backgroundColor: app.themeColor,
+              borderRadius: 18,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
             {app.iconName === 'Truck' ? (
-              <IconTruck size={24} stroke={1.8} color={app.themeColor} />
+              <IconTruck size={30} stroke={1.8} color="#FFFFFF" />
             ) : app.iconName === 'ShoppingBag' ? (
-              <IconShoppingBag size={24} stroke={1.8} color={app.themeColor} />
+              <IconBrandTiktok size={30} stroke={1.8} color="#FFFFFF" />
             ) : (
-              <IconPackage size={24} stroke={1.8} color={app.themeColor} />
+              <IconPackage size={30} stroke={1.8} color="#FFFFFF" />
             )}
           </Box>
-          <Text size="xs" fw={700} c="dark" ta="center" lh={1.2}>
+          <Text size="xs" fw={600} c="dark" ta="center" lh={1.2}>
             {app.label}
           </Text>
         </UnstyledButton>

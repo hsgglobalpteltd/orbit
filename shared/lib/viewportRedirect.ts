@@ -1,4 +1,6 @@
 const MOBILE_BREAKPOINT_PX = 768;
+const DEFAULT_LIVE_OP_URL = "https://orbit.hsgglobal.sg";
+const DEFAULT_LIVE_OA_URL = "https://orbitapp.hsgglobal.sg";
 
 type ViteEnv = {
   DEV?: boolean;
@@ -13,7 +15,8 @@ function resolveTargetUrl(
   envValue: string | undefined,
   devPort: number,
   fromPrefix: string,
-  toPrefix: string
+  toPrefix: string,
+  defaultLiveUrl: string
 ): string {
   const configured = typeof envValue === "string" ? envValue.trim() : "";
   if (configured) return configured;
@@ -25,6 +28,7 @@ function resolveTargetUrl(
     if (hostname.startsWith(fromPrefix)) {
       return `${protocol}//${toPrefix}${hostname.slice(fromPrefix.length)}`;
     }
+    return defaultLiveUrl;
   }
   return "";
 }
@@ -51,7 +55,8 @@ export function enforceDesktopOrForwardToOA(): boolean {
     viteEnv.VITE_OA_URL,
     5174,
     "panel.",
-    "app."
+    "app.",
+    DEFAULT_LIVE_OA_URL
   );
   if (window.innerWidth < MOBILE_BREAKPOINT_PX && forwardTo(targetUrl)) {
     return true;
@@ -78,7 +83,8 @@ export function forwardToOrbitPanel(): boolean {
     viteEnv.VITE_OP_URL,
     5173,
     "app.",
-    "panel."
+    "panel.",
+    DEFAULT_LIVE_OP_URL
   );
   return forwardTo(targetUrl);
 }

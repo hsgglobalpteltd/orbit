@@ -165,6 +165,84 @@ documentsRoutes.post("/letterhead/allocate", async (c) => {
   });
 });
 
+// POST /api/documents/letterhead/extract-pdf — Convert uploaded PDF to clean semantic HTML (preserving tables & headings)
+documentsRoutes.post("/letterhead/extract-pdf", async (c) => {
+  const account = await resolveSessionAccount(
+    c.env,
+    c.req.header("Authorization")
+  );
+  if (!account) {
+    return c.json({ error: "Unauthorized." }, 401);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { pdf_base64?: string };
+  const rawB64 = String(body.pdf_base64 || "").trim();
+  const base64Data = rawB64.includes(",") ? rawB64.split(",").pop() || "" : rawB64;
+  if (!base64Data) {
+    return c.json({ error: "pdf_base64 is required." }, 400);
+  }
+
+  const keyRows = await supabaseQuery<Array<Record<string, unknown>>>(
+    c.env,
+    "setting_api",
+    { filters: { id: "Gemini_API" }, limit: 1 }
+  );
+  const apiKey = String(
+    keyRows?.[0]?.api_key ?? keyRows?.[0]?.value ?? keyRows?.[0]?.key ?? ""
+  ).trim();
+  if (!apiKey) {
+    return c.json({ error: "Gemini API key is not configured in Settings." }, 500);
+  }
+
+  const prompt = `Convert this PDF document into clean semantic HTML for a rich-text letterhead editor.
+Rules:
+1. Return ONLY a JSON object with a single key "html": { "html": "..." }.
+2. Use only clean HTML tags: <h1>, <h2>, <h3>, <p>, <strong>, <em>, <u>, <ul>, <ol>, <li>, <table>, <thead>, <tbody>, <tr>, <th>, <td>.
+3. Preserve all tables accurately using <table>, <thead>, <tbody>, <tr>, <th>, and <td> — do NOT flatten tables into paragraphs.
+4. Preserve headings (<h2>/<h3>), bold text (<strong>), and bullet/numbered lists.
+5. Do not include inline styles, <style>, <script>, or markdown code fences.`;
+
+  const models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"];
+  let lastError = "";
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              { inline_data: { mime_type: "application/pdf", data: base64Data } },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: "application/json",
+        },
+      }),
+    });
+    if (!res.ok) {
+      lastError = await res.text().catch(() => `HTTP ${res.status}`);
+      continue;
+    }
+    const json = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+    if (!rawText.trim()) continue;
+    try {
+      const parsed = JSON.parse(rawText) as { html?: string };
+      const html = String(parsed?.html || "").trim();
+      if (html) return c.json({ html });
+    } catch {
+      return c.json({ html: rawText.trim() });
+    }
+  }
+  return c.json({ error: lastError || "Failed to extract PDF content." }, 502);
+});
+
 // GET /api/documents?category=company|personal|buyer|supplier
 documentsRoutes.get("/", async (c) => {
   const account = await resolveSessionAccount(

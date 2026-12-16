@@ -26,6 +26,7 @@ import {
   applyConsignmentInventoryMovement,
   type ConsignmentOrderRecord,
 } from "./consignment";
+import { getTiktokPendingCount } from "./tiktok";
 
 export interface OrderLineItem {
   sku: string;
@@ -2409,7 +2410,15 @@ ordersRoutes.post("/batch-po", async (c) => {
 // GET /api/orders/pending-counts (Lightweight counts for sidebar menu & Pending tabs)
 ordersRoutes.get("/pending-counts", async (c) => {
   const counts = await cachedKvValue(c.env, "orders_pending_counts_v1", 0, async () => {
-    const [b2bPendingRes, b2bIssueRes, b2bManageRes, nsManageRes, consManageRes] = await Promise.all([
+    const [
+      b2bPendingRes,
+      b2bIssueRes,
+      b2bManageRes,
+      nsManageRes,
+      consManageRes,
+      consPendingRes,
+      tiktokPendingCount,
+    ] = await Promise.all([
       supabasePagedQuery<{ doc_number: string }>(c.env, "orders", {
         select: "doc_number",
         filters: { channel: "B2B", status: "Pending" },
@@ -2442,12 +2451,20 @@ ordersRoutes.get("/pending-counts", async (c) => {
         rawParams: ["supplier_id=eq.HSG", "status=eq.In Progress"],
         limit: 1,
       }),
+      supabasePagedQuery<{ id: string }>(c.env, "consignment_orders", {
+        select: "id",
+        filters: { status: "Pending" },
+        limit: 1,
+      }),
+      getTiktokPendingCount(c.env).catch(() => 0),
     ]);
 
     return {
       b2b_pending: b2bPendingRes.total,
       b2b_issue: b2bIssueRes.total,
       manage_pending: b2bManageRes.total + nsManageRes.total + consManageRes.total,
+      tiktok_pending: tiktokPendingCount,
+      consignment_pending: consPendingRes.total,
     };
   });
 
@@ -3408,7 +3425,7 @@ ordersRoutes.patch("/:docNumber/fulfillment", async (c) => {
       invalidateTableCache(c.env, "consignment_orders"),
       invalidateTableCache(c.env, "consignment_inventory"),
       invalidateTableCache(c.env, "consignment_ledger"),
-      invalidateKvKeys(c.env, ["orders_pending_counts"]),
+      invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
     ]);
     return c.json({ order: updatedCons });
   }

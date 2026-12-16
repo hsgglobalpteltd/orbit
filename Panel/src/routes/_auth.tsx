@@ -40,6 +40,8 @@ export function AuthShellLayout() {
   });
   const managePendingCount = pendingCountsQuery.data?.manage_pending || 0;
   const b2bPendingCount = pendingCountsQuery.data?.b2b_pending || 0;
+  const tiktokPendingCount = pendingCountsQuery.data?.tiktok_pending || 0;
+  const consignmentPendingCount = pendingCountsQuery.data?.consignment_pending || 0;
   const [forceSpin, setForceSpin] = useState(false);
   const spinTimerRef = useRef<number | null>(null);
 
@@ -71,7 +73,11 @@ export function AuthShellLayout() {
             ? managePendingCount
             : link.to === "/orders/b2b"
               ? b2bPendingCount
-              : 0,
+              : link.to === "/orders/tiktok"
+                ? tiktokPendingCount
+                : link.to === "/orders/consignment"
+                  ? consignmentPendingCount
+                  : 0,
       }));
     return {
       id: section.id,
