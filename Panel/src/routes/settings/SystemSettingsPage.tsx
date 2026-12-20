@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Card, Checkbox, Collapse, MultiSelect, NumberInput, PasswordInput, Radio, Select, SimpleGrid, Switch, TextInput } from "@mantine/core";
-import { IconChevronDown, IconChevronRight } from "@tabler/icons-react";
+import { IconChevronDown, IconChevronRight, IconPencil } from "@tabler/icons-react";
 import {
   Box,
   Button,
@@ -27,18 +28,27 @@ import {
   updateCompanyDetails,
   updateOrdersSetting,
   updateTiktokSettings,
+  updateTiktokShopBuyer,
+  verifyOwnPassword,
   type B2BFlowMode,
   type B2BPrintConfig,
   type B2BPrintRule,
   type PrintDocSlot,
 } from "@/lib/api";
+import { TerminalRegistrySection } from "./TerminalRegistrySection";
 import { invalidateSharedCompanyDetailsCache } from "../../../../shared/lib/companyDetails";
 import { writeLocalCache } from "../../../../shared/lib/local-cache";
 import { getStoredUser } from "@/lib/session";
 import {
+  approveLockSettingsChange,
+  approveStockCutoffChange,
+  fetchStockCutoffSettings,
   fetchWarehouseLockSettings,
-  updateWarehouseLockSettings,
+  requestLockSettingsChange,
+  requestStockCutoffChange,
 } from "@/lib/warehouseApi";
+import { PublicApiKeysCard } from "./PublicApiKeysCard";
+import { B2cRetailSettingsCard } from "./B2cRetailSettingsCard";
 
 function formatDateTimeDMY(ts?: number): string {
   if (!ts) return "-";
@@ -58,13 +68,43 @@ function flowLabel(mode: string): string {
     : "Finance First (Million DO & INV)";
 }
 
-export function GeneralSettingsPage() {
+export function SystemSettingsPage() {
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const currentUser = getStoredUser();
   const roleLower = String(currentUser?.role || "").trim().toLowerCase();
   const isAdministrator = roleLower === "administrator";
   const isManagerOrAbove =
     roleLower === "director" || roleLower === "manager" || roleLower === "administrator";
+
+  const [systemUnlocked, setSystemUnlocked] = useState(false);
+  const [gatePassword, setGatePassword] = useState("");
+  const [gateLoading, setGateLoading] = useState(false);
+  const [gateError, setGateError] = useState("");
+
+  useEffect(() => {
+    if (!isManagerOrAbove) {
+      void navigate({ to: "/setting/account" });
+    }
+  }, [isManagerOrAbove, navigate]);
+
+  const handleVerifySystemGate = async () => {
+    if (!gatePassword) {
+      setGateError("Please enter your password.");
+      return;
+    }
+    setGateLoading(true);
+    setGateError("");
+    try {
+      await verifyOwnPassword(gatePassword);
+      setSystemUnlocked(true);
+      setGatePassword("");
+    } catch (err) {
+      setGateError(err instanceof Error ? err.message : "Incorrect password.");
+    } finally {
+      setGateLoading(false);
+    }
+  };
 
   const [pendingMode, setPendingMode] = useState<B2BFlowMode | null>(null);
   const [currentPassword, setCurrentPassword] = useState("");
@@ -77,9 +117,33 @@ export function GeneralSettingsPage() {
   const [openWorkflowCard, setOpenWorkflowCard] = useState(false);
   const [openPortalEmailsCard, setOpenPortalEmailsCard] = useState(false);
   const [openTiktokCard, setOpenTiktokCard] = useState(false);
+  const [editingShopBuyer, setEditingShopBuyer] = useState<{
+    id: string;
+    name: string;
+    buyer_id: string;
+  } | null>(null);
   const [openVersionsCard, setOpenVersionsCard] = useState(false);
   const [openCompanyCard, setOpenCompanyCard] = useState(false);
-  const [openWarehouseLockCard, setOpenWarehouseLockCard] = useState(false);
+  const [openStockMgmtCard, setOpenStockMgmtCard] = useState(false);
+  const [cutoffInputDate, setCutoffInputDate] = useState("");
+  const [stockAuthModal, setStockAuthModal] = useState<{
+    kind:
+      | "lock_request"
+      | "lock_approve"
+      | "lock_reject"
+      | "cutoff_request"
+      | "cutoff_approve"
+      | "cutoff_reject";
+    title: string;
+    message: string;
+    lockPayload?: {
+      lock_enabled: boolean;
+      lock_mode: "3_months" | "custom_date";
+      lock_before_date: string;
+    };
+    cutoffDate?: string;
+  } | null>(null);
+  const [stockAuthPassword, setStockAuthPassword] = useState("");
   const [openPrintDocCard, setOpenPrintDocCard] = useState(false);
   const [printCfg, setPrintCfg] = useState<B2BPrintConfig>({
     enabled: false,
@@ -97,6 +161,54 @@ export function GeneralSettingsPage() {
     queryFn: fetchWarehouseLockSettings,
   });
 
+  const stockCutoffQuery = useQuery({
+    queryKey: ["stock-cutoff-settings"],
+    queryFn: fetchStockCutoffSettings,
+  });
+
+  const requestCutoffMutation = useMutation({
+    mutationFn: ({ date, password }: { date: string; password: string }) =>
+      requestStockCutoffChange(date, password),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["stock-cutoff-settings"] });
+      setStockAuthModal(null);
+      setStockAuthPassword("");
+      setCutoffInputDate(res.stock_cutoff_date || "");
+      notifications.show({
+        color: "green",
+        title: res.mode === "applied" ? "Stock Cut-Off Date Set" : "Approval Requested",
+        message:
+          res.mode === "applied"
+            ? `Stock Cut-Off Date is now ${res.stock_cutoff_date}.`
+            : "Pending approval from a second Admin/Manager.",
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({ color: "red", title: "Request Failed", message: err.message });
+    },
+  });
+
+  const approveCutoffMutation = useMutation({
+    mutationFn: ({ decision, password }: { decision: "approve" | "reject"; password: string }) =>
+      approveStockCutoffChange(decision, password),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["stock-cutoff-settings"] });
+      setStockAuthModal(null);
+      setStockAuthPassword("");
+      notifications.show({
+        color: res.decision === "approve" ? "green" : "orange",
+        title: res.decision === "approve" ? "Cut-Off Date Approved" : "Change Rejected",
+        message:
+          res.decision === "approve"
+            ? `Stock Cut-Off Date updated to ${res.stock_cutoff_date}.`
+            : "Pending cut-off date change was rejected.",
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({ color: "red", title: "Action Failed", message: err.message });
+    },
+  });
+
   useEffect(() => {
     const s = warehouseLockQuery.data?.settings;
     if (s) {
@@ -106,20 +218,54 @@ export function GeneralSettingsPage() {
     }
   }, [warehouseLockQuery.data]);
 
-  const saveWarehouseLockMutation = useMutation({
-    mutationFn: () =>
-      updateWarehouseLockSettings({
-        lock_enabled: whLockEnabled,
-        lock_mode: whLockMode,
-        lock_before_date: whLockDate,
+  useEffect(() => {
+    if (stockCutoffQuery.data?.stock_cutoff_date !== undefined) {
+      setCutoffInputDate(stockCutoffQuery.data.stock_cutoff_date || "");
+    }
+  }, [stockCutoffQuery.data?.stock_cutoff_date]);
+
+  const requestLockMutation = useMutation({
+    mutationFn: ({
+      payload,
+      password,
+    }: {
+      payload: { lock_enabled: boolean; lock_mode: "3_months" | "custom_date"; lock_before_date: string };
+      password: string;
+    }) =>
+      requestLockSettingsChange({
+        ...payload,
+        current_password: password,
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["warehouse-lock-settings"] });
-      queryClient.invalidateQueries({ queryKey: ["warehouse-transactions"] });
+      setStockAuthModal(null);
+      setStockAuthPassword("");
       notifications.show({
-        title: "Warehouse Lock Saved",
-        message: whLockEnabled ? "Warehouse period lock is active." : "Warehouse period is now open.",
+        title: "Period Lock Change Requested",
+        message: "Pending approval from a second Admin/Manager.",
         color: "green",
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({ title: "Error", message: err.message, color: "red" });
+    },
+  });
+
+  const approveLockMutation = useMutation({
+    mutationFn: ({ decision, password }: { decision: "approve" | "reject"; password: string }) =>
+      approveLockSettingsChange(decision, password),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["warehouse-lock-settings"] });
+      queryClient.invalidateQueries({ queryKey: ["warehouse-transactions"] });
+      setStockAuthModal(null);
+      setStockAuthPassword("");
+      notifications.show({
+        title: res.decision === "approve" ? "Period Lock Approved" : "Period Lock Rejected",
+        message:
+          res.decision === "approve"
+            ? "Warehouse period lock updated."
+            : "Pending period lock change was rejected.",
+        color: res.decision === "approve" ? "green" : "orange",
       });
     },
     onError: (err: Error) => {
@@ -288,7 +434,7 @@ export function GeneralSettingsPage() {
       notifications.show({
         color: "green",
         title: "Saved",
-        message: "B2B notification emails updated.",
+        message: "Trade notification emails updated.",
       });
     },
     onError: (err: Error) => {
@@ -330,8 +476,8 @@ export function GeneralSettingsPage() {
         color: "teal",
         title: "Print Settings Saved",
         message: res.setting.b2b_print_config?.enabled
-          ? "B2B Documentation print sequence is enabled."
-          : "B2B Documentation print sequence is disabled.",
+          ? "Trade Documentation print sequence is enabled."
+          : "Trade Documentation print sequence is disabled.",
       });
     },
     onError: (err: Error) => {
@@ -379,8 +525,8 @@ export function GeneralSettingsPage() {
         title: "Settings Saved",
         message:
           res.setting.b2b_flow_mode === "final_to_finance"
-            ? "B2B workflow changed to Final Data to Finance."
-            : "B2B workflow changed to Finance First.",
+            ? "Trade workflow changed to Final Data to Finance."
+            : "Trade workflow changed to Finance First.",
       });
     },
     onError: (err, _vars, ctx) => {
@@ -399,6 +545,59 @@ export function GeneralSettingsPage() {
   const currentMode = setting?.b2b_flow_mode || "finance_first";
   const logs = Array.isArray(setting?.logs) ? [...setting.logs].reverse() : [];
 
+  if (!isManagerOrAbove) {
+    return null;
+  }
+
+  if (!systemUnlocked) {
+    return (
+      <Modal
+        opened
+        onClose={() => void navigate({ to: "/setting/account" })}
+        title="System Access Verification"
+        size="sm"
+        centered
+      >
+        <Stack gap="sm">
+          <Text size="xs" c="dimmed">
+            Re-enter your account password to access System settings.
+          </Text>
+          <PasswordInput
+            label="Password"
+            placeholder="Enter your password"
+            size="xs"
+            autoFocus
+            value={gatePassword}
+            error={gateError || undefined}
+            onChange={(e) => {
+              setGatePassword(e.currentTarget.value);
+              if (gateError) setGateError("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleVerifySystemGate();
+            }}
+          />
+          <Group justify="flex-end" mt="xs">
+            <Button
+              variant="default"
+              size="xs"
+              onClick={() => void navigate({ to: "/setting/account" })}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="xs"
+              loading={gateLoading}
+              onClick={() => void handleVerifySystemGate()}
+            >
+              Verify &amp; Enter
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
+    );
+  }
+
   return (
     <Paper withBorder h="100%" style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}>
       <Group
@@ -409,10 +608,10 @@ export function GeneralSettingsPage() {
       >
         <Box>
           <Text size="md" fw={700}>
-            General Settings
+            System
           </Text>
           <Text size="xs" c="dimmed">
-            Configure system workflow preferences and order processing rules.
+            Configure system workflow preferences, TikTok terminals, and platform rules.
           </Text>
         </Box>
       </Group>
@@ -434,7 +633,7 @@ export function GeneralSettingsPage() {
                 </Box>
                 <Box>
                   <Text size="sm" fw={700}>
-                    B2B Orders Workflow
+                    Trade Orders Workflow
                   </Text>
                   <Text size="xs" c="dimmed">
                     Choose whether DO &amp; INV are generated in Million first, or generated directly
@@ -514,6 +713,7 @@ export function GeneralSettingsPage() {
           </Stack>
         </Card>
 
+
         <Card withBorder radius="md" p="md">
           <Stack gap="sm">
             <Group
@@ -521,18 +721,18 @@ export function GeneralSettingsPage() {
               align="flex-start"
               wrap="nowrap"
               style={{ cursor: "pointer", userSelect: "none" }}
-              onClick={() => setOpenWarehouseLockCard((prev) => !prev)}
+              onClick={() => setOpenStockMgmtCard((prev) => !prev)}
             >
               <Group gap="xs" align="flex-start" wrap="nowrap">
                 <Box mt={2}>
-                  {openWarehouseLockCard ? <IconChevronDown size={16} /> : <IconChevronRight size={16} />}
+                  {openStockMgmtCard ? <IconChevronDown size={16} /> : <IconChevronRight size={16} />}
                 </Box>
                 <Box>
                   <Text size="sm" fw={700}>
-                    Warehouse Period Lock
+                    Stock Management
                   </Text>
                   <Text size="xs" c="dimmed">
-                    Lock past Manage Stock transactions from being edited or deleted (default: older than 3 months).
+                    Manage stock period lock and stock cut-off date.
                   </Text>
                 </Box>
               </Group>
@@ -543,62 +743,295 @@ export function GeneralSettingsPage() {
               )}
             </Group>
 
-            <Collapse expanded={openWarehouseLockCard}>
-              <Stack gap="sm" pt="xs">
-                <Switch
-                  label={whLockEnabled ? "Period Lock Active (Locked)" : "Period Open (All Dates Editable)"}
-                  checked={whLockEnabled}
-                  disabled={!isManagerOrAbove}
-                  onChange={(e) => setWhLockEnabled(e.currentTarget.checked)}
-                />
-                {whLockEnabled && (
-                  <Radio.Group
-                    value={whLockMode}
-                    onChange={(v) => setWhLockMode(v === "custom_date" ? "custom_date" : "3_months")}
-                  >
-                    <Stack gap="xs">
-                      <Radio
-                        value="3_months"
-                        disabled={!isManagerOrAbove}
-                        label="Default: Lock data older than 3 months"
+            <Collapse expanded={openStockMgmtCard}>
+              <Stack gap="md" pt="xs">
+                {/* 1. Period Lock */}
+                <Stack gap="xs">
+                  <Group justify="space-between" align="center" wrap="nowrap">
+                    <Text size="xs" fw={700}>
+                      Period Lock
+                    </Text>
+                    <Text size="xs" c="dimmed">
+                      Updated by {warehouseLockQuery.data?.settings?.updated_by || "System"}
+                    </Text>
+                  </Group>
+
+                  <Group align="flex-end" gap="sm" wrap="wrap">
+                    <Switch
+                      label={whLockEnabled ? "Period Lock Active" : "Period Open"}
+                      checked={whLockEnabled}
+                      disabled={!isManagerOrAbove || Boolean(warehouseLockQuery.data?.settings?.lock_pending)}
+                      onChange={(e) => {
+                        const nextEnabled = e.currentTarget.checked;
+                        setWhLockEnabled(nextEnabled);
+                        setStockAuthPassword("");
+                        setStockAuthModal({
+                          kind: "lock_request",
+                          title: "Confirm Period Lock Change",
+                          message: `Changing Period Lock to ${nextEnabled ? "Active" : "Open"}. Enter your current password to submit for approval.`,
+                          lockPayload: {
+                            lock_enabled: nextEnabled,
+                            lock_mode: whLockMode,
+                            lock_before_date: whLockDate,
+                          },
+                        });
+                      }}
+                    />
+
+                    {whLockEnabled && (
+                      <Select
+                        size="xs"
+                        w={240}
+                        disabled={!isManagerOrAbove || Boolean(warehouseLockQuery.data?.settings?.lock_pending)}
+                        data={[
+                          { value: "3_months", label: "Lock data older than 3 months" },
+                          { value: "custom_date", label: "Lock data before specific date" },
+                        ]}
+                        value={whLockMode}
+                        onChange={(v) => {
+                          const nextMode = v === "custom_date" ? "custom_date" : "3_months";
+                          setWhLockMode(nextMode);
+                          if (nextMode === "3_months") {
+                            setStockAuthPassword("");
+                            setStockAuthModal({
+                              kind: "lock_request",
+                              title: "Confirm Period Lock Change",
+                              message: "Switching Period Lock to older than 3 months. Enter your current password to submit for approval.",
+                              lockPayload: {
+                                lock_enabled: whLockEnabled,
+                                lock_mode: nextMode,
+                                lock_before_date: whLockDate,
+                              },
+                            });
+                          }
+                        }}
                       />
-                      <Radio
-                        value="custom_date"
-                        disabled={!isManagerOrAbove}
-                        label="Lock data before specific date"
+                    )}
+
+                    {whLockEnabled && whLockMode === "custom_date" && (
+                      <TextInput
+                        type="date"
+                        size="xs"
+                        w={175}
+                        leftSection={<IconPencil size={13} />}
+                        disabled={!isManagerOrAbove || Boolean(warehouseLockQuery.data?.settings?.lock_pending)}
+                        value={whLockDate}
+                        onChange={(e) => {
+                          const nextDate = e.currentTarget.value;
+                          setWhLockDate(nextDate);
+                          if (/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+                            setStockAuthPassword("");
+                            setStockAuthModal({
+                              kind: "lock_request",
+                              title: "Confirm Period Lock Date",
+                              message: `Locking data before ${nextDate.split("-").reverse().join("/")}. Enter your current password to submit for approval.`,
+                              lockPayload: {
+                                lock_enabled: whLockEnabled,
+                                lock_mode: "custom_date",
+                                lock_before_date: nextDate,
+                              },
+                            });
+                          }
+                        }}
                       />
-                    </Stack>
-                  </Radio.Group>
-                )}
-                {whLockEnabled && whLockMode === "custom_date" && (
-                  <TextInput
-                    label="Lock Before Date"
-                    type="date"
-                    size="xs"
-                    w={180}
-                    disabled={!isManagerOrAbove}
-                    value={whLockDate}
-                    onChange={(e) => setWhLockDate(e.currentTarget.value)}
-                  />
-                )}
-                <Group justify="space-between" align="center">
-                  <Text size="xs" c="dimmed">
-                    Last Updated By: <strong>{warehouseLockQuery.data?.settings?.updated_by || "System"}</strong>
-                  </Text>
-                  {isManagerOrAbove && (
-                    <Button
-                      size="xs"
-                      loading={saveWarehouseLockMutation.isPending}
-                      onClick={() => saveWarehouseLockMutation.mutate()}
+                    )}
+                  </Group>
+
+                  {warehouseLockQuery.data?.settings?.lock_pending && (
+                    <Box
+                      p="sm"
+                      style={{
+                        border: "1px solid var(--mantine-color-default-border)",
+                        borderRadius: "var(--mantine-radius-default)",
+                      }}
                     >
-                      Save Lock Setting
-                    </Button>
+                      <Stack gap="xs">
+                        <Text size="xs" fw={600}>
+                          Pending Period Lock Change:{" "}
+                          {warehouseLockQuery.data.settings.lock_pending.lock_enabled
+                            ? warehouseLockQuery.data.settings.lock_pending.lock_mode === "custom_date"
+                              ? `Lock before ${warehouseLockQuery.data.settings.lock_pending.lock_before_date}`
+                              : "Lock older than 3 months"
+                            : "Period Open"}
+                        </Text>
+                        <Text size="xs" c="dimmed">
+                          Requested by{" "}
+                          <strong>{warehouseLockQuery.data.settings.lock_pending.requested_by}</strong> on{" "}
+                          {formatDateTimeDMY(warehouseLockQuery.data.settings.lock_pending.requested_at)}
+                        </Text>
+                        {String(currentUser?.id || "") ===
+                          String(warehouseLockQuery.data.settings.lock_pending.requested_by_id || "") ||
+                        String(currentUser?.name || "").trim().toLowerCase() ===
+                          String(warehouseLockQuery.data.settings.lock_pending.requested_by || "")
+                            .trim()
+                            .toLowerCase() ? (
+                          <Text size="xs" c="dimmed">
+                            Waiting for a different Admin or Manager to approve with their password.
+                          </Text>
+                        ) : (
+                          isManagerOrAbove && (
+                            <Group gap="xs" wrap="wrap">
+                              <Button
+                                size="xs"
+                                onClick={() => {
+                                  setStockAuthPassword("");
+                                  setStockAuthModal({
+                                    kind: "lock_approve",
+                                    title: "Approve Period Lock Change",
+                                    message: "Enter your current password to approve this period lock change.",
+                                  });
+                                }}
+                              >
+                                Approve Change
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="default"
+                                onClick={() => {
+                                  setStockAuthPassword("");
+                                  setStockAuthModal({
+                                    kind: "lock_reject",
+                                    title: "Reject Period Lock Change",
+                                    message: "Enter your current password to reject this period lock change.",
+                                  });
+                                }}
+                              >
+                                Reject
+                              </Button>
+                            </Group>
+                          )
+                        )}
+                      </Stack>
+                    </Box>
                   )}
-                </Group>
+                </Stack>
+
+                <Divider />
+
+                {/* 2. Stock Cut-Off Date */}
+                <Stack gap="xs">
+                  <Text size="xs" fw={700}>
+                    Stock Cut-Off Date
+                  </Text>
+                  <Text size="xs" c="dimmed">
+                    Orders &amp; documents dated before this date will not deduct or add stock.
+                  </Text>
+
+                  {stockCutoffQuery.data?.stock_cutoff_pending ? (
+                    <Box
+                      p="sm"
+                      style={{
+                        border: "1px solid var(--mantine-color-default-border)",
+                        borderRadius: "var(--mantine-radius-default)",
+                      }}
+                    >
+                      <Stack gap="xs">
+                        <Text size="xs" fw={600}>
+                          Pending Change Request:{" "}
+                          {stockCutoffQuery.data.stock_cutoff_pending.requested_date
+                            .split("-")
+                            .reverse()
+                            .join("/")}
+                        </Text>
+                        <Text size="xs" c="dimmed">
+                          Requested by{" "}
+                          <strong>{stockCutoffQuery.data.stock_cutoff_pending.requested_by}</strong> on{" "}
+                          {formatDateTimeDMY(stockCutoffQuery.data.stock_cutoff_pending.requested_at)}
+                        </Text>
+                        {String(currentUser?.id || "") ===
+                          String(stockCutoffQuery.data.stock_cutoff_pending.requested_by_id || "") ||
+                        String(currentUser?.name || "").trim().toLowerCase() ===
+                          String(stockCutoffQuery.data.stock_cutoff_pending.requested_by || "")
+                            .trim()
+                            .toLowerCase() ? (
+                          <Text size="xs" c="dimmed">
+                            Waiting for a different Admin or Manager to approve with their password.
+                          </Text>
+                        ) : (
+                          isManagerOrAbove && (
+                            <Group gap="xs" wrap="wrap">
+                              <Button
+                                size="xs"
+                                onClick={() => {
+                                  setStockAuthPassword("");
+                                  setStockAuthModal({
+                                    kind: "cutoff_approve",
+                                    title: "Approve Stock Cut-Off Date",
+                                    message: `Enter your current password to approve Stock Cut-Off Date (${stockCutoffQuery.data?.stock_cutoff_pending?.requested_date.split("-").reverse().join("/")}).`,
+                                  });
+                                }}
+                              >
+                                Approve Change
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="default"
+                                onClick={() => {
+                                  setStockAuthPassword("");
+                                  setStockAuthModal({
+                                    kind: "cutoff_reject",
+                                    title: "Reject Stock Cut-Off Date",
+                                    message: "Enter your current password to reject this cut-off date change.",
+                                  });
+                                }}
+                              >
+                                Reject
+                              </Button>
+                            </Group>
+                          )
+                        )}
+                      </Stack>
+                    </Box>
+                  ) : (
+                    <TextInput
+                      type="date"
+                      size="xs"
+                      w={190}
+                      leftSection={<IconPencil size={13} />}
+                      disabled={!isManagerOrAbove}
+                      value={cutoffInputDate}
+                      onChange={(e) => {
+                        const nextDate = e.currentTarget.value;
+                        setCutoffInputDate(nextDate);
+                        if (
+                          /^\d{4}-\d{2}-\d{2}$/.test(nextDate) &&
+                          nextDate !== (stockCutoffQuery.data?.stock_cutoff_date || "")
+                        ) {
+                          setStockAuthPassword("");
+                          setStockAuthModal({
+                            kind: "cutoff_request",
+                            title: stockCutoffQuery.data?.stock_cutoff_date
+                              ? "Request Stock Cut-Off Change"
+                              : "Confirm Stock Cut-Off Date",
+                            message: `Setting Stock Cut-Off Date to ${nextDate.split("-").reverse().join("/")}. Enter your current password to continue.`,
+                            cutoffDate: nextDate,
+                          });
+                        }
+                      }}
+                    />
+                  )}
+
+                  {Array.isArray(stockCutoffQuery.data?.stock_cutoff_logs) &&
+                    stockCutoffQuery.data.stock_cutoff_logs.length > 0 && (
+                      <Stack gap={4} pt="xs">
+                        <Text size="xs" fw={600} c="dimmed">
+                          Recent Cut-Off Logs
+                        </Text>
+                        {stockCutoffQuery.data.stock_cutoff_logs.slice(0, 6).map((lg, i) => (
+                          <Text key={i} size="xs" c="dimmed">
+                            {formatDateTimeDMY(lg.at)} · {lg.action} ({lg.date.split("-").reverse().join("/")}) by{" "}
+                            {lg.by}
+                            {lg.approved_by ? ` · Approved/Action by ${lg.approved_by}` : ""}
+                          </Text>
+                        ))}
+                      </Stack>
+                    )}
+                </Stack>
               </Stack>
             </Collapse>
           </Stack>
         </Card>
+
 
         <Card withBorder radius="md" p="md">
           <Stack gap="sm">
@@ -614,10 +1047,10 @@ export function GeneralSettingsPage() {
               </Box>
               <Box>
                 <Text size="sm" fw={700}>
-                  B2B Website Order &amp; Quote Notification Emails
+                  Trade Website Order &amp; Quote Notification Emails
                 </Text>
                 <Text size="xs" c="dimmed">
-                  Quote requests and new B2B orders from the website send email notifications to these addresses (up to 4 recipients).
+                  Quote requests and new Trade orders from the website send email notifications to these addresses (up to 4 recipients).
                 </Text>
               </Box>
             </Group>
@@ -652,6 +1085,7 @@ export function GeneralSettingsPage() {
             </Collapse>
           </Stack>
         </Card>
+
 
         <Card withBorder radius="md" p="md">
           <Stack gap="sm">
@@ -689,11 +1123,34 @@ export function GeneralSettingsPage() {
                       <Text size="xs" fw={600} mb={4}>
                         Connected TikTok Shops
                       </Text>
-                      <Stack gap={4}>
+                      <Stack gap={6}>
                         {(tiktokQuery.data?.shops || []).map((shop) => (
-                          <Text key={shop.id} size="xs" c="dimmed">
-                            • <strong>{shop.name}</strong> (ID: {shop.id})
-                          </Text>
+                          <Group key={shop.id} justify="space-between" align="center" wrap="nowrap">
+                            <Box>
+                              <Text size="xs" c="dimmed">
+                                • <strong>{shop.name}</strong> (ID: {shop.id})
+                              </Text>
+                              <Text size="xs" c="dimmed" pl={10}>
+                                Buyer: <strong>{shop.buyer_name || "Not Assigned"}</strong>
+                              </Text>
+                            </Box>
+                            {isManagerOrAbove && (
+                              <Button
+                                size="compact-xs"
+                                variant="default"
+                                leftSection={<IconPencil size={12} />}
+                                onClick={() =>
+                                  setEditingShopBuyer({
+                                    id: shop.id,
+                                    name: shop.name,
+                                    buyer_id: shop.buyer_id || "",
+                                  })
+                                }
+                              >
+                                Assign Buyer
+                              </Button>
+                            )}
+                          </Group>
                         ))}
                       </Stack>
                     </Box>
@@ -756,12 +1213,18 @@ export function GeneralSettingsPage() {
                         Save TikTok Settings
                       </Button>
                     </Group>
+
+                    <Divider my="xs" />
+
+                    <TerminalRegistrySection />
                   </>
                 )}
               </Stack>
             </Collapse>
           </Stack>
         </Card>
+
+        <B2cRetailSettingsCard buyers={buyersQuery.data?.buyers || []} />
 
         <Card withBorder radius="md" p="md">
           <Stack gap="sm">
@@ -845,15 +1308,10 @@ export function GeneralSettingsPage() {
                     Company Details
                   </Text>
                   <Text size="xs" c="dimmed">
-                    Address, email, and phone used on all official document headers (Administrator only).
+                    Address, email, and phone used on all official document headers.
                   </Text>
                 </Box>
               </Group>
-              <Text size="xs" c="dimmed">
-                {companyDetailsQuery.data?.updated_at
-                  ? formatDateTimeDMY(companyDetailsQuery.data.updated_at)
-                  : "HSG Global"}
-              </Text>
             </Group>
 
             <Collapse expanded={openCompanyCard}>
@@ -928,23 +1386,20 @@ export function GeneralSettingsPage() {
                 </Box>
                 <Box>
                   <Text size="sm" fw={700}>
-                    B2B Documentation (Print Sequence)
+                    Trade Documentation (Print Sequence)
                   </Text>
                   <Text size="xs" c="dimmed">
                     Configure per-buyer or default document sequence (DO, INV, Original PO) for MF Print Document.
                   </Text>
                 </Box>
               </Group>
-              <Text size="xs" fw={600} c={printCfg.enabled ? "teal" : "dimmed"} style={{ whiteSpace: "nowrap" }}>
-                {printCfg.enabled ? "ON" : "OFF"}
-              </Text>
             </Group>
 
             <Collapse expanded={openPrintDocCard}>
               <Stack gap="sm" pt="xs">
                 <Group justify="space-between" align="center">
                   <Switch
-                    label="Enable B2B Documentation Print Sequence"
+                    label="Enable Trade Documentation Print Sequence"
                     checked={printCfg.enabled}
                     disabled={!isManagerOrAbove}
                     onChange={(e) => {
@@ -1202,6 +1657,7 @@ export function GeneralSettingsPage() {
             </Collapse>
           </Stack>
         </Card>
+        <PublicApiKeysCard canEdit={isAdministrator} />
         </SimpleGrid>
       </Box>
 
@@ -1248,6 +1704,151 @@ export function GeneralSettingsPage() {
               }}
             >
               Confirm Change
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
+      <Modal
+        opened={Boolean(stockAuthModal)}
+        onClose={() => {
+          const s = warehouseLockQuery.data?.settings;
+          if (s) {
+            setWhLockEnabled(Boolean(s.lock_enabled));
+            setWhLockMode(s.lock_mode === "custom_date" ? "custom_date" : "3_months");
+            setWhLockDate(s.lock_before_date || "");
+          }
+          setCutoffInputDate(stockCutoffQuery.data?.stock_cutoff_date || "");
+          setStockAuthModal(null);
+          setStockAuthPassword("");
+        }}
+        title={stockAuthModal?.title || "Confirm Stock Management Change"}
+        size="sm"
+        centered
+      >
+        <Stack gap="sm">
+          <Text size="xs" c="dimmed">
+            {stockAuthModal?.message}
+          </Text>
+          <PasswordInput
+            label="Current Password"
+            placeholder="Enter current password"
+            required
+            value={stockAuthPassword}
+            onChange={(e) => setStockAuthPassword(e.currentTarget.value)}
+          />
+          <Group justify="flex-end" mt="xs">
+            <Button
+              variant="default"
+              size="xs"
+              onClick={() => {
+                const s = warehouseLockQuery.data?.settings;
+                if (s) {
+                  setWhLockEnabled(Boolean(s.lock_enabled));
+                  setWhLockMode(s.lock_mode === "custom_date" ? "custom_date" : "3_months");
+                  setWhLockDate(s.lock_before_date || "");
+                }
+                setCutoffInputDate(stockCutoffQuery.data?.stock_cutoff_date || "");
+                setStockAuthModal(null);
+                setStockAuthPassword("");
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="xs"
+              loading={
+                requestLockMutation.isPending ||
+                approveLockMutation.isPending ||
+                requestCutoffMutation.isPending ||
+                approveCutoffMutation.isPending
+              }
+              disabled={!stockAuthPassword}
+              onClick={() => {
+                if (!stockAuthModal) return;
+                if (stockAuthModal.kind === "lock_request" && stockAuthModal.lockPayload) {
+                  requestLockMutation.mutate({
+                    payload: stockAuthModal.lockPayload,
+                    password: stockAuthPassword,
+                  });
+                } else if (stockAuthModal.kind === "lock_approve") {
+                  approveLockMutation.mutate({ decision: "approve", password: stockAuthPassword });
+                } else if (stockAuthModal.kind === "lock_reject") {
+                  approveLockMutation.mutate({ decision: "reject", password: stockAuthPassword });
+                } else if (stockAuthModal.kind === "cutoff_request" && stockAuthModal.cutoffDate) {
+                  requestCutoffMutation.mutate({
+                    date: stockAuthModal.cutoffDate,
+                    password: stockAuthPassword,
+                  });
+                } else if (stockAuthModal.kind === "cutoff_approve") {
+                  approveCutoffMutation.mutate({ decision: "approve", password: stockAuthPassword });
+                } else if (stockAuthModal.kind === "cutoff_reject") {
+                  approveCutoffMutation.mutate({ decision: "reject", password: stockAuthPassword });
+                }
+              }}
+            >
+              Confirm
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
+      <Modal
+        opened={Boolean(editingShopBuyer)}
+        onClose={() => setEditingShopBuyer(null)}
+        title={`Assign Buyer — ${editingShopBuyer?.name || ""}`}
+        size="sm"
+        centered
+      >
+        <Stack gap="sm">
+          <Select
+            label="Company Buyer"
+            placeholder="Select Buyer..."
+            searchable
+            clearable
+            data={(buyersQuery.data?.buyers || []).map((b) => ({
+              value: b.id,
+              label: b.buyer_name,
+            }))}
+            value={editingShopBuyer?.buyer_id || null}
+            onChange={(val) =>
+              setEditingShopBuyer((prev) => (prev ? { ...prev, buyer_id: val || "" } : null))
+            }
+          />
+          <Group justify="flex-end" mt="xs">
+            <Button variant="default" size="xs" onClick={() => setEditingShopBuyer(null)}>
+              Cancel
+            </Button>
+            <Button
+              size="xs"
+              onClick={async () => {
+                if (!editingShopBuyer) return;
+                const matched = (buyersQuery.data?.buyers || []).find(
+                  (b) => b.id === editingShopBuyer.buyer_id
+                );
+                try {
+                  await updateTiktokShopBuyer(editingShopBuyer.id, {
+                    buyer_id: editingShopBuyer.buyer_id || "",
+                    buyer_name: matched?.buyer_name || "",
+                  });
+                  queryClient.invalidateQueries({ queryKey: ["tiktok", "settings"] });
+                  queryClient.invalidateQueries({ queryKey: ["tiktok", "shops"] });
+                  setEditingShopBuyer(null);
+                  notifications.show({
+                    color: "green",
+                    title: "Buyer Assigned",
+                    message: matched
+                      ? `Linked to ${matched.buyer_name}.`
+                      : "Buyer assignment cleared.",
+                  });
+                } catch (err) {
+                  notifications.show({
+                    color: "red",
+                    title: "Failed",
+                    message: err instanceof Error ? err.message : "Could not assign buyer.",
+                  });
+                }
+              }}
+            >
+              Save
             </Button>
           </Group>
         </Stack>

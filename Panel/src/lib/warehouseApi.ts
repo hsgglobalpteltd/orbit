@@ -169,12 +169,26 @@ export interface TiktokOutputItem {
   line_total?: number;
 }
 
+export interface TiktokOutputAdRecord {
+  id: string;
+  date: string;
+  amount: number;
+  image_url?: string;
+  image_name?: string;
+  created_at?: number;
+}
+
 export interface TiktokOutputRecord {
   id: string;
   output_month: string;
   shop_name: string;
+  buyer_name?: string;
+  billing_address?: string;
+  term_pay?: string;
   warehouse_id: string;
   warehouse_name: string;
+  customer_count?: number;
+  customer_paid_amount?: number;
   order_count: number;
   total_qty_ea: number;
   total_amount?: number;
@@ -185,9 +199,8 @@ export interface TiktokOutputRecord {
   invoice_number: string;
   invoice_amount: number;
   invoice_file_url: string;
-  payment_status: "Unpaid" | "Paid" | string;
-  payment_date: number | null;
-  payment_ref: string;
+  payment_proof_urls?: Array<{ name: string; url: string; uploaded_at?: number }>;
+  ads_records?: TiktokOutputAdRecord[];
   status: "Draft" | "Confirmed" | string;
   stock_out_at: number | null;
   created_by: string;
@@ -195,15 +208,27 @@ export interface TiktokOutputRecord {
   updated_at: number;
 }
 
+export interface TiktokOutputUnmappedOrder {
+  order_id: string;
+  create_time: number;
+  item_index: number;
+  product_name: string;
+  seller_sku: string;
+  quantity: number;
+}
+
 export interface TiktokOutputPreview {
   month: string;
   shop_id: string;
   shop_name: string;
+  customer_count?: number;
+  customer_paid_amount?: number;
   order_count: number;
   total_qty: number;
   total_amount: number;
   items: TiktokOutputItem[];
   unmapped_skus: string[];
+  unmapped_orders?: TiktokOutputUnmappedOrder[];
 }
 
 export function getSgTodayIso(): string {
@@ -359,11 +384,21 @@ export interface WarehouseTransactionRecord {
   updated_at: number;
 }
 
+export interface LockSettingsPending {
+  lock_enabled: boolean;
+  lock_mode: "3_months" | "custom_date" | string;
+  lock_before_date: string;
+  requested_by: string;
+  requested_by_id: string;
+  requested_at: number;
+}
+
 export interface WarehouseLockSettings {
   id: string;
   lock_enabled: boolean;
   lock_mode: "3_months" | "custom_date" | string;
   lock_before_date: string;
+  lock_pending?: LockSettingsPending | null;
   updated_by: string;
   updated_at: number;
 }
@@ -552,7 +587,10 @@ export function previewTiktokOutput(payload: {
 
 export function saveTiktokOutput(payload: {
   month: string;
+  shop_id?: string;
   shop_name: string;
+  customer_count?: number;
+  customer_paid_amount?: number;
   order_count: number;
   total_qty: number;
   total_amount: number;
@@ -563,6 +601,16 @@ export function saveTiktokOutput(payload: {
     {
       method: "POST",
       body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function refetchTiktokOutput(id: string) {
+  return apiFetch<{ ok: boolean; record: TiktokOutputRecord; unmapped_skus: string[] }>(
+    `/api/warehouse/tiktok-outputs/${encodeURIComponent(id)}/refetch`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
     }
   );
 }
@@ -583,8 +631,8 @@ export function uploadTiktokOutputInvoice(
     invoice_number?: string;
     invoice_amount?: number;
     file_base64?: string;
-    payment_status?: "Unpaid" | "Paid";
-    payment_ref?: string;
+    proof_files?: Array<{ name: string; base64: string }>;
+    existing_proof_urls?: Array<{ name: string; url: string; uploaded_at?: number }>;
   }
 ) {
   return apiFetch<{ ok: boolean; record: TiktokOutputRecord }>(
@@ -594,4 +642,587 @@ export function uploadTiktokOutputInvoice(
       body: JSON.stringify(payload),
     }
   );
+}
+
+export interface StockCutoffPending {
+  requested_date: string;
+  requested_by: string;
+  requested_by_id: string;
+  requested_at: number;
+}
+
+export interface StockCutoffLog {
+  action: string;
+  date: string;
+  by: string;
+  approved_by?: string;
+  at: number;
+}
+
+export interface StockCutoffSettingsResponse {
+  stock_cutoff_date: string;
+  stock_cutoff_pending: StockCutoffPending | null;
+  stock_cutoff_logs: StockCutoffLog[];
+}
+
+export function requestLockSettingsChange(payload: {
+  lock_enabled: boolean;
+  lock_mode: "3_months" | "custom_date";
+  lock_before_date: string;
+  current_password: string;
+}) {
+  return apiFetch<{ ok: boolean; settings: WarehouseLockSettings; lock_cutoff_ms: number | null }>(
+    "/api/warehouse/lock-settings/request",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function approveLockSettingsChange(
+  decision: "approve" | "reject",
+  currentPassword: string
+) {
+  return apiFetch<{
+    ok: boolean;
+    decision: "approve" | "reject";
+    settings: WarehouseLockSettings;
+    lock_cutoff_ms: number | null;
+  }>("/api/warehouse/lock-settings/approve", {
+    method: "POST",
+    body: JSON.stringify({ decision, current_password: currentPassword }),
+  });
+}
+
+export function fetchStockCutoffSettings() {
+  return apiFetch<StockCutoffSettingsResponse>("/api/warehouse/stock-cutoff");
+}
+
+export function requestStockCutoffChange(newDate: string, currentPassword: string) {
+  return apiFetch<StockCutoffSettingsResponse & { ok: boolean; mode: "applied" | "pending" }>(
+    "/api/warehouse/stock-cutoff/request",
+    {
+      method: "POST",
+      body: JSON.stringify({ new_date: newDate, current_password: currentPassword }),
+    }
+  );
+}
+
+export function approveStockCutoffChange(
+  decision: "approve" | "reject",
+  currentPassword: string
+) {
+  return apiFetch<StockCutoffSettingsResponse & { ok: boolean; decision: "approve" | "reject" }>(
+    "/api/warehouse/stock-cutoff/approve",
+    {
+      method: "POST",
+      body: JSON.stringify({ decision, current_password: currentPassword }),
+    }
+  );
+}
+
+export interface AccountingRefDocLink {
+  doc_type: string;
+  label: string;
+  doc_number: string;
+}
+
+export interface AccountingArchiveItem {
+  sku: string;
+  product_name: string;
+  qty: number;
+  unit_price: number;
+  tax_type?: "SR9" | "ZR" | string;
+  approved?: boolean;
+}
+
+export interface AccountingLogEntry {
+  action: string;
+  actionBy: string;
+  remark?: string;
+  timestamp: number;
+}
+
+export interface UnifiedTaxInvoiceRow {
+  id: string;
+  record_origin?: "flow" | "import" | string;
+  is_locked?: boolean;
+  is_mismatch?: boolean;
+  mismatch_reason?: string;
+  to_be_inspect?: boolean;
+  archive_month?: string;
+  doc_number: string;
+  invoice_number: string;
+  pending_million: boolean;
+  invoice_date: number;
+  source: "B2B" | "Cash Sales" | "TikTok" | "Consignment" | "Archive" | "Mismatch" | string;
+  buyer_id: string;
+  bill_to: string;
+  term_pay: string;
+  billing_address: string;
+  ref_document: string;
+  ref_docs?: AccountingRefDocLink[];
+  total: number;
+  source_record_id: string;
+  raw_data?: Record<string, unknown>;
+  edited_data?: Record<string, unknown> | null;
+  snapshot_payload?: { items?: AccountingArchiveItem[] };
+  logs?: AccountingLogEntry[];
+  b2b_order?: Record<string, unknown>;
+  tiktok_record?: TiktokOutputRecord & {
+    buyer_name?: string;
+    billing_address?: string;
+    term_pay?: string;
+  };
+}
+
+export interface UnifiedCreditNoteRow {
+  id: string;
+  record_origin?: "flow" | "import" | string;
+  is_locked?: boolean;
+  is_mismatch?: boolean;
+  mismatch_reason?: string;
+  to_be_inspect?: boolean;
+  archive_month?: string;
+  doc_number: string;
+  cn_number: string;
+  pending_million: boolean;
+  cn_date: number;
+  source: "B2B Return" | "Consignment Return" | "Archive" | "Mismatch" | string;
+  buyer_id: string;
+  bill_to: string;
+  term_pay: string;
+  billing_address: string;
+  ref_document: string;
+  ref_docs?: AccountingRefDocLink[];
+  total: number;
+  source_record_id: string;
+  raw_data?: Record<string, unknown>;
+  edited_data?: Record<string, unknown> | null;
+  snapshot_payload?: { items?: AccountingArchiveItem[] };
+  logs?: AccountingLogEntry[];
+  return_order?: Record<string, unknown>;
+}
+
+export function fetchTaxInvoices(params: { from_month?: string; to_month?: string; tab?: string } = {}) {
+  const qs = new URLSearchParams();
+  if (params.from_month) qs.set("from_month", params.from_month);
+  if (params.to_month) qs.set("to_month", params.to_month);
+  if (params.tab) qs.set("tab", params.tab);
+  const q = qs.toString();
+  return apiFetch<{ records: UnifiedTaxInvoiceRow[]; from_month: string; to_month: string }>(
+    `/api/accounting-docs/tax-invoices${q ? `?${q}` : ""}`
+  );
+}
+
+export function fetchCreditNotes(params: { from_month?: string; to_month?: string; tab?: string } = {}) {
+  const qs = new URLSearchParams();
+  if (params.from_month) qs.set("from_month", params.from_month);
+  if (params.to_month) qs.set("to_month", params.to_month);
+  if (params.tab) qs.set("tab", params.tab);
+  const q = qs.toString();
+  return apiFetch<{ records: UnifiedCreditNoteRow[]; from_month: string; to_month: string }>(
+    `/api/accounting-docs/credit-notes${q ? `?${q}` : ""}`
+  );
+}
+
+export interface ParsedMillionXmlRecord {
+  ref_no: string;
+  doc_number?: string;
+  date_ms: number;
+  archive_month: string;
+  bill_to: string;
+  term_pay: string;
+  total: number;
+  items: AccountingArchiveItem[];
+  raw_xml: Record<string, unknown>;
+}
+
+function parseXmlDateMs(raw: string): number {
+  const s = raw.trim();
+  if (!s) return 0;
+  // DD/MM/YYYY or DD-MM-YYYY
+  const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+  if (dmy) {
+    return new Date(Date.UTC(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1]), 4, 0, 0)).getTime();
+  }
+  // YYYY-MM-DD
+  const ymd = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+  if (ymd) {
+    return new Date(Date.UTC(Number(ymd[1]), Number(ymd[2]) - 1, Number(ymd[3]), 4, 0, 0)).getTime();
+  }
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? 0 : t;
+}
+
+export function parseMillionXmlRecords(xmlText: string): ParsedMillionXmlRecord[] {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(xmlText, "text/xml");
+  const parseErr = doc.querySelector("parsererror");
+  if (parseErr) throw new Error("Invalid XML file format.");
+
+  const candidateTags = ["Row", "row", "RECORD", "record", "INVOICE", "invoice", "ictranh", "ICTRANH", "CN"];
+  let nodes: Element[] = [];
+  for (const tag of candidateTags) {
+    const found = Array.from(doc.getElementsByTagName(tag));
+    if (found.length > 0) {
+      nodes = found;
+      break;
+    }
+  }
+  if (nodes.length === 0 && doc.documentElement) {
+    nodes = Array.from(doc.documentElement.children);
+  }
+
+  const getTagVal = (el: Element, keys: string[]): string => {
+    for (const k of keys) {
+      const attr = el.getAttribute(k);
+      if (attr !== null && attr.trim()) return attr.trim();
+      const child =
+        Array.from(el.children).find((c) => c.tagName.toUpperCase() === k.toUpperCase()) ||
+        el.getElementsByTagName(k)[0];
+      if (child && child.textContent && child.textContent.trim()) {
+        return child.textContent.trim();
+      }
+    }
+    return "";
+  };
+
+  const grouped = new Map<string, ParsedMillionXmlRecord>();
+  for (const el of nodes) {
+    const refNo = getTagVal(el, ["REFNO", "INVNO", "CNNO", "DOCNO", "InvoiceNo", "RefNo"]);
+    if (!refNo) continue;
+
+    const rawDate = getTagVal(el, ["DATE", "INVDATE", "TRNDATE", "DocDate", "InvoiceDate"]);
+    const dateMs = parseXmlDateMs(rawDate);
+    const ym = dateMs
+      ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Singapore", year: "numeric", month: "2-digit" })
+          .format(new Date(dateMs))
+          .slice(0, 7)
+      : "";
+    const billTo = getTagVal(el, ["CUSTNAME", "NAME", "BILLTO", "CustomerName", "Name"]) || "-";
+    const termPay = getTagVal(el, ["TERM", "TERMS", "TERMPAY", "PaymentTerms"]) || "-";
+    const totalRaw = getTagVal(el, ["GROSS", "TOTAL", "AMOUNT", "NET", "INVAMT", "GrandTotal", "Amount"]);
+    const totalVal = Number(totalRaw.replace(/[^0-9.-]/g, "")) || 0;
+
+    const sku = getTagVal(el, ["ITEMNO", "SKU", "CODE", "ItemCode"]);
+    const desc = getTagVal(el, ["DESP", "DESC", "DESCRIPTION", "ProductName"]);
+    const qty = Number(getTagVal(el, ["QTY", "QUANTITY", "Qty"]).replace(/[^0-9.-]/g, "")) || 0;
+    const price = Number(getTagVal(el, ["PRICE", "UPRICE", "UNITPRICE", "Price"]).replace(/[^0-9.-]/g, "")) || 0;
+
+    const rawObj: Record<string, unknown> = { bill_to: billTo, term_pay: termPay, ref_no: refNo, date: rawDate, total: totalVal };
+    for (const ch of Array.from(el.children)) {
+      if (ch.children.length === 0 && ch.textContent) {
+        rawObj[ch.tagName] = ch.textContent.trim();
+      }
+    }
+
+    const existing = grouped.get(refNo.toUpperCase());
+    if (existing) {
+      if (sku || desc) {
+        existing.items.push({ sku: sku || "-", product_name: desc || sku || "-", qty: qty || 1, unit_price: price, tax_type: "SR9" });
+      }
+      if (totalVal > existing.total) existing.total = totalVal;
+    } else {
+      const items: AccountingArchiveItem[] = [];
+      if (sku || desc) {
+        items.push({ sku: sku || "-", product_name: desc || sku || "-", qty: qty || 1, unit_price: price, tax_type: "SR9" });
+      }
+      grouped.set(refNo.toUpperCase(), {
+        ref_no: refNo,
+        doc_number: refNo,
+        date_ms: dateMs,
+        archive_month: ym,
+        bill_to: billTo,
+        term_pay: termPay,
+        total: Math.round(totalVal * 100) / 100,
+        items,
+        raw_xml: rawObj,
+      });
+    }
+  }
+
+  return Array.from(grouped.values());
+}
+
+export function verifyAccountingXml(payload: {
+  kind: "invoice" | "cn";
+  selected_months: string[];
+  actor: string;
+  records: ParsedMillionXmlRecord[];
+}) {
+  return apiFetch<{
+    ok: boolean;
+    verified_locked: number;
+    mismatches: number;
+    imported_archive: number;
+  }>("/api/accounting-docs/verify-xml", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function resetAccountingMonth(payload: { kind: "invoice" | "cn"; month: string }) {
+  return apiFetch<{ ok: boolean; month: string }>("/api/accounting-docs/reset-month", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function toggleAccountingLock(payload: {
+  kind: "invoice" | "cn";
+  id: string;
+  ref_number: string;
+  actor: string;
+}) {
+  return apiFetch<{ ok: boolean; is_locked: boolean }>("/api/accounting-docs/toggle-lock", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateAccountingArchive(
+  id: string,
+  payload: {
+    kind: "invoice" | "cn";
+    buyer_id?: string;
+    is_cash_sales?: boolean;
+    items?: AccountingArchiveItem[];
+    actor: string;
+  }
+) {
+  return apiFetch<{ ok: boolean }>(`/api/accounting-docs/archive/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function resetAccountingArchive(id: string, payload: { kind: "invoice" | "cn"; actor: string }) {
+  return apiFetch<{ ok: boolean }>(`/api/accounting-docs/archive/${encodeURIComponent(id)}/reset`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface B2cOutputRecord {
+  id: string;
+  output_month: string;
+  customer_count?: number;
+  order_count: number;
+  total_qty_ea: number;
+  total_amount: number;
+  cost_goods?: number;
+  items: Array<{ sku: string; product_name: string; qty_ea: number }>;
+  order_doc_numbers: string[];
+  payment_transactions: Array<{
+    doc_number?: string;
+    or_number?: string;
+    customer_name?: string;
+    reference?: string;
+    amount?: number;
+    paid_at?: number;
+    proof_url?: string;
+  }>;
+  ads_records?: TiktokOutputAdRecord[];
+  invoice_number: string;
+  invoice_amount: number;
+  status: string;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function fetchRetailSettings() {
+  return apiFetch<{
+    min_order_amount: number;
+    b2c_buyer_id: string;
+    b2c_buyer_name: string;
+  }>("/api/orders/retail/settings");
+}
+
+export function updateRetailSettings(payload: {
+  min_order_amount?: number;
+  b2c_buyer_id?: string;
+  b2c_buyer_name?: string;
+}) {
+  return apiFetch<{ ok: boolean }>("/api/orders/retail/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function verifyB2cPayment(docNumber: string) {
+  return apiFetch<{ ok: boolean }>(
+    `/api/orders/retail/orders/${encodeURIComponent(docNumber)}/verify-payment`,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+}
+
+export function checkB2cOrderStock(docNumber: string) {
+  return apiFetch<{
+    before_cutoff: boolean;
+    can_issue: boolean;
+    items: Array<{
+      sku: string;
+      product_name: string;
+      qty: number;
+      avail: number;
+      ok: boolean;
+    }>;
+  }>(`/api/orders/retail/orders/${encodeURIComponent(docNumber)}/stock-check`);
+}
+
+export function issueB2cDo(
+  docNumber: string,
+  payload?: {
+    delivery_date?: number;
+    remark?: string;
+    buyer_details_patch?: Record<string, unknown>;
+    items?: Array<{
+      sku: string;
+      product_name?: string;
+      uom?: string;
+      packing?: number | null;
+      qty: number;
+      unit_price?: number;
+      tax_type?: string;
+      remark?: string;
+      remarks?: string[];
+    }>;
+  }
+) {
+  return apiFetch<{ ok: boolean; do_number: string }>(
+    `/api/orders/retail/orders/${encodeURIComponent(docNumber)}/issue-do`,
+    { method: "POST", body: JSON.stringify(payload || {}) }
+  );
+}
+
+export function fetchB2cOutputs() {
+  return apiFetch<{ records: B2cOutputRecord[] }>("/api/orders/retail/outputs");
+}
+
+export function fetchAndAggregateB2cOrders(month: string) {
+  return apiFetch<{ ok: boolean; record: B2cOutputRecord }>("/api/orders/retail/outputs/fetch", {
+    method: "POST",
+    body: JSON.stringify({ month }),
+  });
+}
+
+export function saveB2cOutputInvoice(
+  id: string,
+  payload: { invoice_number: string; invoice_amount?: number }
+) {
+  return apiFetch<{ ok: boolean }>(`/api/orders/retail/outputs/${encodeURIComponent(id)}/invoice`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function saveB2cOutputAds(
+  id: string,
+  records: Array<{ id?: string; date: string; amount: number; image_url?: string; image_name?: string }>
+) {
+  return apiFetch<{ ok: boolean }>(`/api/orders/retail/outputs/${encodeURIComponent(id)}/ads`, {
+    method: "POST",
+    body: JSON.stringify({ records }),
+  });
+}
+
+export function saveTiktokOutputAds(
+  id: string,
+  records: Array<{
+    id?: string;
+    date: string;
+    amount: number;
+    image_url?: string;
+    image_name?: string;
+    image_base64?: string;
+  }>
+) {
+  return apiFetch<{ ok: boolean; record: TiktokOutputRecord }>(
+    `/api/warehouse/tiktok-outputs/${encodeURIComponent(id)}/ads`,
+    {
+      method: "POST",
+      body: JSON.stringify({ records }),
+    }
+  );
+}
+
+export interface RetailProductRecord {
+  id: string;
+  sku: string;
+  product_name: string;
+  brand: string;
+  category: string;
+  uom: string;
+  pack_size: string;
+  image_url: string;
+  description: string;
+  retail_price: number;
+  b2c_price: number;
+  b2c_cut_price: number | null;
+  b2c_moq: number;
+}
+
+export type RetailPriceRuleType = "coupon" | "spend" | "combine" | "qty_tier" | "buy_x_get_y";
+export type RetailDiscountType = "fixed" | "percent" | "bundle_price" | "free_item";
+
+export interface RetailPriceRuleRecord {
+  id: string;
+  name: string;
+  rule_type: RetailPriceRuleType;
+  coupon_code: string;
+  discount_type: RetailDiscountType;
+  discount_value: number;
+  min_spend: number;
+  min_qty: number;
+  get_qty: number;
+  target_skus: string[];
+  gift_sku: string;
+  usage_limit: number;
+  used_count: number;
+  start_at: number;
+  end_at: number;
+  is_active: boolean;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export function fetchRetailProducts() {
+  return apiFetch<{ products: RetailProductRecord[] }>("/api/orders/retail/products");
+}
+
+export function updateRetailProduct(
+  sku: string,
+  payload: { b2c_price?: number; b2c_cut_price?: number | null; b2c_moq?: number }
+) {
+  return apiFetch<{ ok: boolean }>(`/api/orders/retail/products/${encodeURIComponent(sku)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchRetailPriceRules() {
+  return apiFetch<{ rules: RetailPriceRuleRecord[] }>("/api/orders/retail/price-rules");
+}
+
+export function createRetailPriceRule(payload: Partial<RetailPriceRuleRecord>) {
+  return apiFetch<{ ok: boolean; rule: RetailPriceRuleRecord }>("/api/orders/retail/price-rules", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateRetailPriceRule(id: string, payload: Partial<RetailPriceRuleRecord>) {
+  return apiFetch<{ ok: boolean }>(`/api/orders/retail/price-rules/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteRetailPriceRule(id: string) {
+  return apiFetch<{ ok: boolean }>(`/api/orders/retail/price-rules/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
 }

@@ -39,6 +39,19 @@ export async function apiFetch<T = unknown>(
     headers["Authorization"] = `Bearer ${token}`;
   }
 
+  const method = String(rest.method || "GET").toUpperCase();
+  if (
+    typeof navigator !== "undefined" &&
+    !navigator.onLine &&
+    method !== "GET"
+  ) {
+    throw new ApiError(
+      "Offline — Read-Only Mode. Reconnect to save changes.",
+      0,
+      "OFFLINE_READ_ONLY"
+    );
+  }
+
   const res = await fetch(`${API_BASE}${path}`, {
     ...rest,
     headers,
@@ -47,9 +60,16 @@ export async function apiFetch<T = unknown>(
   const data = await res.json().catch(() => ({}));
 
   if (!res.ok) {
+    const firstBatchError =
+      Array.isArray(data?.errors) &&
+      typeof data.errors[0]?.error === "string" &&
+      data.errors[0].error
+        ? data.errors[0].error
+        : "";
     const message =
       (typeof data?.message === "string" && data.message) ||
       (typeof data?.error === "string" && data.error) ||
+      firstBatchError ||
       `Request failed (${res.status})`;
     throw new ApiError(message, res.status, data?.error, data);
   }
@@ -306,6 +326,7 @@ export interface OrderLineItem {
   tax_type?: "SR9" | "SR9i" | "ZR";
   packing?: number;
   remark?: string;
+  remarks?: string[];
 }
 
 export interface OrderLogEntry {
@@ -319,6 +340,7 @@ export interface OrderLogEntry {
 export interface OrderRecord {
   doc_number: string;
   po_number: string;
+  mark_group?: string;
   channel: "B2B" | "B2C" | string;
   source: "direct" | "upload_po" | string;
   status: "Pending" | "In Progress" | "Complete" | "Issue" | string;
@@ -388,6 +410,8 @@ export interface OrderRecord {
     signed_paper_img?: string;
     supporting_images?: string[];
     delivered_at?: number;
+    driver_phase?: "heading" | "arrived" | null;
+    driver_phase_at?: number | null;
     delete_reason?: string;
     deleted_by?: string;
     deleted_at?: number;
@@ -434,12 +458,12 @@ export function fetchOrderPendingCounts() {
     manage_pending: number;
     tiktok_pending?: number;
     consignment_pending?: number;
-  }>("/api/orders/pending-counts");
+  }>("/api/orders/trade/pending-counts");
 }
 
 export function fetchOrderLogs(docNumber: string) {
   return apiFetch<{ logs: OrderLogEntry[] }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/logs`
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/logs`
   );
 }
 
@@ -458,7 +482,7 @@ export function fetchOrders(params: {
   if (params.search?.trim()) qs.set("search", params.search.trim());
   if (params.page) qs.set("page", String(params.page));
   if (params.limit) qs.set("limit", String(params.limit));
-  return apiFetch<PagedOrdersResponse>(`/api/orders?${qs.toString()}`);
+  return apiFetch<PagedOrdersResponse>(`/api/orders/trade?${qs.toString()}`);
 }
 
 export function updateOrderFulfillment(
@@ -497,7 +521,7 @@ export function updateOrderFulfillment(
   }
 ) {
   return apiFetch<{ order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/fulfillment`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/fulfillment`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -515,8 +539,23 @@ export function createOrder(payload: {
   po_items: OrderLineItem[];
   created_by?: string;
 }) {
-  return apiFetch<{ order: OrderRecord }>("/api/orders", {
+  return apiFetch<{ order: OrderRecord }>("/api/orders/trade", {
     method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateOrder(
+  docNumber: string,
+  payload: {
+    delivery_date?: number;
+    buyer_details: OrderRecord["buyer_details"];
+    po_items: OrderLineItem[];
+    action_by?: string;
+  }
+) {
+  return apiFetch<{ order: OrderRecord }>(`/api/orders/trade/${encodeURIComponent(docNumber)}`, {
+    method: "PATCH",
     body: JSON.stringify(payload),
   });
 }
@@ -531,7 +570,7 @@ export function saveDeliveryOrder(
   }
 ) {
   return apiFetch<{ order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/delivery-order`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/delivery-order`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -541,7 +580,7 @@ export function saveDeliveryOrder(
 
 export function uploadOrderDoImage(docNumber: string, imageBase64: string) {
   return apiFetch<{ do_img_url: string; order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/do-image`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/do-image`,
     {
       method: "POST",
       body: JSON.stringify({ image_base64: imageBase64 }),
@@ -551,7 +590,7 @@ export function uploadOrderDoImage(docNumber: string, imageBase64: string) {
 
 export function uploadOrderPoSnapshots(docNumber: string, pages: string[]) {
   return apiFetch<{ po_snapshot_urls: string[]; order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/po-snapshots`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/po-snapshots`,
     {
       method: "POST",
       body: JSON.stringify({ pages }),
@@ -571,7 +610,7 @@ export function saveOrderInvoice(
   }
 ) {
   return apiFetch<{ order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/invoice`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/invoice`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -581,7 +620,7 @@ export function saveOrderInvoice(
 
 export function revokeDeliveryOrder(docNumber: string, actionBy?: string) {
   return apiFetch<{ order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/do`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/do`,
     {
       method: "DELETE",
       body: JSON.stringify({ action_by: actionBy }),
@@ -591,7 +630,7 @@ export function revokeDeliveryOrder(docNumber: string, actionBy?: string) {
 
 export function revokeOrderInvoice(docNumber: string, actionBy?: string) {
   return apiFetch<{ order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/invoice`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/invoice`,
     {
       method: "DELETE",
       body: JSON.stringify({ action_by: actionBy }),
@@ -605,7 +644,7 @@ export function deleteOrder(
   actionBy?: string
 ) {
   return apiFetch<{ success: boolean }>(
-    `/api/orders/${encodeURIComponent(docNumber)}`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}`,
     {
       method: "DELETE",
       body: JSON.stringify({ reason, action_by: actionBy }),
@@ -617,7 +656,7 @@ export function recordMillionInvoices(payload: {
   items: Array<{ doc_number: string; million_inv_number: string }>;
   action_by?: string;
 }) {
-  return apiFetch<{ orders: OrderRecord[] }>("/api/orders/million-invoice", {
+  return apiFetch<{ orders: OrderRecord[] }>("/api/orders/trade/million-invoice", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -835,7 +874,7 @@ export function sendOrdersToMillionBatch(
       customer_name: string;
       items: Array<{ sku_code: string; qty: number; amount_pcs: number; total_amount: number }>;
     }>;
-  }>("/api/orders/send-million-batch", {
+  }>("/api/orders/trade/send-million-batch", {
     method: "POST",
     body: JSON.stringify({ doc_numbers: docNumbers, action_by: actionBy, mode }),
   });
@@ -861,7 +900,7 @@ export interface MillionDoQueueResponse {
 }
 
 export function fetchMillionDoQueue() {
-  return apiFetch<MillionDoQueueResponse>("/api/orders/million-do-queue");
+  return apiFetch<MillionDoQueueResponse>("/api/orders/trade/million-do-queue");
 }
 
 export interface ParsedPoLineItem {
@@ -918,7 +957,7 @@ export function parsePoPdf(payload: {
   buyer_id: string;
   buyer_name?: string;
 }) {
-  return apiFetch<ParsePoResponse>("/api/orders/parse-po", {
+  return apiFetch<ParsePoResponse>("/api/orders/trade/parse-po", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -936,7 +975,7 @@ export function batchCreatePoOrders(payload: {
   return apiFetch<{
     orders: OrderRecord[];
     errors: Array<{ po_number: string; error: string }>;
-  }>("/api/orders/batch-po", {
+  }>("/api/orders/trade/batch-po", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -958,6 +997,10 @@ export interface BuyerRecord {
   payment_terms_days?: number;
   vendor_code?: string;
   vendor_code_consignment?: string;
+  tax_code?: string;
+  status?: string;
+  no_chain?: boolean;
+  default_billing_address_id?: string;
   company_details?: CompanyDetails;
 }
 
@@ -999,11 +1042,13 @@ export interface PagedBuyersResponse {
 
 export function fetchPagedBuyers(params: {
   search?: string;
+  status?: string;
   page?: number;
   limit?: number;
 } = {}) {
   const qs = new URLSearchParams();
   if (params.search?.trim()) qs.set("search", params.search.trim());
+  if (params.status?.trim() && params.status !== "All") qs.set("status", params.status.trim());
   qs.set("page", String(params.page || 1));
   qs.set("limit", String(params.limit || 10));
   return apiFetch<PagedBuyersResponse>(`/api/buyers?${qs.toString()}`);
@@ -1038,6 +1083,7 @@ export interface PagedBuyerAddressesResponse {
 export function fetchPagedBuyerAddresses(params: {
   buyerId?: string | null;
   chainId?: string | null;
+  addressType?: string;
   search?: string;
   page?: number;
   limit?: number;
@@ -1045,6 +1091,7 @@ export function fetchPagedBuyerAddresses(params: {
   const qs = new URLSearchParams();
   if (params.buyerId) qs.set("buyer_id", params.buyerId);
   if (params.chainId) qs.set("chain_id", params.chainId);
+  if (params.addressType) qs.set("address_type", params.addressType);
   if (params.search?.trim()) qs.set("search", params.search.trim());
   if (params.page) qs.set("page", String(params.page));
   if (params.limit) qs.set("limit", String(params.limit));
@@ -1058,6 +1105,11 @@ export function createBuyer(payload: {
   payment_terms_days?: number;
   vendor_code?: string;
   vendor_code_consignment?: string;
+  tax_code?: string;
+  status?: string;
+  no_chain?: boolean;
+  default_billing_address_id?: string;
+  billing_address?: string;
   company_details?: CompanyDetails;
 }) {
   return apiFetch<{ buyer: BuyerRecord }>("/api/buyers", {
@@ -1075,6 +1127,11 @@ export function updateBuyer(
     payment_terms_days?: number;
     vendor_code?: string;
     vendor_code_consignment?: string;
+    tax_code?: string;
+    status?: string;
+    no_chain?: boolean;
+    default_billing_address_id?: string;
+    billing_address?: string;
     company_details?: CompanyDetails;
   }
 ) {
@@ -1593,7 +1650,7 @@ export function deleteBuyerListingItem(id: string) {
 
 export function sendOrderToMillion(docNumber: string, actionBy?: string) {
   return apiFetch<{ order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/send-million`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/send-million`,
     {
       method: "POST",
       body: JSON.stringify({ action_by: actionBy }),
@@ -1610,7 +1667,7 @@ export function saveDraftDo(
   }
 ) {
   return apiFetch<{ order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/do-draft`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/do-draft`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -1639,7 +1696,7 @@ export function pollMillionSync(payload?: {
   inv_only?: boolean;
 }) {
   return apiFetch<{ results: MillionSyncPollRow[]; remaining_count: number }>(
-    "/api/orders/million-sync-poll",
+    "/api/orders/trade/million-sync-poll",
     {
       method: "POST",
       body: JSON.stringify(payload || {}),
@@ -1656,11 +1713,11 @@ export interface MillionSyncSettings {
 }
 
 export function fetchMillionSyncSettings() {
-  return apiFetch<MillionSyncSettings>("/api/orders/million-sync-settings");
+  return apiFetch<MillionSyncSettings>("/api/orders/trade/million-sync-settings");
 }
 
 export function updateMillionSyncSettings(autoSyncEnabled: boolean) {
-  return apiFetch<MillionSyncSettings>("/api/orders/million-sync-settings", {
+  return apiFetch<MillionSyncSettings>("/api/orders/trade/million-sync-settings", {
     method: "PUT",
     body: JSON.stringify({ auto_sync_enabled: autoSyncEnabled }),
   });
@@ -1668,7 +1725,7 @@ export function updateMillionSyncSettings(autoSyncEnabled: boolean) {
 
 export function counterGdnWithCn(docNumber: string, actionBy?: string) {
   return apiFetch<{ order: OrderRecord }>(
-    `/api/orders/${encodeURIComponent(docNumber)}/gdn-counter-cn`,
+    `/api/orders/trade/${encodeURIComponent(docNumber)}/gdn-counter-cn`,
     {
       method: "POST",
       body: JSON.stringify({ action_by: actionBy }),
@@ -2268,7 +2325,7 @@ export function fetchNonSalesDos(params: { status?: string; search?: string } = 
   if (params.status && params.status !== "All") qs.set("status", params.status);
   if (params.search?.trim()) qs.set("search", params.search.trim());
   const q = qs.toString();
-  return apiFetch<{ items: OrderNonSalesRecord[] }>(`/api/orders-non-sales${q ? `?${q}` : ""}`);
+  return apiFetch<{ items: OrderNonSalesRecord[] }>(`/api/orders/non-sales${q ? `?${q}` : ""}`);
 }
 
 export function createNonSalesDo(payload: {
@@ -2287,7 +2344,7 @@ export function createNonSalesDo(payload: {
   bill_particulars?: NonSalesBillParticular[];
   created_by?: string;
 }) {
-  return apiFetch<{ item: OrderNonSalesRecord }>("/api/orders-non-sales", {
+  return apiFetch<{ item: OrderNonSalesRecord }>("/api/orders/non-sales", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -2313,7 +2370,7 @@ export function updateNonSalesDo(
   }>
 ) {
   return apiFetch<{ item: OrderNonSalesRecord }>(
-    `/api/orders-non-sales/${encodeURIComponent(id)}`,
+    `/api/orders/non-sales/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -2323,7 +2380,7 @@ export function updateNonSalesDo(
 
 export function uploadNonSalesDoSnapshot(id: string, imageBase64: string) {
   return apiFetch<{ do_snapshot_url: string; item: OrderNonSalesRecord }>(
-    `/api/orders-non-sales/${encodeURIComponent(id)}/snapshot`,
+    `/api/orders/non-sales/${encodeURIComponent(id)}/snapshot`,
     {
       method: "POST",
       body: JSON.stringify({ image_base64: imageBase64 }),
@@ -2333,7 +2390,7 @@ export function uploadNonSalesDoSnapshot(id: string, imageBase64: string) {
 
 export function cancelNonSalesDo(id: string, actionBy?: string) {
   return apiFetch<{ item: OrderNonSalesRecord }>(
-    `/api/orders-non-sales/${encodeURIComponent(id)}/cancel`,
+    `/api/orders/non-sales/${encodeURIComponent(id)}/cancel`,
     {
       method: "POST",
       body: JSON.stringify({ action_by: actionBy || "Admin" }),
@@ -2342,7 +2399,7 @@ export function cancelNonSalesDo(id: string, actionBy?: string) {
 }
 
 export function deleteNonSalesDo(id: string) {
-  return apiFetch<{ ok: boolean }>(`/api/orders-non-sales/${encodeURIComponent(id)}`, {
+  return apiFetch<{ ok: boolean }>(`/api/orders/non-sales/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 }
@@ -2379,21 +2436,21 @@ export interface OrdersSettingRecord {
 }
 
 export function fetchOrdersSetting() {
-  return apiFetch<{ setting: OrdersSettingRecord }>("/api/orders/settings");
+  return apiFetch<{ setting: OrdersSettingRecord }>("/api/orders/trade/settings");
 }
 
 export function updateOrdersSetting(payload: {
   b2b_flow_mode: B2BFlowMode;
   current_password: string;
 }) {
-  return apiFetch<{ setting: OrdersSettingRecord }>("/api/orders/settings", {
+  return apiFetch<{ setting: OrdersSettingRecord }>("/api/orders/trade/settings", {
     method: "PATCH",
     body: JSON.stringify(payload),
   });
 }
 
 export function updateB2bPrintSettings(b2b_print_config: B2BPrintConfig) {
-  return apiFetch<{ setting: OrdersSettingRecord }>("/api/orders/print-settings", {
+  return apiFetch<{ setting: OrdersSettingRecord }>("/api/orders/trade/print-settings", {
     method: "PATCH",
     body: JSON.stringify({ b2b_print_config }),
   });
@@ -2450,6 +2507,49 @@ export function extractLetterheadPdfHtml(pdf_base64: string) {
   return apiFetch<{ html: string }>("/api/documents/letterhead/extract-pdf", {
     method: "POST",
     body: JSON.stringify({ pdf_base64 }),
+  });
+}
+
+export interface PublicApiKeyRecord {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  is_active: boolean;
+  request_count: number;
+  last_used_at: number | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function fetchPublicApiKeys() {
+  return apiFetch<{ keys: PublicApiKeyRecord[] }>("/api/public-keys");
+}
+
+export function createPublicApiKey(payload: { name: string; scopes: string[] }) {
+  return apiFetch<{ key: PublicApiKeyRecord; raw_key: string }>("/api/public-keys", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePublicApiKey(
+  id: string,
+  payload: { name?: string; scopes?: string[]; is_active?: boolean }
+) {
+  return apiFetch<{ key: PublicApiKeyRecord }>(
+    `/api/public-keys/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deletePublicApiKey(id: string) {
+  return apiFetch<{ ok: boolean }>(`/api/public-keys/${encodeURIComponent(id)}`, {
+    method: "DELETE",
   });
 }
 
@@ -2534,6 +2634,8 @@ export interface TiktokShop {
   name: string;
   seller_id: string;
   sync_start_date: number | null;
+  buyer_id?: string;
+  buyer_name?: string;
 }
 
 export interface TiktokOrderItem {
@@ -2604,6 +2706,8 @@ export interface TiktokSettingsResponse {
     seller_id: string;
     sync_start_date: number | null;
     updated_at: number | null;
+    buyer_id?: string;
+    buyer_name?: string;
   }>;
   terminals: Array<{
     ip: string;
@@ -2614,7 +2718,7 @@ export interface TiktokSettingsResponse {
 }
 
 export function fetchTiktokShops() {
-  return apiFetch<{ shops: TiktokShop[] }>("/api/tiktok/shops");
+  return apiFetch<{ shops: TiktokShop[] }>("/api/orders/retail-tiktok/shops");
 }
 
 export function fetchTiktokOrders(params: {
@@ -2635,7 +2739,7 @@ export function fetchTiktokOrders(params: {
   if (params.search) qs.set("search", params.search);
   if (params.range_start) qs.set("range_start", String(params.range_start));
   if (params.range_end) qs.set("range_end", String(params.range_end));
-  return apiFetch<TiktokOrdersResponse>(`/api/tiktok/orders?${qs.toString()}`);
+  return apiFetch<TiktokOrdersResponse>(`/api/orders/retail-tiktok/orders?${qs.toString()}`);
 }
 
 export function reportTiktokOrderProblem(
@@ -2647,7 +2751,7 @@ export function reportTiktokOrderProblem(
   }
 ) {
   return apiFetch<{ ok: boolean; order: TiktokOrderRecord | null }>(
-    `/api/tiktok/orders/${encodeURIComponent(orderId)}/report-problem`,
+    `/api/orders/retail-tiktok/orders/${encodeURIComponent(orderId)}/report-problem`,
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -2668,7 +2772,7 @@ export function generateTiktokDeliveryOrder(
   }
 ) {
   return apiFetch<{ ok: boolean; do_number: string; order: TiktokOrderRecord | null }>(
-    `/api/tiktok/orders/${encodeURIComponent(orderId)}/generate-do`,
+    `/api/orders/retail-tiktok/orders/${encodeURIComponent(orderId)}/generate-do`,
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -2677,7 +2781,20 @@ export function generateTiktokDeliveryOrder(
 }
 
 export function fetchTiktokSettings() {
-  return apiFetch<TiktokSettingsResponse>("/api/tiktok/settings");
+  return apiFetch<TiktokSettingsResponse>("/api/orders/retail-tiktok/settings");
+}
+
+export function updateTiktokShopBuyer(
+  shopId: string,
+  payload: { buyer_id: string; buyer_name: string }
+) {
+  return apiFetch<{ ok: boolean; id: string; buyer_id: string; buyer_name: string }>(
+    `/api/orders/retail-tiktok/shops/${encodeURIComponent(shopId)}/buyer`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export interface TiktokTerminalRecord {
@@ -2689,7 +2806,7 @@ export interface TiktokTerminalRecord {
 }
 
 export function fetchTiktokTerminals() {
-  return apiFetch<{ terminals: TiktokTerminalRecord[] }>("/api/tiktok/terminals");
+  return apiFetch<{ terminals: TiktokTerminalRecord[] }>("/api/orders/retail-tiktok/terminals");
 }
 
 export function createTiktokTerminal(payload: {
@@ -2698,7 +2815,7 @@ export function createTiktokTerminal(payload: {
   pin: string;
   allowed_pages: string[];
 }) {
-  return apiFetch<{ ok: boolean; terminal: TiktokTerminalRecord }>("/api/tiktok/terminals", {
+  return apiFetch<{ ok: boolean; terminal: TiktokTerminalRecord }>("/api/orders/retail-tiktok/terminals", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -2713,7 +2830,7 @@ export function updateTiktokTerminal(
   }
 ) {
   return apiFetch<{ ok: boolean; terminal: TiktokTerminalRecord }>(
-    `/api/tiktok/terminals/${encodeURIComponent(ip)}`,
+    `/api/orders/retail-tiktok/terminals/${encodeURIComponent(ip)}`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -2722,14 +2839,14 @@ export function updateTiktokTerminal(
 }
 
 export function deleteTiktokTerminal(ip: string) {
-  return apiFetch<{ ok: boolean }>(`/api/tiktok/terminals/${encodeURIComponent(ip)}`, {
+  return apiFetch<{ ok: boolean }>(`/api/orders/retail-tiktok/terminals/${encodeURIComponent(ip)}`, {
     method: "DELETE",
   });
 }
 
 export function updateTiktokSettings(payload: Partial<TiktokSettingsRecord>) {
   return apiFetch<{ ok: boolean; settings: TiktokSettingsRecord }>(
-    "/api/tiktok/settings",
+    "/api/orders/retail-tiktok/settings",
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -2785,7 +2902,7 @@ export async function fetchTiktokAwbBlobUrl(orderId: string): Promise<string> {
   const token = getAuthToken();
   const sessionId = getOrCreateSessionId();
   const res = await fetch(
-    `${API_BASE}/api/tiktok/orders/${encodeURIComponent(orderId)}/awb-pdf`,
+    `${API_BASE}/api/orders/retail-tiktok/orders/${encodeURIComponent(orderId)}/awb-pdf`,
     {
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -3005,12 +3122,12 @@ export function fetchConsignmentBuyerListing(buyerId: string) {
       product_name?: string;
       uom?: string;
     }>;
-  }>(`/api/consignment/buyer-listing/${encodeURIComponent(buyerId)}`);
+  }>(`/api/orders/trade-consignment/buyer-listing/${encodeURIComponent(buyerId)}`);
 }
 
 export function fetchConsignmentOrders(orderType?: "CO" | "COR") {
   const qs = orderType ? `?order_type=${orderType}` : "";
-  return apiFetch<{ orders: ConsignmentOrderRecord[] }>(`/api/consignment/orders${qs}`);
+  return apiFetch<{ orders: ConsignmentOrderRecord[] }>(`/api/orders/trade-consignment/orders${qs}`);
 }
 
 export function createConsignmentOrder(payload: {
@@ -3039,7 +3156,7 @@ export function createConsignmentOrder(payload: {
     unit_price?: number;
   }>;
 }) {
-  return apiFetch<{ order: ConsignmentOrderRecord }>("/api/consignment/orders", {
+  return apiFetch<{ order: ConsignmentOrderRecord }>("/api/orders/trade-consignment/orders", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -3047,7 +3164,7 @@ export function createConsignmentOrder(payload: {
 
 export function completeConsignmentOrder(id: string) {
   return apiFetch<{ order: ConsignmentOrderRecord }>(
-    `/api/consignment/orders/${encodeURIComponent(id)}/complete`,
+    `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}/complete`,
     { method: "POST" }
   );
 }
@@ -3077,7 +3194,7 @@ export function updateConsignmentOrder(
   }
 ) {
   return apiFetch<{ order: ConsignmentOrderRecord }>(
-    `/api/consignment/orders/${encodeURIComponent(id)}`,
+    `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -3087,7 +3204,7 @@ export function updateConsignmentOrder(
 
 export function sendConsignmentOrderToMf(id: string) {
   return apiFetch<{ order: ConsignmentOrderRecord }>(
-    `/api/consignment/orders/${encodeURIComponent(id)}/send-to-mf`,
+    `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}/send-to-mf`,
     { method: "POST" }
   );
 }
@@ -3097,7 +3214,7 @@ export function generateConsignmentGdn(
   payload: { proof_images: string[]; source?: "OP" | "OT"; actor_name?: string }
 ) {
   return apiFetch<{ order: ConsignmentOrderRecord }>(
-    `/api/consignment/orders/${encodeURIComponent(id)}/generate-gdn`,
+    `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}/generate-gdn`,
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -3107,7 +3224,7 @@ export function generateConsignmentGdn(
 
 export function revokeConsignmentGdn(id: string) {
   return apiFetch<{ order: ConsignmentOrderRecord }>(
-    `/api/consignment/orders/${encodeURIComponent(id)}/revoke-gdn`,
+    `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}/revoke-gdn`,
     {
       method: "POST",
       body: JSON.stringify({ source: "OP" }),
@@ -3117,7 +3234,7 @@ export function revokeConsignmentGdn(id: string) {
 
 export function deleteConsignmentOrder(id: string) {
   return apiFetch<{ ok: boolean }>(
-    `/api/consignment/orders/${encodeURIComponent(id)}`,
+    `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}`,
     { method: "DELETE" }
   );
 }
@@ -3125,7 +3242,7 @@ export function deleteConsignmentOrder(id: string) {
 export function fetchConsignmentInventory(buyerId?: string) {
   const qs = buyerId ? `?buyer_id=${encodeURIComponent(buyerId)}` : "";
   return apiFetch<{ inventory: ConsignmentInventoryRecord[] }>(
-    `/api/consignment/inventory${qs}`
+    `/api/orders/trade-consignment/inventory${qs}`
   );
 }
 
@@ -3140,13 +3257,13 @@ export function fetchConsignmentLedger(params: {
   if (params.sku) sp.set("sku", params.sku);
   const qs = sp.toString();
   return apiFetch<{ ledger: ConsignmentLedgerRecord[] }>(
-    `/api/consignment/ledger${qs ? `?${qs}` : ""}`
+    `/api/orders/trade-consignment/ledger${qs ? `?${qs}` : ""}`
   );
 }
 
 export function fetchConsignmentScanSales() {
   return apiFetch<{ scan_sales: ConsignmentScanSaleRecord[] }>(
-    "/api/consignment/scan-sales"
+    "/api/orders/trade-consignment/scan-sales"
   );
 }
 
@@ -3161,7 +3278,7 @@ export function ocrConsignmentScanSales(payload: {
     outlet_name?: string;
     sales_period?: string;
     items: ConsignmentScanSaleItem[];
-  }>("/api/consignment/scan-sales/ocr", {
+  }>("/api/orders/trade-consignment/scan-sales/ocr", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -3183,7 +3300,7 @@ export function createConsignmentScanSale(payload: {
   image_base64?: string;
 }) {
   return apiFetch<{ scan_sale: ConsignmentScanSaleRecord }>(
-    "/api/consignment/scan-sales",
+    "/api/orders/trade-consignment/scan-sales",
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -3196,7 +3313,7 @@ export function invoiceConsignmentScanSale(
   payload: { inv_number?: string; commission_type?: "percent" | "fixed"; commission_value?: number }
 ) {
   return apiFetch<{ scan_sale: ConsignmentScanSaleRecord }>(
-    `/api/consignment/scan-sales/${encodeURIComponent(id)}/invoice`,
+    `/api/orders/trade-consignment/scan-sales/${encodeURIComponent(id)}/invoice`,
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -3214,7 +3331,7 @@ export function updateConsignmentScanSale(
   }
 ) {
   return apiFetch<{ scan_sale: ConsignmentScanSaleRecord }>(
-    `/api/consignment/scan-sales/${encodeURIComponent(id)}`,
+    `/api/orders/trade-consignment/scan-sales/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -3224,20 +3341,20 @@ export function updateConsignmentScanSale(
 
 export function deleteConsignmentScanSale(id: string) {
   return apiFetch<{ ok: boolean }>(
-    `/api/consignment/scan-sales/${encodeURIComponent(id)}`,
+    `/api/orders/trade-consignment/scan-sales/${encodeURIComponent(id)}`,
     { method: "DELETE" }
   );
 }
 
 export function revokeConsignmentInvoice(id: string) {
   return apiFetch<{ scan_sale: ConsignmentScanSaleRecord }>(
-    `/api/consignment/scan-sales/${encodeURIComponent(id)}/revoke-invoice`,
+    `/api/orders/trade-consignment/scan-sales/${encodeURIComponent(id)}/revoke-invoice`,
     { method: "POST" }
   );
 }
 
 export function fetchConsignmentSheets() {
-  return apiFetch<{ sheets: ConsignmentSheetRecord[] }>("/api/consignment/sheets");
+  return apiFetch<{ sheets: ConsignmentSheetRecord[] }>("/api/orders/trade-consignment/sheets");
 }
 
 export function createConsignmentSheet(payload: {
@@ -3245,7 +3362,7 @@ export function createConsignmentSheet(payload: {
   buyer_id: string;
   accepted_outlets?: string[];
 }) {
-  return apiFetch<{ sheet: ConsignmentSheetRecord }>("/api/consignment/sheets", {
+  return apiFetch<{ sheet: ConsignmentSheetRecord }>("/api/orders/trade-consignment/sheets", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -3256,7 +3373,7 @@ export function updateConsignmentSheet(
   payload: Partial<{ name: string; buyer_id: string; accepted_outlets: string[]; status: string }>
 ) {
   return apiFetch<{ sheet: ConsignmentSheetRecord }>(
-    `/api/consignment/sheets/${encodeURIComponent(id)}`,
+    `/api/orders/trade-consignment/sheets/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -3266,7 +3383,7 @@ export function updateConsignmentSheet(
 
 export function deleteConsignmentSheet(id: string) {
   return apiFetch<{ ok: boolean }>(
-    `/api/consignment/sheets/${encodeURIComponent(id)}`,
+    `/api/orders/trade-consignment/sheets/${encodeURIComponent(id)}`,
     { method: "DELETE" }
   );
 }
@@ -3282,7 +3399,7 @@ export function fetchConsignmentGoods(params?: {
   if (params?.buyer_id) qs.set("buyer_id", params.buyer_id);
   const q = qs.toString();
   return apiFetch<{ goods: ConsignmentGoodsRecord[] }>(
-    `/api/consignment/goods${q ? `?${q}` : ""}`
+    `/api/orders/trade-consignment/goods${q ? `?${q}` : ""}`
   );
 }
 
@@ -3307,7 +3424,7 @@ export function createConsignmentGoods(payload: {
     details?: Record<string, unknown>;
   }>;
 }) {
-  return apiFetch<{ goods: ConsignmentGoodsRecord[] }>("/api/consignment/goods", {
+  return apiFetch<{ goods: ConsignmentGoodsRecord[] }>("/api/orders/trade-consignment/goods", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -3318,7 +3435,7 @@ export function updateConsignmentGoods(
   payload: Partial<ConsignmentGoodsRecord> & { source?: "OP" | "OT" }
 ) {
   return apiFetch<{ goods: ConsignmentGoodsRecord }>(
-    `/api/consignment/goods/${encodeURIComponent(id)}`,
+    `/api/orders/trade-consignment/goods/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
       body: JSON.stringify(payload),
@@ -3328,14 +3445,14 @@ export function updateConsignmentGoods(
 
 export function deleteConsignmentGoods(id: string) {
   return apiFetch<{ ok: boolean }>(
-    `/api/consignment/goods/${encodeURIComponent(id)}`,
+    `/api/orders/trade-consignment/goods/${encodeURIComponent(id)}`,
     { method: "DELETE" }
   );
 }
 
 export function confirmConsignmentOrder(id: string) {
   return apiFetch<{ order: ConsignmentOrderRecord }>(
-    `/api/consignment/orders/${encodeURIComponent(id)}/confirm`,
+    `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}/confirm`,
     { method: "POST" }
   );
 }
@@ -3372,14 +3489,15 @@ export function editTiktokOrderSellerSku(
     ok: boolean;
     bulk_updated_count: number;
     order: TiktokOrderRecord | null;
-  }>(`/api/tiktok/orders/${encodeURIComponent(orderId)}/edit-seller-sku`, {
+  }>(`/api/orders/retail-tiktok/orders/${encodeURIComponent(orderId)}/edit-seller-sku`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
 }
 
-export function fetchTiktokSkuMappings() {
-  return apiFetch<{ mappings: TiktokSkuMappingRecord[] }>("/api/tiktok/sku-mappings");
+export function fetchTiktokSkuMappings(month?: string) {
+  const qs = month ? `?month=${encodeURIComponent(month)}` : "";
+  return apiFetch<{ mappings: TiktokSkuMappingRecord[] }>(`/api/orders/retail-tiktok/sku-mappings${qs}`);
 }
 
 export function saveTiktokSkuMapping(payload: {
@@ -3391,7 +3509,7 @@ export function saveTiktokSkuMapping(payload: {
   updated_by?: string;
 }) {
   return apiFetch<{ ok: boolean; mapping: TiktokSkuMappingRecord }>(
-    "/api/tiktok/sku-mappings",
+    "/api/orders/retail-tiktok/sku-mappings",
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -3401,7 +3519,7 @@ export function saveTiktokSkuMapping(payload: {
 
 export function deleteTiktokSkuMapping(id: string) {
   return apiFetch<{ ok: boolean }>(
-    `/api/tiktok/sku-mappings/${encodeURIComponent(id)}`,
+    `/api/orders/retail-tiktok/sku-mappings/${encodeURIComponent(id)}`,
     { method: "DELETE" }
   );
 }

@@ -69,7 +69,7 @@ const CATEGORY_META: Record<
   },
   buyer: {
     title: "Buyer Documents",
-    subtitle: "Payment receipts, fee vouchers, and buyer PDFs synced to the B2B Portal.",
+    subtitle: "Payment receipts, fee vouchers, and buyer PDFs synced to the Trade Portal.",
     path: "/documents/buyer",
   },
   supplier: {

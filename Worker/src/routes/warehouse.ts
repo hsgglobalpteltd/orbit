@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { checkAndReserveStockForDo } from "../lib/stock-gate";
 import {
   cachedTableMirror,
   invalidateTableCache,
@@ -99,6 +100,8 @@ interface TiktokOutputRow {
   shop_name: string;
   warehouse_id: string;
   warehouse_name: string;
+  customer_count?: number;
+  customer_paid_amount?: number;
   order_count: number;
   total_qty_ea: number;
   items: Array<{ sku: string; product_name: string; qty_ea: number }>;
@@ -106,9 +109,15 @@ interface TiktokOutputRow {
   invoice_number: string;
   invoice_amount: number;
   invoice_file_url: string;
-  payment_status: string;
-  payment_date: number | null;
-  payment_ref: string;
+  payment_proof_urls?: Array<{ name: string; url: string; uploaded_at?: number }>;
+  ads_records?: Array<{
+    id: string;
+    date: string;
+    amount: number;
+    image_url?: string;
+    image_name?: string;
+    created_at?: number;
+  }>;
   status: string;
   stock_out_at: number | null;
   created_by: string;
@@ -1461,6 +1470,17 @@ warehouseRoutes.get("/sources", async (c) => {
   });
 });
 
+function extractTiktokCustomerKey(raw: Record<string, unknown>, fallbackId: string): string {
+  const candidate =
+    raw.buyer_user_id ||
+    raw.user_id ||
+    raw.recipient_phone ||
+    raw.buyer_email ||
+    raw.recipient_name ||
+    fallbackId;
+  return String(candidate || fallbackId).trim().toLowerCase();
+}
+
 // ==================== TIKTOK MONTHLY OUTPUT RECORD ====================
 warehouseRoutes.get("/tiktok-outputs", async (c) => {
   const month = (c.req.query("month") || "").trim();
@@ -1474,37 +1494,148 @@ warehouseRoutes.get("/tiktok-outputs", async (c) => {
       limit: 500,
     })) || [];
 
-  return c.json({ records });
+  const needsBackfill = records.filter(
+    (r) => (!Number(r.customer_count) || !Number(r.customer_paid_amount)) && Number(r.order_count) > 0
+  );
+  if (needsBackfill.length > 0) {
+    const months = Array.from(new Set(needsBackfill.map((r) => r.output_month).filter((m) => /^\d{4}-\d{2}$/.test(m))));
+    for (const m of months) {
+      const [yr, mo] = m.split("-").map(Number);
+      const startMs = new Date(Date.UTC(yr, mo - 1, 1, -8, 0, 0)).getTime();
+      const endMs = new Date(Date.UTC(yr, mo, 1, -8, 0, 0)).getTime() - 1;
+      const monthOrders =
+        (await supabaseQuery<Array<{ id: string; create_time: number | string; raw_data?: string | null }>>(
+          c.env,
+          "tiktok_orders",
+          {
+            select: "id,create_time,raw_data",
+            rawParams: [`create_time=gte.${startMs}`, `create_time=lte.${endMs}`],
+            limit: 5000,
+          }
+        )) || [];
+
+      const byShop = new Map<string, { customers: Set<string>; paid: number }>();
+      for (const row of monthOrders) {
+        let raw: Record<string, unknown> = {};
+        try {
+          raw = row.raw_data ? (JSON.parse(row.raw_data) as Record<string, unknown>) : {};
+        } catch {
+          raw = {};
+        }
+        const status = String(raw.status || "").toUpperCase();
+        if (status === "CANCELLED" || status === "CANCELED" || status === "UNPAID") continue;
+        const sName = String(raw.shop_name || "").trim();
+        if (!sName) continue;
+        let entry = byShop.get(sName);
+        if (!entry) {
+          entry = { customers: new Set<string>(), paid: 0 };
+          byShop.set(sName, entry);
+        }
+        entry.customers.add(extractTiktokCustomerKey(raw, row.id));
+        entry.paid += Number(raw.total_amount) || 0;
+      }
+
+      for (const rec of needsBackfill.filter((r) => r.output_month === m)) {
+        const stats = byShop.get(rec.shop_name);
+        const custCount = stats?.customers.size || 0;
+        const custPaid = Math.round((stats?.paid || 0) * 100) / 100;
+        if (custCount > 0 || custPaid > 0) {
+          rec.customer_count = custCount;
+          rec.customer_paid_amount = custPaid;
+          await supabaseQuery(c.env, "tiktok_orders_output", {
+            method: "PATCH",
+            filters: { id: rec.id },
+            body: { customer_count: custCount, customer_paid_amount: custPaid },
+          }).catch(() => {});
+        }
+      }
+    }
+  }
+
+  const [shops, buyers, buyerAddresses] = await Promise.all([
+    supabaseQuery<Array<{ seller_name?: string; buyer_id?: string; buyer_name?: string }>>(c.env, "tiktok_auth", {
+      select: "seller_name,buyer_id,buyer_name",
+      limit: 50,
+    }).catch(() => []),
+    supabaseQuery<
+      Array<{
+        id: string;
+        buyer_name: string;
+        company_details?: { company_name?: string } | null;
+        payment_terms?: string;
+        payment_terms_days?: number;
+        default_billing_address_id?: string;
+      }>
+    >(c.env, "buyer_registries", {
+      select: "id,buyer_name,company_details,payment_terms,payment_terms_days,default_billing_address_id",
+      limit: 500,
+    }).catch(() => []),
+    supabaseQuery<Array<{ id: string; buyer_id: string; address_type?: string; address: string; postal_code?: string }>>(
+      c.env,
+      "buyer_addresses",
+      {
+        select: "id,buyer_id,address_type,address,postal_code",
+        limit: 1000,
+      }
+    ).catch(() => []),
+  ]);
+
+  const shopByName = new Map((shops || []).map((s) => [String(s.seller_name || "").trim().toUpperCase(), s]));
+  const buyerById = new Map((buyers || []).map((b) => [b.id, b]));
+  const buyerByName = new Map((buyers || []).map((b) => [String(b.buyer_name || "").trim().toUpperCase(), b]));
+  const addrById = new Map((buyerAddresses || []).map((a) => [a.id, a]));
+
+  const enrichedRecords = records.map((rec) => {
+    const linked = shopByName.get(String(rec.shop_name || "").trim().toUpperCase());
+    if (!linked || (!linked.buyer_id && !linked.buyer_name)) return rec;
+    const b =
+      (linked.buyer_id ? buyerById.get(linked.buyer_id) : undefined) ||
+      (linked.buyer_name ? buyerByName.get(linked.buyer_name.trim().toUpperCase()) : undefined);
+    const addr = b?.default_billing_address_id
+      ? addrById.get(b.default_billing_address_id)
+      : undefined;
+    const addrType = String(addr?.address_type || "").toLowerCase();
+    const isValidBilling = addr && (addrType === "billing" || addrType === "both");
+    const billingAddress = isValidBilling
+      ? [addr.address, addr.postal_code ? `Singapore ${addr.postal_code}` : ""].filter(Boolean).join(", ")
+      : "";
+    const termPay = b
+      ? String(b.payment_terms || "").trim() ||
+        (Number.isFinite(Number(b.payment_terms_days)) ? `${Number(b.payment_terms_days)} Days` : "-")
+      : "-";
+    const companyName = String(b?.company_details?.company_name || "").trim();
+    return {
+      ...rec,
+      buyer_name: companyName || b?.buyer_name || linked.buyer_name || "-",
+      billing_address: billingAddress,
+      term_pay: termPay,
+    };
+  });
+
+  return c.json({ records: enrichedRecords });
 });
 
-warehouseRoutes.post("/tiktok-outputs/preview", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as {
-    month?: string;
-    shop_id?: string;
-    shop_name?: string;
-  };
-  const month = String(body.month || "").trim();
-  const shopId = String(body.shop_id || "").trim();
-  const shopName = String(body.shop_name || "").trim();
-  if (!/^\d{4}-\d{2}$/.test(month)) {
-    return c.json({ error: "Month must be in YYYY-MM format." }, 400);
+function validateTiktokOutputMonthAllowed(month: string): string | null {
+  const sgToday = getSgTodayStr();
+  const [curYr, curMo, curDay] = sgToday.split("-").map(Number);
+  const currentMonth = `${curYr}-${String(curMo).padStart(2, "0")}`;
+  if (month >= currentMonth) {
+    return "Current or future month cannot be fetched.";
   }
-  if (!shopName) {
-    return c.json({ error: "Shop is required." }, 400);
+  const prevDate = new Date(Date.UTC(curYr, curMo - 2, 1));
+  const prevMonth = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, "0")}`;
+  if (month === prevMonth && curDay <= 7) {
+    return "Previous month can only be fetched after the 7th of the month.";
   }
+  return null;
+}
 
-  const existing = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
-    filters: { output_month: month, shop_name: shopName },
-    single: true,
-    limit: 1,
-  });
-  if (existing) {
-    return c.json(
-      { error: `Summary output already exists for ${shopName} (${month}).` },
-      409
-    );
-  }
-
+async function computeTiktokOutputSummary(
+  env: AppEnv["Bindings"],
+  month: string,
+  shopId: string,
+  shopName: string
+) {
   const [yr, mo] = month.split("-").map(Number);
   const startMs = new Date(Date.UTC(yr, mo - 1, 1, -8, 0, 0)).getTime();
   const endMs = new Date(Date.UTC(yr, mo, 1, -8, 0, 0)).getTime() - 1;
@@ -1517,7 +1648,7 @@ warehouseRoutes.post("/tiktok-outputs/preview", async (c) => {
         raw_data?: string | null;
         pack_data?: string | null;
       }>
-    >(c.env, "tiktok_orders", {
+    >(env, "tiktok_orders", {
       rawParams: [`create_time=gte.${startMs}`, `create_time=lte.${endMs}`],
       order: "create_time.desc",
       limit: 5000,
@@ -1530,10 +1661,10 @@ warehouseRoutes.post("/tiktok-outputs/preview", async (c) => {
         items: Array<{ sku: string; name?: string; qty: number }>;
         is_assigned: boolean;
       }>
-    >(c.env, "tiktok_sku_mappings", { limit: 5000 }).then((r) => r || []),
+    >(env, "tiktok_sku_mappings", { limit: 5000 }).then((r) => r || []),
     supabaseQuery<
       Array<{ sku: string; product_name: string; land_price?: number }>
-    >(c.env, "catalog_products", {
+    >(env, "catalog_products", {
       select: "sku,product_name,land_price",
       limit: 5000,
     }).then((r) => r || []),
@@ -1560,6 +1691,16 @@ warehouseRoutes.post("/tiktok-outputs/preview", async (c) => {
     { sku: string; product_name: string; qty_ea: number; land_price: number; line_total: number }
   >();
   const unmappedSet = new Set<string>();
+  const unmappedOrders: Array<{
+    order_id: string;
+    create_time: number;
+    item_index: number;
+    product_name: string;
+    seller_sku: string;
+    quantity: number;
+  }> = [];
+  const customerSet = new Set<string>();
+  let customerPaidRaw = 0;
   let orderCount = 0;
 
   for (const row of rawOrders) {
@@ -1584,13 +1725,14 @@ warehouseRoutes.post("/tiktok-outputs/preview", async (c) => {
     const rowShopName = String(raw.shop_name || "").trim();
     if (shopId && rowShopId && rowShopId !== shopId && rowShopName !== shopName) continue;
     if (!rowShopId && rowShopName !== shopName) continue;
+    if (!shopId && rowShopName !== shopName) continue;
 
     const status = String(raw.status || "").toUpperCase();
     if (status === "CANCELLED" || status === "CANCELED" || status === "UNPAID") continue;
 
     orderCount += 1;
-    const overrides =
-      (pack.sku_overrides as Record<string, { seller_sku?: string }> | undefined) || {};
+    customerSet.add(extractTiktokCustomerKey(raw, row.id));
+    customerPaidRaw += Number(raw.total_amount) || 0;
     const lineItems = Array.isArray(raw.items)
       ? (raw.items as Array<Record<string, unknown>>)
       : Array.isArray(raw.line_items)
@@ -1600,8 +1742,7 @@ warehouseRoutes.post("/tiktok-outputs/preview", async (c) => {
           : [];
 
     lineItems.forEach((it, idx) => {
-      const ov = overrides[String(idx)];
-      const sellerSku = String(ov?.seller_sku || it.seller_sku || it.sku_id || "")
+      const sellerSku = String(it.seller_sku_set || it.seller_sku || it.sku_id || "")
         .trim()
         .toUpperCase();
       if (!sellerSku) return;
@@ -1612,6 +1753,14 @@ warehouseRoutes.post("/tiktok-outputs/preview", async (c) => {
 
       if (!mapped || mapped.length === 0) {
         unmappedSet.add(sellerSku);
+        unmappedOrders.push({
+          order_id: row.id,
+          create_time: ctMs,
+          item_index: idx,
+          product_name: String(it.product_name || it.sku_name || "-"),
+          seller_sku: sellerSku,
+          quantity: orderQty,
+        });
         return;
       }
 
@@ -1644,22 +1793,107 @@ warehouseRoutes.post("/tiktok-outputs/preview", async (c) => {
   const totalAmount =
     Math.round(itemsArr.reduce((s, it) => s + it.line_total, 0) * 100) / 100;
 
-  return c.json({
+  return {
     month,
     shop_id: shopId,
     shop_name: shopName,
+    customer_count: customerSet.size,
+    customer_paid_amount: Math.round(customerPaidRaw * 100) / 100,
     order_count: orderCount,
     total_qty: totalQty,
     total_amount: totalAmount,
     items: itemsArr,
     unmapped_skus: Array.from(unmappedSet).sort(),
+    unmapped_orders: unmappedOrders,
+  };
+}
+
+warehouseRoutes.post("/tiktok-outputs/preview", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    month?: string;
+    shop_id?: string;
+    shop_name?: string;
+  };
+  const month = String(body.month || "").trim();
+  const shopId = String(body.shop_id || "").trim();
+  const shopName = String(body.shop_name || "").trim();
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    return c.json({ error: "Month must be in YYYY-MM format." }, 400);
+  }
+  const monthLockError = validateTiktokOutputMonthAllowed(month);
+  if (monthLockError) {
+    return c.json({ error: monthLockError }, 400);
+  }
+  if (!shopName) {
+    return c.json({ error: "Shop is required." }, 400);
+  }
+
+  const existing = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
+    filters: { output_month: month, shop_name: shopName },
+    single: true,
+    limit: 1,
   });
+  if (existing) {
+    return c.json(
+      { error: `Summary output already exists for ${shopName} (${month}).` },
+      409
+    );
+  }
+
+  const summary = await computeTiktokOutputSummary(c.env, month, shopId, shopName);
+  return c.json(summary);
+});
+
+warehouseRoutes.post("/tiktok-outputs/:id/refetch", async (c) => {
+  const id = c.req.param("id");
+  const existing = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
+    filters: { id },
+    single: true,
+    limit: 1,
+  });
+  if (!existing) {
+    return c.json({ error: "TikTok Output record not found." }, 404);
+  }
+  const hasDo = Boolean((existing.do_number || existing.million_ref || "").trim());
+  const hasInv = Boolean((existing.invoice_number || "").trim());
+  if (hasDo || hasInv) {
+    return c.json(
+      { error: "Cannot re-fetch once DO Number or Invoice Number has been entered." },
+      400
+    );
+  }
+
+  const summary = await computeTiktokOutputSummary(
+    c.env,
+    existing.output_month,
+    "",
+    existing.shop_name
+  );
+  const updated = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
+    method: "PATCH",
+    filters: { id },
+    body: {
+      customer_count: summary.customer_count,
+      customer_paid_amount: summary.customer_paid_amount,
+      order_count: summary.order_count,
+      total_qty_ea: summary.total_qty,
+      total_amount: summary.total_amount,
+      items: summary.items,
+      updated_at: Date.now(),
+    },
+    single: true,
+  });
+
+  return c.json({ ok: true, record: updated, unmapped_skus: summary.unmapped_skus });
 });
 
 warehouseRoutes.post("/tiktok-outputs", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     month?: string;
+    shop_id?: string;
     shop_name?: string;
+    customer_count?: number;
+    customer_paid_amount?: number;
     order_count?: number;
     total_qty?: number;
     total_amount?: number;
@@ -1672,9 +1906,24 @@ warehouseRoutes.post("/tiktok-outputs", async (c) => {
     }>;
   };
   const month = String(body.month || "").trim();
+  const shopId = String(body.shop_id || "").trim();
   const shopName = String(body.shop_name || "").trim();
   if (!/^\d{4}-\d{2}$/.test(month) || !shopName) {
     return c.json({ error: "Month (YYYY-MM) and Shop are required." }, 400);
+  }
+  const monthLockError = validateTiktokOutputMonthAllowed(month);
+  if (monthLockError) {
+    return c.json({ error: monthLockError }, 400);
+  }
+
+  const check = await computeTiktokOutputSummary(c.env, month, shopId, shopName);
+  if (check.unmapped_skus.length > 0) {
+    return c.json(
+      {
+        error: `Cannot save while unmapped Seller SKUs exist (${check.unmapped_skus.join(", ")}). Please fix them first.`,
+      },
+      400
+    );
   }
 
   const existing = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
@@ -1707,6 +1956,9 @@ warehouseRoutes.post("/tiktok-outputs", async (c) => {
     shop_name: shopName,
     warehouse_id: tiktokWh.warehouse_id,
     warehouse_name: tiktokWh.warehouse_name,
+    customer_count: Number(body.customer_count) || 0,
+    customer_paid_amount:
+      Math.round((Number(body.customer_paid_amount) || check.customer_paid_amount || 0) * 100) / 100,
     order_count: Number(body.order_count) || 0,
     total_qty_ea: totalQty,
     total_amount: totalAmount,
@@ -1717,9 +1969,6 @@ warehouseRoutes.post("/tiktok-outputs", async (c) => {
     invoice_number: "",
     invoice_amount: 0,
     invoice_file_url: "",
-    payment_status: "Unpaid",
-    payment_date: null,
-    payment_ref: "",
     status: "Draft",
     stock_out_at: null,
     created_by: actor,
@@ -1780,7 +2029,6 @@ warehouseRoutes.post("/tiktok-outputs/fetch", async (c) => {
     if (status === "CANCELLED" || status === "UNPAID") continue;
 
     const shopName = String(raw.shop_name || "Unknown Shop").trim() || "Unknown Shop";
-    const overrides = (pack.sku_overrides as Record<string, { seller_sku?: string }> | undefined) || {};
     const lineItems = Array.isArray(raw.line_items) ? (raw.line_items as Array<Record<string, unknown>>) : [];
 
     let shopEntry = shopAgg.get(shopName);
@@ -1790,9 +2038,8 @@ warehouseRoutes.post("/tiktok-outputs/fetch", async (c) => {
     }
     shopEntry.order_count += 1;
 
-    lineItems.forEach((it, idx) => {
-      const ov = overrides[String(idx)];
-      const sku = String(ov?.seller_sku || it.seller_sku || it.sku_id || "").trim();
+    lineItems.forEach((it) => {
+      const sku = String(it.seller_sku_set || it.seller_sku || it.sku_id || "").trim();
       if (!sku) return;
       const qty = Math.max(0, Number(it.quantity) || 1);
       const name = String(it.product_name || it.sku_name || sku);
@@ -1853,9 +2100,6 @@ warehouseRoutes.post("/tiktok-outputs/fetch", async (c) => {
         invoice_number: "",
         invoice_amount: 0,
         invoice_file_url: "",
-        payment_status: "Unpaid",
-        payment_date: null,
-        payment_ref: "",
         status: "Draft",
         stock_out_at: null,
         created_by: actor,
@@ -1895,32 +2139,48 @@ warehouseRoutes.post("/tiktok-outputs/:id/confirm", async (c) => {
 
   const actor = await getActorName(c);
   const now = Date.now();
+  let outputTransactedAt = now;
+  const monthParts = String(existing.output_month || "").match(/^(\d{4})-(\d{2})$/);
+  if (monthParts) {
+    const yr = Number(monthParts[1]);
+    const mo = Number(monthParts[2]);
+    outputTransactedAt = new Date(Date.UTC(yr, mo, 1, -8, 0, 0)).getTime() - 1;
+  }
 
-  const check = await validateStockAvailability(c.env, {
-    warehouse_id: whId,
-    bucket: "AVAILABLE",
-    requiredBySku: sumQtyEaBySku(existing.items || []),
-    actionLabel: "TikTok Monthly Output",
+  const check = await checkAndReserveStockForDo(c.env, {
+    channel: "retail-tiktok",
+    doc_number: existing.id,
+    do_number: doNumber,
+    create_date: outputTransactedAt,
+    items: (existing.items || []).map((it) => ({
+      sku: it.sku,
+      product_name: it.product_name,
+      qty_ea: Number(it.qty_ea || 0),
+    })),
+    action_by: actor,
+    reserve_on_hold: false,
+    action_label: "TikTok Monthly Output",
   });
-  if (check.ok) {
-    for (const it of existing.items || []) {
-      if (!it.sku || (Number(it.qty_ea) || 0) <= 0) continue;
-      await recordStockMovement(c.env, {
-        warehouse_id: whId,
-        warehouse_name: whName,
-        sku: it.sku,
-        product_name: it.product_name,
-        bucket: "AVAILABLE",
-        direction: "OUT",
-        doc_type: "TIKTOK_OUTPUT",
-        doc_id: existing.id,
-        doc_no: doNumber,
-        qty_ea: Number(it.qty_ea),
-        transacted_at: now,
-        created_by: actor,
-        remark: `TikTok Monthly Output (${existing.output_month} · ${existing.shop_name})`,
-      });
-    }
+  if (!check.ok) {
+    return c.json({ error: check.error, insufficient: check.insufficient }, 400);
+  }
+  for (const it of existing.items || []) {
+    if (!it.sku || (Number(it.qty_ea) || 0) <= 0) continue;
+    await recordStockMovement(c.env, {
+      warehouse_id: whId,
+      warehouse_name: whName,
+      sku: it.sku,
+      product_name: it.product_name,
+      bucket: "AVAILABLE",
+      direction: "OUT",
+      doc_type: "TIKTOK_OUTPUT",
+      doc_id: existing.id,
+      doc_no: doNumber,
+      qty_ea: Number(it.qty_ea),
+      transacted_at: outputTransactedAt,
+      created_by: actor,
+      remark: `TikTok Monthly Output (${existing.output_month} · ${existing.shop_name})`,
+    });
   }
 
   const updated = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
@@ -1930,7 +2190,7 @@ warehouseRoutes.post("/tiktok-outputs/:id/confirm", async (c) => {
       do_number: doNumber,
       million_ref: doNumber,
       status: "Confirmed",
-      stock_out_at: now,
+      stock_out_at: outputTransactedAt,
       updated_at: now,
     },
     single: true,
@@ -1952,8 +2212,8 @@ warehouseRoutes.post("/tiktok-outputs/:id/invoice", async (c) => {
     invoice_number?: string;
     invoice_amount?: number;
     file_base64?: string;
-    payment_status?: "Unpaid" | "Paid";
-    payment_ref?: string;
+    proof_files?: Array<{ name?: string; base64: string }>;
+    existing_proof_urls?: Array<{ name: string; url: string; uploaded_at?: number }>;
   };
 
   let fileUrl = existing.invoice_file_url || "";
@@ -1967,7 +2227,34 @@ warehouseRoutes.post("/tiktok-outputs/:id/invoice", async (c) => {
   }
 
   const now = Date.now();
-  const nextPayStatus = body.payment_status || existing.payment_status || "Unpaid";
+  const mergedProofs: Array<{ name: string; url: string; uploaded_at?: number }> = Array.isArray(
+    body.existing_proof_urls
+  )
+    ? body.existing_proof_urls
+    : Array.isArray(existing.payment_proof_urls)
+      ? existing.payment_proof_urls
+      : [];
+
+  if (Array.isArray(body.proof_files)) {
+    for (const pf of body.proof_files) {
+      if (!pf?.base64 || !pf.base64.startsWith("data:")) continue;
+      const uploadedUrl = await uploadBase64ToR2(
+        c.env,
+        pf.base64,
+        "warehouse/tiktok-invoices",
+        `${existing.output_month}-${existing.shop_name}`
+      );
+      mergedProofs.push({
+        name: String(pf.name || "Payout Proof").trim() || "Payout Proof",
+        url: uploadedUrl,
+        uploaded_at: now,
+      });
+    }
+  }
+  if (!fileUrl && mergedProofs.length > 0) {
+    fileUrl = mergedProofs[0].url;
+  }
+
   const updated = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
     method: "PATCH",
     filters: { id },
@@ -1977,11 +2264,77 @@ warehouseRoutes.post("/tiktok-outputs/:id/invoice", async (c) => {
       invoice_amount:
         body.invoice_amount !== undefined ? Number(body.invoice_amount) || 0 : existing.invoice_amount,
       invoice_file_url: fileUrl,
-      payment_status: nextPayStatus,
-      payment_ref:
-        body.payment_ref !== undefined ? String(body.payment_ref).trim() : existing.payment_ref,
-      payment_date:
-        nextPayStatus === "Paid" && !existing.payment_date ? now : existing.payment_date,
+      payment_proof_urls: mergedProofs,
+      updated_at: now,
+    },
+    single: true,
+  });
+
+  return c.json({ ok: true, record: updated });
+});
+
+warehouseRoutes.post("/tiktok-outputs/:id/ads", async (c) => {
+  const id = c.req.param("id");
+  const existing = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
+    filters: { id },
+    single: true,
+    limit: 1,
+  });
+  if (!existing) return c.json({ error: "TikTok Output record not found." }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    records?: Array<{
+      id?: string;
+      date?: string;
+      amount?: number;
+      image_url?: string;
+      image_name?: string;
+      image_base64?: string;
+    }>;
+  };
+
+  const now = Date.now();
+  const rawList = Array.isArray(body.records) ? body.records : [];
+  const nextAds: Array<{
+    id: string;
+    date: string;
+    amount: number;
+    image_url: string;
+    image_name: string;
+    created_at: number;
+  }> = [];
+
+  for (const item of rawList) {
+    const date = String(item?.date || "").trim();
+    const amount = Math.round((Number(item?.amount) || 0) * 100) / 100;
+    let imageUrl = String(item?.image_url || "").trim();
+    const imageName = String(item?.image_name || "").trim();
+    if (item?.image_base64 && item.image_base64.startsWith("data:")) {
+      imageUrl = await uploadBase64ToR2(
+        c.env,
+        item.image_base64,
+        "warehouse/tiktok-ads",
+        `${existing.output_month}-${existing.shop_name}`
+      );
+    }
+    if (!date && amount <= 0 && !imageUrl) continue;
+    nextAds.push({
+      id:
+        String(item?.id || "").trim() ||
+        `AD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+      date,
+      amount,
+      image_url: imageUrl,
+      image_name: imageName,
+      created_at: now,
+    });
+  }
+
+  const updated = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
+    method: "PATCH",
+    filters: { id },
+    body: {
+      ads_records: nextAds,
       updated_at: now,
     },
     single: true,

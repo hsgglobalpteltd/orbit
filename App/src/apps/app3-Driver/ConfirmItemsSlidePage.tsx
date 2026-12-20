@@ -31,6 +31,7 @@ export interface ConfirmItemsSlidePageProps {
   direction?: 'ltr' | 'rtl';
   color?: string;
   loading?: boolean;
+  hideSlide?: boolean;
   onImageClick?: (imageUrl: string, mark: string) => void;
   onBack: () => void;
   onRefresh: () => void;
@@ -63,6 +64,7 @@ export const ConfirmItemsSlidePage: React.FC<ConfirmItemsSlidePageProps> = ({
   direction = 'ltr',
   color = '#166534',
   loading = false,
+  hideSlide = false,
   onImageClick,
   onBack,
   onRefresh,
@@ -195,7 +197,7 @@ export const ConfirmItemsSlidePage: React.FC<ConfirmItemsSlidePageProps> = ({
         </Stack>
       </Box>
 
-      {/* Bottom Slide Bar + Cancel Button */}
+      {/* Bottom Slide Bar + Cancel / Back Button */}
       <Stack
         gap={6}
         px="md"
@@ -203,22 +205,26 @@ export const ConfirmItemsSlidePage: React.FC<ConfirmItemsSlidePageProps> = ({
         bg="white"
         style={{ borderTop: '1px solid #E2E8F0', flexShrink: 0 }}
       >
-        <Text size="xs" fw={600} c="dark.6" ta="center">
-          {promptText}
-        </Text>
-        <SlideToConfirmButton
-          label={slideLabel}
-          direction={direction}
-          color={color}
-          loading={loading}
-          disabled={loading}
-          onConfirm={onConfirm}
-        />
+        {!hideSlide && (
+          <>
+            <Text size="xs" fw={600} c="dark.6" ta="center">
+              {promptText}
+            </Text>
+            <SlideToConfirmButton
+              label={slideLabel}
+              direction={direction}
+              color={color}
+              loading={loading}
+              disabled={loading}
+              onConfirm={onConfirm}
+            />
+          </>
+        )}
         <Button
           fullWidth
           size="sm"
-          variant="subtle"
-          color="red"
+          variant={hideSlide ? 'default' : 'subtle'}
+          color={hideSlide ? undefined : 'red'}
           disabled={loading}
           onClick={onBack}
         >

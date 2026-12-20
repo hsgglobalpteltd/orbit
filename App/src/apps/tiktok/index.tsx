@@ -230,7 +230,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const loadSummary = useCallback(async (forceNetwork = false) => {
     try {
       const fetcher = async (): Promise<SummaryPayload> => {
-        const res = await fetch(`${WORKER_URL}/api/tiktok/summary?_t=${Date.now()}`, {
+        const res = await fetch(`${WORKER_URL}/api/orders/retail-tiktok/summary?_t=${Date.now()}`, {
           cache: 'no-store',
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -433,7 +433,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     async (ord: TiktokOaOrder, photo: string) => {
       setSubmitting(true);
       try {
-        const res = await fetch(`${WORKER_URL}/api/tiktok/pack`, {
+        const res = await fetch(`${WORKER_URL}/api/orders/retail-tiktok/pack`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -539,7 +539,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     async (ord: TiktokOaOrder, photo: string, forceWithoutBeforePack = false) => {
       setSubmitting(true);
       try {
-        const res = await fetch(`${WORKER_URL}/api/tiktok/pack`, {
+        const res = await fetch(`${WORKER_URL}/api/orders/retail-tiktok/pack`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -922,7 +922,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const handleRedoBeforePack = async (ord: TiktokOaOrder) => {
     setRedoSubmittingId(ord.id);
     try {
-      const res = await fetch(`${WORKER_URL}/api/tiktok/redo-before-pack`, {
+      const res = await fetch(`${WORKER_URL}/api/orders/retail-tiktok/redo-before-pack`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -957,7 +957,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     }
     setRepackSubmitting(true);
     try {
-      const res = await fetch(`${WORKER_URL}/api/tiktok/repack`, {
+      const res = await fetch(`${WORKER_URL}/api/orders/retail-tiktok/repack`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

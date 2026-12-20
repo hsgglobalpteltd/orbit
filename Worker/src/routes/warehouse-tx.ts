@@ -13,7 +13,7 @@ import {
   type WarehouseLockSettings,
 } from "../lib/warehouse-ledger";
 import type { AppEnv } from "./users";
-import { resolveSessionAccount } from "./auth";
+import { resolveSessionAccount, verifyPassword } from "./auth";
 
 export const warehouseTxRoutes = new Hono<AppEnv>();
 
@@ -106,6 +106,303 @@ warehouseTxRoutes.patch("/lock-settings", async (c) => {
     ok: true,
     settings: finalSettings,
     lock_cutoff_ms: getLockCutoffMs(finalSettings),
+  });
+});
+
+warehouseTxRoutes.post("/lock-settings/request", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+  if (!isAdminOrManagerRole(account.role)) {
+    return c.json({ error: "Only Admin or Manager can modify Period Lock." }, 403);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    lock_enabled?: boolean;
+    lock_mode?: string;
+    lock_before_date?: string;
+    current_password?: string;
+  };
+  const currentPassword = typeof body.current_password === "string" ? body.current_password : "";
+  if (account.password_hash) {
+    if (!currentPassword) return c.json({ error: "Your password is required." }, 400);
+    const ok = await verifyPassword(currentPassword, account.password_hash);
+    if (!ok) return c.json({ error: "Incorrect password." }, 403);
+  }
+
+  const current = await getWarehouseLockSettings(c.env);
+  const now = Date.now();
+  const pending = {
+    lock_enabled:
+      typeof body.lock_enabled === "boolean" ? body.lock_enabled : current.lock_enabled,
+    lock_mode:
+      body.lock_mode === "custom_date" || body.lock_mode === "3_months"
+        ? body.lock_mode
+        : current.lock_mode,
+    lock_before_date:
+      typeof body.lock_before_date === "string"
+        ? body.lock_before_date.trim()
+        : current.lock_before_date,
+    requested_by: account.name,
+    requested_by_id: account.id,
+    requested_at: now,
+  };
+
+  const updated = await supabaseQuery<WarehouseLockSettings>(c.env, "warehouse_settings", {
+    method: "PATCH",
+    filters: { id: "default" },
+    body: {
+      lock_pending: pending,
+      updated_at: now,
+    },
+    single: true,
+  });
+
+  const finalSettings = updated || { ...current, lock_pending: pending };
+  return c.json({
+    ok: true,
+    settings: finalSettings,
+    lock_cutoff_ms: getLockCutoffMs(finalSettings),
+  });
+});
+
+warehouseTxRoutes.post("/lock-settings/approve", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+  if (!isAdminOrManagerRole(account.role)) {
+    return c.json({ error: "Only Admin or Manager can approve Period Lock." }, 403);
+  }
+
+  const current = await getWarehouseLockSettings(c.env);
+  const pending = current.lock_pending;
+  if (!pending) {
+    return c.json({ error: "No pending Period Lock change request." }, 400);
+  }
+  if (
+    String(account.id || "") === String(pending.requested_by_id || "") ||
+    String(account.name || "").trim().toLowerCase() ===
+      String(pending.requested_by || "").trim().toLowerCase()
+  ) {
+    return c.json(
+      { error: "A different Admin or Manager must approve or reject this request." },
+      403
+    );
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    decision?: "approve" | "reject";
+    current_password?: string;
+  };
+  const decision = body.decision === "reject" ? "reject" : "approve";
+  const currentPassword = typeof body.current_password === "string" ? body.current_password : "";
+  if (account.password_hash) {
+    if (!currentPassword) return c.json({ error: "Your password is required." }, 400);
+    const ok = await verifyPassword(currentPassword, account.password_hash);
+    if (!ok) return c.json({ error: "Incorrect password." }, 403);
+  }
+
+  const now = Date.now();
+  const patchBody: Record<string, unknown> = {
+    lock_pending: null,
+    updated_at: now,
+  };
+  if (decision === "approve") {
+    patchBody.lock_enabled = pending.lock_enabled;
+    patchBody.lock_mode = pending.lock_mode;
+    patchBody.lock_before_date = pending.lock_before_date;
+    patchBody.updated_by = account.name;
+  }
+
+  const updated = await supabaseQuery<WarehouseLockSettings>(c.env, "warehouse_settings", {
+    method: "PATCH",
+    filters: { id: "default" },
+    body: patchBody,
+    single: true,
+  });
+
+  const finalSettings = updated || { ...current, ...patchBody };
+  return c.json({
+    ok: true,
+    decision,
+    settings: finalSettings,
+    lock_cutoff_ms: getLockCutoffMs(finalSettings),
+  });
+});
+
+// ==================== STOCK CUT-OFF DATE (DUAL ADMIN/MANAGER APPROVAL) ====================
+function isAdminOrManagerRole(role?: string): boolean {
+  const r = String(role || "").trim().toLowerCase();
+  return r === "administrator" || r === "director" || r === "manager";
+}
+
+warehouseTxRoutes.get("/stock-cutoff", async (c) => {
+  const settings = await getWarehouseLockSettings(c.env);
+  return c.json({
+    stock_cutoff_date: String(settings.stock_cutoff_date || ""),
+    stock_cutoff_pending: settings.stock_cutoff_pending || null,
+    stock_cutoff_logs: Array.isArray(settings.stock_cutoff_logs) ? settings.stock_cutoff_logs : [],
+  });
+});
+
+warehouseTxRoutes.post("/stock-cutoff/request", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+  if (!isAdminOrManagerRole(account.role)) {
+    return c.json({ error: "Only Admin or Manager can modify Stock Cut-Off Date." }, 403);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    new_date?: string;
+    current_password?: string;
+  };
+  const newDate = String(body.new_date || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(newDate)) {
+    return c.json({ error: "Date must be in YYYY-MM-DD format." }, 400);
+  }
+  const currentPassword = typeof body.current_password === "string" ? body.current_password : "";
+  if (account.password_hash) {
+    if (!currentPassword) return c.json({ error: "Your password is required." }, 400);
+    const ok = await verifyPassword(currentPassword, account.password_hash);
+    if (!ok) return c.json({ error: "Incorrect password." }, 403);
+  }
+
+  const current = await getWarehouseLockSettings(c.env);
+  const now = Date.now();
+  const logs = Array.isArray(current.stock_cutoff_logs) ? [...current.stock_cutoff_logs] : [];
+  const existingDate = String(current.stock_cutoff_date || "").trim();
+
+  if (!existingDate) {
+    logs.unshift({
+      action: "Initial Setup",
+      date: newDate,
+      by: account.name,
+      at: now,
+    });
+    const updated = await supabaseQuery<WarehouseLockSettings>(c.env, "warehouse_settings", {
+      method: "PATCH",
+      filters: { id: "default" },
+      body: {
+        stock_cutoff_date: newDate,
+        stock_cutoff_pending: null,
+        stock_cutoff_logs: logs.slice(0, 50),
+        updated_by: account.name,
+        updated_at: now,
+      },
+      single: true,
+    });
+    return c.json({
+      ok: true,
+      mode: "applied",
+      stock_cutoff_date: updated?.stock_cutoff_date || newDate,
+      stock_cutoff_pending: null,
+      stock_cutoff_logs: updated?.stock_cutoff_logs || logs,
+    });
+  }
+
+  if (existingDate === newDate) {
+    return c.json({ error: "New date is the same as the current Stock Cut-Off Date." }, 400);
+  }
+
+  const pending = {
+    requested_date: newDate,
+    requested_by: account.name,
+    requested_by_id: account.id,
+    requested_at: now,
+  };
+  logs.unshift({
+    action: "Change Requested",
+    date: newDate,
+    by: account.name,
+    at: now,
+  });
+
+  const updated = await supabaseQuery<WarehouseLockSettings>(c.env, "warehouse_settings", {
+    method: "PATCH",
+    filters: { id: "default" },
+    body: {
+      stock_cutoff_pending: pending,
+      stock_cutoff_logs: logs.slice(0, 50),
+      updated_at: now,
+    },
+    single: true,
+  });
+
+  return c.json({
+    ok: true,
+    mode: "pending",
+    stock_cutoff_date: updated?.stock_cutoff_date || existingDate,
+    stock_cutoff_pending: updated?.stock_cutoff_pending || pending,
+    stock_cutoff_logs: updated?.stock_cutoff_logs || logs,
+  });
+});
+
+warehouseTxRoutes.post("/stock-cutoff/approve", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+  if (!isAdminOrManagerRole(account.role)) {
+    return c.json({ error: "Only Admin or Manager can approve Stock Cut-Off Date." }, 403);
+  }
+
+  const current = await getWarehouseLockSettings(c.env);
+  const pending = current.stock_cutoff_pending;
+  if (!pending || !pending.requested_date) {
+    return c.json({ error: "No pending Stock Cut-Off Date change request." }, 400);
+  }
+  if (
+    String(account.id || "") === String(pending.requested_by_id || "") ||
+    String(account.name || "").trim().toLowerCase() ===
+      String(pending.requested_by || "").trim().toLowerCase()
+  ) {
+    return c.json(
+      { error: "A different Admin or Manager must approve or reject this request." },
+      403
+    );
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    decision?: "approve" | "reject";
+    current_password?: string;
+  };
+  const decision = body.decision === "reject" ? "reject" : "approve";
+  const currentPassword = typeof body.current_password === "string" ? body.current_password : "";
+  if (account.password_hash) {
+    if (!currentPassword) return c.json({ error: "Your password is required." }, 400);
+    const ok = await verifyPassword(currentPassword, account.password_hash);
+    if (!ok) return c.json({ error: "Incorrect password." }, 403);
+  }
+
+  const now = Date.now();
+  const logs = Array.isArray(current.stock_cutoff_logs) ? [...current.stock_cutoff_logs] : [];
+  logs.unshift({
+    action: decision === "approve" ? "Change Approved" : "Change Rejected",
+    date: pending.requested_date,
+    by: pending.requested_by,
+    approved_by: account.name,
+    at: now,
+  });
+
+  const patchBody: Record<string, unknown> = {
+    stock_cutoff_pending: null,
+    stock_cutoff_logs: logs.slice(0, 50),
+    updated_at: now,
+  };
+  if (decision === "approve") {
+    patchBody.stock_cutoff_date = pending.requested_date;
+    patchBody.updated_by = account.name;
+  }
+
+  const updated = await supabaseQuery<WarehouseLockSettings>(c.env, "warehouse_settings", {
+    method: "PATCH",
+    filters: { id: "default" },
+    body: patchBody,
+    single: true,
+  });
+
+  return c.json({
+    ok: true,
+    decision,
+    stock_cutoff_date: updated?.stock_cutoff_date || current.stock_cutoff_date || "",
+    stock_cutoff_pending: null,
+    stock_cutoff_logs: updated?.stock_cutoff_logs || logs,
   });
 });
 

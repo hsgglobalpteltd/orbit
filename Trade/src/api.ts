@@ -1,4 +1,32 @@
-import { cacheFirstFetch } from "../../shared/lib/local-cache";
+import { getIdbTableRows, writeIdbTableRows } from "../../shared/lib/offlineSync";
+
+const TRADE_DB_NAME = "orbit_trade_db";
+
+async function idbCacheFirstFetch<T>(
+  key: string,
+  fetcher: () => Promise<T>,
+  onBackgroundUpdate?: (fresh: T) => void
+): Promise<T> {
+  const rows = await getIdbTableRows<T>(TRADE_DB_NAME, key);
+  if (rows.length > 0) {
+    const cached = rows[0];
+    if (typeof navigator === "undefined" || navigator.onLine) {
+      const prevJson = JSON.stringify(cached);
+      fetcher()
+        .then((fresh) => {
+          void writeIdbTableRows(TRADE_DB_NAME, key, [fresh]);
+          if (onBackgroundUpdate && JSON.stringify(fresh) !== prevJson) {
+            onBackgroundUpdate(fresh);
+          }
+        })
+        .catch(() => {});
+    }
+    return cached;
+  }
+  const fresh = await fetcher();
+  await writeIdbTableRows(TRADE_DB_NAME, key, [fresh]);
+  return fresh;
+}
 
 const WORKER_URL = import.meta.env.DEV
   ? ""
@@ -256,7 +284,7 @@ export async function fetchSupplierConsignmentContext(
   supplierId: string
 ): Promise<SupplierConsignmentContext> {
   const res = await fetch(
-    `${WORKER_URL}/api/consignment/supplier-context/${encodeURIComponent(supplierId)}`
+    `${WORKER_URL}/api/orders/trade-consignment/supplier-context/${encodeURIComponent(supplierId)}`
   );
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -277,7 +305,7 @@ export async function updateSupplierConsignmentGood(
   }
 ) {
   const res = await fetch(
-    `${WORKER_URL}/api/consignment/goods/${encodeURIComponent(id)}`,
+    `${WORKER_URL}/api/orders/trade-consignment/goods/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -312,7 +340,7 @@ export async function submitSupplierConsignmentOrder(payload: {
     remark?: string;
   }>;
 }) {
-  const res = await fetch(`${WORKER_URL}/api/consignment/orders`, {
+  const res = await fetch(`${WORKER_URL}/api/orders/trade-consignment/orders`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...payload, source: "OT" }),
@@ -345,7 +373,7 @@ export async function updateSupplierConsignmentOrder(
     }>;
   }
 ) {
-  const res = await fetch(`${WORKER_URL}/api/consignment/orders/${encodeURIComponent(id)}`, {
+  const res = await fetch(`${WORKER_URL}/api/orders/trade-consignment/orders/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...payload, edit_source: "OT" }),
@@ -358,7 +386,7 @@ export async function updateSupplierConsignmentOrder(
 }
 
 export async function deleteSupplierConsignmentOrder(id: string) {
-  const res = await fetch(`${WORKER_URL}/api/consignment/orders/${encodeURIComponent(id)}`, {
+  const res = await fetch(`${WORKER_URL}/api/orders/trade-consignment/orders/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -373,7 +401,7 @@ export async function generateSupplierConsignmentGdn(
   payload: { proof_images: string[]; actor_name: string }
 ) {
   const res = await fetch(
-    `${WORKER_URL}/api/consignment/orders/${encodeURIComponent(id)}/generate-gdn`,
+    `${WORKER_URL}/api/orders/trade-consignment/orders/${encodeURIComponent(id)}/generate-gdn`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -476,7 +504,7 @@ export interface PortalOrderRecord {
 export async function fetchB2bCatalog(
   onBackgroundUpdate?: (fresh: PortalProduct[]) => void
 ): Promise<PortalProduct[]> {
-  return cacheFirstFetch<PortalProduct[]>(
+  return idbCacheFirstFetch<PortalProduct[]>(
     "trade_b2b_catalog",
     async () => {
       const res = await fetch(`${WORKER_URL}/api/b2b-portal/catalog`);
@@ -496,7 +524,7 @@ export async function fetchB2bPortalSettings(
 ): Promise<{
   notification_emails: string[];
 }> {
-  return cacheFirstFetch(
+  return idbCacheFirstFetch(
     "trade_b2b_settings",
     async () => {
       const res = await fetch(`${WORKER_URL}/api/b2b-portal/settings`);
@@ -827,7 +855,7 @@ export async function fetchPortalOrdersHistory(
   contactId: string,
   onBackgroundUpdate?: (fresh: PortalOrderRecord[]) => void
 ): Promise<PortalOrderRecord[]> {
-  return cacheFirstFetch<PortalOrderRecord[]>(
+  return idbCacheFirstFetch<PortalOrderRecord[]>(
     `trade_orders_history:${buyerId}:${contactId}`,
     async () => {
       const params = new URLSearchParams({

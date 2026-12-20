@@ -215,7 +215,7 @@ export function BuyerContactsSection({
         title: vars.action === "approve" ? "Portal Approved" : "Portal Revoked",
         message:
           vars.action === "approve"
-            ? "Contact can now log in to full B2B Portal."
+            ? "Contact can now log in to full Trade Portal."
             : "Contact portal access revoked.",
       });
     },

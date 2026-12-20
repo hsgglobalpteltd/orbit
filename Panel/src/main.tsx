@@ -12,72 +12,94 @@ import { theme } from "./theme";
 import { router } from "./router";
 import { startOrbitPwaAndFavicon } from "../../shared/lib/favicon-switcher";
 import { enforceDesktopOrForwardToOA } from "../../shared/lib/viewportRedirect";
-
-const PANEL_CACHE_KEY = "orbit_panel_rq_cache_v1";
+import { getIdbVersions } from "../../shared/lib/offlineSync";
+import { isAuthenticated } from "./lib/session";
+import {
+  getActiveModulesForPath,
+  hydrateQueryClientFromIndexedDb,
+  PANEL_DB_NAME,
+  persistQueryToIndexedDb,
+  syncOfflineBootstrap,
+  syncPanelVersions,
+} from "./lib/offlineDb";
 
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 10_000,
       gcTime: 24 * 60 * 60_000,
-      retry: 1,
+      retry: (failureCount) =>
+        typeof navigator !== "undefined" && !navigator.onLine ? false : failureCount < 1,
       refetchOnWindowFocus: true,
       refetchInterval: () =>
-        typeof document !== "undefined" && document.visibilityState === "visible"
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        (typeof navigator === "undefined" || navigator.onLine)
           ? 45_000
           : false,
     },
   },
 });
 
-// Hydrate local cache immediately on page open, then revalidate from KV in background
-try {
-  const raw = localStorage.getItem(PANEL_CACHE_KEY);
-  if (raw) {
-    const entries = JSON.parse(raw) as Array<{
-      queryKey: unknown[];
-      data: unknown;
-      dataUpdatedAt?: number;
-    }>;
-    if (Array.isArray(entries)) {
-      for (const entry of entries) {
-        if (Array.isArray(entry?.queryKey) && entry.data !== undefined) {
-          queryClient.setQueryData(entry.queryKey, entry.data, {
-            updatedAt: entry.dataUpdatedAt || Date.now(),
-          });
-        }
-      }
-    }
-  }
-} catch {
-  // Ignore malformed cache
-}
-
-let persistTimer: number | undefined;
-queryClient.getQueryCache().subscribe(() => {
-  if (persistTimer) window.clearTimeout(persistTimer);
-  persistTimer = window.setTimeout(() => {
-    try {
-      const queries = queryClient
-        .getQueryCache()
-        .getAll()
-        .filter((q) => {
-          if (q.state.status !== "success" || q.state.data === undefined) return false;
-          const keyStr = JSON.stringify(q.queryKey).toLowerCase();
-          return !keyStr.includes("auth") && !keyStr.includes("password");
-        })
-        .slice(0, 40)
-        .map((q) => ({
-          queryKey: q.queryKey,
-          data: q.state.data,
-          dataUpdatedAt: q.state.dataUpdatedAt,
-        }));
-      localStorage.setItem(PANEL_CACHE_KEY, JSON.stringify(queries));
-    } catch {
-      // Ignore quota exceeded
-    }
-  }, 400);
+// Hydrate TanStack Query from IndexedDB (no 5MB localStorage limit), then sync in background
+void hydrateQueryClientFromIndexedDb(queryClient).then(() => {
+  void syncOfflineBootstrap(queryClient);
 });
+
+const persistTimers = new Map<string, number>();
+queryClient.getQueryCache().subscribe((event) => {
+  const q = event?.query;
+  if (!q || q.state.status !== "success" || q.state.data === undefined) return;
+  const keyStr = JSON.stringify(q.queryKey);
+  const prev = persistTimers.get(keyStr);
+  if (prev) window.clearTimeout(prev);
+  const timer = window.setTimeout(() => {
+    persistTimers.delete(keyStr);
+    void persistQueryToIndexedDb(q.queryKey as unknown[], q.state.data, q.state.dataUpdatedAt);
+  }, 300);
+  persistTimers.set(keyStr, timer);
+});
+
+if (typeof window !== "undefined") {
+  window.addEventListener("db-refresh", () => {
+    void syncPanelVersions(queryClient, true);
+    void syncOfflineBootstrap(queryClient, true);
+  });
+  window.addEventListener("online", () => {
+    void syncPanelVersions(queryClient, true);
+    void queryClient.invalidateQueries();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && navigator.onLine) {
+      void syncPanelVersions(queryClient, false);
+    }
+  });
+  window.setInterval(() => {
+    if (document.visibilityState === "visible" && navigator.onLine) {
+      void syncPanelVersions(queryClient, false);
+    }
+  }, 60_000);
+  router.subscribe("onResolved", (event) => {
+    if (!navigator.onLine || !isAuthenticated()) return;
+    const pathname = event.toLocation?.pathname || window.location.pathname || "/";
+    void (async () => {
+      try {
+        const activeModules = getActiveModulesForPath(pathname);
+        const versions = await getIdbVersions(PANEL_DB_NAME);
+        if (activeModules.some((mod) => versions[mod]?.stale === true)) {
+          await syncPanelVersions(queryClient, false, pathname);
+        }
+      } catch {
+        // Non-blocking background sync on route resolve
+      }
+    })();
+  });
+  if (import.meta.env.PROD && "serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      void navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    });
+  }
+}
 
 if (!enforceDesktopOrForwardToOA()) {
   startOrbitPwaAndFavicon();

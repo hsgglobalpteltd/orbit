@@ -10,9 +10,9 @@ import { AuthShellLayout, BlankHomePage } from "@/routes/_auth";
 import { LoginPage } from "@/routes/LoginPage";
 import { MyAccountPage } from "@/routes/AccountPage";
 import { UsersPermissionsPage } from "@/routes/settings/UsersSettingsPage";
-import { GeneralSettingsPage } from "@/routes/settings/GeneralSettingsPage";
-import { TiktokSettingsPage } from "@/routes/settings/TiktokSettingsPage";
-import { B2BOrdersPage } from "@/routes/orders/B2BOrdersPage";
+import { SystemSettingsPage } from "@/routes/settings/SystemSettingsPage";
+import { TradeOrdersPage } from "@/routes/orders/TradeOrdersPage";
+import { RetailOrdersPage } from "@/routes/orders/RetailOrdersPage";
 import { ManageFulfillmentPage } from "@/routes/orders/FulfillmentOrdersPage";
 import { NonSalesOrdersPage } from "@/routes/orders/NonSalesOrdersPage";
 import { TiktokOrdersPage } from "@/routes/orders/TiktokOrdersPage";
@@ -27,6 +27,7 @@ import {
 import { RegistryBuyersPage, RegistrySuppliersPage } from "@/routes/trade/CompanyRegistryPage";
 import { BuyerListingPage } from "@/routes/trade/BuyerListingPage";
 import { CatalogProductsPage } from "@/routes/goods/CatalogProductsPage";
+import { RetailProductsPage } from "@/routes/goods/RetailProductsPage";
 import { TiktokProductsPage } from "@/routes/goods/TiktokProductsPage";
 import { SupplierListingPage } from "@/routes/trade/SupplierListingPage";
 import {
@@ -37,6 +38,8 @@ import {
   SupplierDocumentsPage,
 } from "@/routes/documents/DocumentsPage";
 import { LetterheadPage } from "@/routes/documents/LetterheadPage";
+import { TaxInvoicesPage } from "@/routes/documents/TaxInvoicesPage";
+import { CreditNotesPage } from "@/routes/documents/CreditNotesPage";
 import { WarehouseInventoryPage } from "@/routes/warehouse/InventoryPage";
 import { WarehouseManageStockPage } from "@/routes/warehouse/ManageStockPage";
 import { WarehouseStockCardPage } from "@/routes/warehouse/StockCardPage";
@@ -81,10 +84,10 @@ const manageOrdersRoute = createRoute({
   component: ManageFulfillmentPage,
 });
 
-const b2bOrdersRoute = createRoute({
+const tradeOrdersRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
-  path: "/orders/b2b",
-  component: B2BOrdersPage,
+  path: "/orders/trade",
+  component: TradeOrdersPage,
 });
 
 const nonSalesOrdersRoute = createRoute({
@@ -93,16 +96,22 @@ const nonSalesOrdersRoute = createRoute({
   component: NonSalesOrdersPage,
 });
 
-const b2cOrdersRoute = createRoute({
+const retailOrdersRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
-  path: "/orders/b2c",
-  component: BlankHomePage,
+  path: "/orders/retail",
+  component: RetailOrdersPage,
 });
 
 const tiktokOrdersRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/orders/tiktok",
   component: TiktokOrdersPage,
+});
+
+const retailProductsRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/goods/retail-products",
+  component: RetailProductsPage,
 });
 
 const tiktokProductsRoute = createRoute({
@@ -129,38 +138,6 @@ const consignmentProductsRoute = createRoute({
   component: ConsignmentGoodsPage,
 });
 
-const consignmentGoodsRedirectRoute = createRoute({
-  getParentRoute: () => authLayoutRoute,
-  path: "/consignment/goods",
-  beforeLoad: () => {
-    throw redirect({ to: "/goods/consignment-products" });
-  },
-});
-
-const consignmentStockRedirectRoute = createRoute({
-  getParentRoute: () => authLayoutRoute,
-  path: "/consignment/stock",
-  beforeLoad: () => {
-    throw redirect({ to: "/goods/consignment-products" });
-  },
-});
-
-const consignmentOrdersLegacyRedirectRoute = createRoute({
-  getParentRoute: () => authLayoutRoute,
-  path: "/consignment/orders",
-  beforeLoad: () => {
-    throw redirect({ to: "/orders/consignment" });
-  },
-});
-
-const consignmentScanSalesRedirectRoute = createRoute({
-  getParentRoute: () => authLayoutRoute,
-  path: "/consignment/scan-sales",
-  beforeLoad: () => {
-    throw redirect({ to: "/orders/consignment" });
-  },
-});
-
 const operationsDriverRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/operations/driver",
@@ -179,28 +156,54 @@ const operationsPromoterRoute = createRoute({
   component: OperationsPromoterPage,
 });
 
-const settingsRoute = createRoute({
+const settingSystemRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
-  path: "/settings",
-  component: GeneralSettingsPage,
+  path: "/setting/system",
+  component: SystemSettingsPage,
 });
 
-const accountRoute = createRoute({
+const settingAccountRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
-  path: "/account",
+  path: "/setting/account",
   component: MyAccountPage,
 });
 
-const usersPermissionsRoute = createRoute({
+const settingUsersRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
-  path: "/settings/users",
+  path: "/setting/users",
   component: UsersPermissionsPage,
 });
 
-const tiktokSettingsRoute = createRoute({
+const settingsRedirectRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/settings",
+  beforeLoad: () => {
+    throw redirect({ to: "/setting/system" });
+  },
+});
+
+const accountRedirectRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/account",
+  beforeLoad: () => {
+    throw redirect({ to: "/setting/account" });
+  },
+});
+
+const usersRedirectRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/settings/users",
+  beforeLoad: () => {
+    throw redirect({ to: "/setting/users" });
+  },
+});
+
+const tiktokSettingsRedirectRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/settings/tiktok",
-  component: TiktokSettingsPage,
+  beforeLoad: () => {
+    throw redirect({ to: "/setting/system" });
+  },
 });
 
 const buyerRegistryRedirectRoute = createRoute({
@@ -259,6 +262,18 @@ const letterheadRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/documents/letterhead",
   component: LetterheadPage,
+});
+
+const taxInvoicesRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/documents/tax-invoices",
+  component: TaxInvoicesPage,
+});
+
+const creditNotesRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/documents/credit-notes",
+  component: CreditNotesPage,
 });
 
 const companyDocumentsRoute = createRoute({
@@ -328,17 +343,14 @@ const routeTree = rootRoute.addChildren([
   authLayoutRoute.addChildren([
     indexRoute,
     manageOrdersRoute,
-    b2bOrdersRoute,
+    tradeOrdersRoute,
     nonSalesOrdersRoute,
-    b2cOrdersRoute,
+    retailOrdersRoute,
     tiktokOrdersRoute,
     consignmentOrdersRoute,
     consignmentProductsRoute,
-    consignmentGoodsRedirectRoute,
-    consignmentStockRedirectRoute,
-    consignmentOrdersLegacyRedirectRoute,
-    consignmentScanSalesRedirectRoute,
-  tiktokProductsRoute,
+    retailProductsRoute,
+    tiktokProductsRoute,
     operationsPickerRoute,
     operationsDriverRoute,
     operationsMerchandiserRoute,
@@ -351,6 +363,8 @@ const routeTree = rootRoute.addChildren([
     supplierListingRoute,
     buyerListingRoute,
     documentsRoute,
+    taxInvoicesRoute,
+    creditNotesRoute,
     letterheadRoute,
     companyDocumentsRoute,
     personalDocumentsRoute,
@@ -361,10 +375,13 @@ const routeTree = rootRoute.addChildren([
     warehouseStockCardRoute,
     warehouseDisposeRecordRoute,
     warehouseTiktokOutputRoute,
-    accountRoute,
-    usersPermissionsRoute,
-    tiktokSettingsRoute,
-    settingsRoute,
+    settingAccountRoute,
+    settingUsersRoute,
+    settingSystemRoute,
+    accountRedirectRoute,
+    usersRedirectRoute,
+    tiktokSettingsRedirectRoute,
+    settingsRedirectRoute,
     notFoundRedirectRoute,
   ]),
 ]);

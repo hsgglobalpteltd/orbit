@@ -23,8 +23,15 @@ import {
 } from "@/ui";
 import { PageContainer } from "../../../../shared/components/PageContainer";
 import { DataTable } from "../../../../shared/components/DataTable";
+import { ExpandableSearchInput } from "../../../../shared/components/ExpandableSearchInput";
 import { ConfirmModal } from "../../../../shared/components/ConfirmModal";
-import { OrderFormModal } from "../../../../shared/components/OrderFormModal";
+import {
+  UnifiedOrderFormModal,
+  type UnifiedBuyerOption,
+  type UnifiedOrderFormValue,
+  type UnifiedProductOption,
+  type UnifiedVendorGoodOption,
+} from "../../../../shared/components/UnifiedOrderFormModal";
 import { PdfModule } from "../../../../shared/components/PdfModule";
 import { TableSplitButton } from "../../../../shared/components/TableSplitButton";
 import { SplitActionButton } from "../../../../shared/components/SplitActionButton";
@@ -33,6 +40,7 @@ import { buildConsignmentOrderPdfBlobUrl } from "../../../../shared/lib/pdfGener
 import {
   createConsignmentOrder,
   deleteConsignmentOrder,
+  fetchAllBuyerLocations,
   fetchBuyerLocations,
   fetchBuyers,
   fetchConsignmentGoods,
@@ -272,19 +280,168 @@ export function ConsignmentOrdersPage() {
     }
   };
 
+  const allBuyerLocationsQuery = useQuery({
+    queryKey: ["buyer-locations", "all-unified-co"],
+    queryFn: () => fetchAllBuyerLocations(),
+    enabled: Boolean(createType),
+    staleTime: 5 * 60_000,
+  });
+
+  const unifiedBuyers = useMemo<UnifiedBuyerOption[]>(() => {
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+    const buyerIds = new Set(
+      (goodsQuery.data?.goods || [])
+        .filter((g) => g.supplier_id === formSupplierId)
+        .map((g) => g.buyer_id)
+    );
+    const allActive = (buyersQuery.data?.buyers || []).filter(
+      (b) =>
+        String(b.status || "").trim().toLowerCase() === "active" &&
+        Boolean(b.vendor_code_consignment?.trim())
+    );
+    const matched = allActive.filter((b) => buyerIds.has(b.id));
+    const list = matched.length > 0 ? matched : allActive;
+    return list.map((b) => ({
+      id: b.id,
+      buyer_name: b.buyer_name,
+      payment_terms_days: Number(b.payment_terms_days || 0),
+      chains: allChains
+        .filter((c) => c.buyer_id === b.id)
+        .map((c) => ({ id: c.id, chain_name: c.chain_name })),
+      addresses: allAddresses
+        .filter((a) => a.buyer_id === b.id)
+        .map((a) => ({
+          id: a.id,
+          address_type: a.address_type,
+          chain_id: a.chain_id,
+          location_name: a.location_name,
+          full_address: a.address,
+          postal_code: a.postal_code,
+          is_default: b.default_billing_address_id === a.id,
+        })),
+    }));
+  }, [goodsQuery.data, buyersQuery.data, allBuyerLocationsQuery.data, formSupplierId]);
+
+  const unifiedCatalogProducts = useMemo<UnifiedProductOption[]>(() => {
+    const seen = new Set<string>();
+    const out: UnifiedProductOption[] = [];
+    for (const g of availableGoods) {
+      if (formSupplierId !== "HSG") continue;
+      if (!g.sku || seen.has(g.sku)) continue;
+      seen.add(g.sku);
+      out.push({
+        sku: g.sku,
+        product_name: g.product_name,
+        packing: Math.max(1, Number(g.packing) || 1),
+        default_price: Number(g.unit_price) || 0,
+        uom: "EA",
+      });
+    }
+    return out;
+  }, [availableGoods, formSupplierId]);
+
+  const unifiedVendorGoods = useMemo<UnifiedVendorGoodOption[]>(() => {
+    return (goodsQuery.data?.goods || [])
+      .filter((g) => g.supplier_id !== "HSG" && (!formSupplierId || formSupplierId === "HSG" || g.supplier_id === formSupplierId))
+      .map((g) => ({
+        id: g.id,
+        sku: g.sku,
+        product_name: g.product_name,
+        unit_price: Number(g.unit_price) || 0,
+      }));
+  }, [goodsQuery.data, formSupplierId]);
+
+  const coInitialValue = useMemo<Partial<UnifiedOrderFormValue> | undefined>(() => {
+    if (!createType) return undefined;
+    if (!editingOrder) {
+      return {
+        account_key: "__CUSTOM__",
+        delivery_date: new Date().toISOString().slice(0, 10),
+        chargeable: "NC",
+        items: [],
+      };
+    }
+    const matchedBuyer = (buyersQuery.data?.buyers || []).find((b) => b.id === editingOrder.buyer_id);
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const matchedChain = matchedBuyer
+      ? allChains.find((c) => c.buyer_id === matchedBuyer.id)
+      : undefined;
+    const accountKey = matchedBuyer
+      ? matchedChain
+        ? `buyer:${matchedBuyer.id}:chain:${matchedChain.id}`
+        : `buyer:${matchedBuyer.id}`
+      : "__CUSTOM__";
+    return {
+      account_key: accountKey,
+      buyer_id: editingOrder.buyer_id || "",
+      chain_id: matchedChain?.id || "",
+      chain_name: matchedChain?.chain_name || "",
+      recipient_name: matchedChain?.chain_name || editingOrder.buyer_name || "",
+      address_id: editingOrder.outlet_id || "",
+      location_name: editingOrder.outlet_name || "",
+      delivery_address: editingOrder.delivery_address || "",
+      delivery_date:
+        editingOrder.delivery_date && /^\d{4}-\d{2}-\d{2}$/.test(editingOrder.delivery_date)
+          ? editingOrder.delivery_date
+          : new Date().toISOString().slice(0, 10),
+      chargeable: "NC",
+      items: (editingOrder.items || []).map((it) => {
+        const sku = String(it.sku || "").trim();
+        const isVendor = formSupplierId !== "HSG";
+        const remarksArr = String(it.remark || "")
+          .split("\n")
+          .map((r) => r.trim())
+          .filter(Boolean)
+          .slice(0, 5);
+        return {
+          sku,
+          sku_mode: isVendor ? "vendor" : sku ? "catalog" : "custom",
+          product_name: it.product_name || "",
+          qty: Number(it.qty || 1) || 1,
+          packing: !isVendor && sku ? Math.max(1, Number(it.packing || 1)) : null,
+          unit_price: Number(it.unit_price || 0) || 0,
+          tax_type: "SR9" as const,
+          remarks: remarksArr,
+          remark: remarksArr.join("\n"),
+        };
+      }),
+    };
+  }, [createType, editingOrder, buyersQuery.data, allBuyerLocationsQuery.data, formSupplierId]);
+
   const saveOrderMutation = useMutation({
-    mutationFn: () => {
-      if (!createType || !formBuyerId) throw new Error("Select Buyer.");
-      const clean = formItems.filter((i) => i.sku.trim() && i.qty > 0);
+    mutationFn: (val: UnifiedOrderFormValue) => {
+      if (!createType) throw new Error("Missing order type.");
+      const buyerIdToUse = val.buyer_id || formBuyerId;
+      if (!buyerIdToUse) throw new Error("Select a Buyer account.");
+      const clean = val.items
+        .filter((i) => (i.sku.trim() || i.product_name.trim()) && i.qty > 0)
+        .map((i) => {
+          const matchedGood = (goodsQuery.data?.goods || []).find(
+            (g) =>
+              (i.sku && g.sku === i.sku) ||
+              g.product_name.trim().toLowerCase() === i.product_name.trim().toLowerCase()
+          );
+          return {
+            sku: i.sku_mode === "vendor" ? matchedGood?.sku || i.sku || "VENDOR" : i.sku,
+            barcode: matchedGood?.barcode || "",
+            product_name: i.product_name,
+            uom: "EA",
+            qty: i.qty,
+            packing: i.packing ?? 1,
+            remark: i.remark || "",
+            unit_price: i.unit_price,
+          };
+        });
       if (clean.length === 0) throw new Error("Add at least one item with qty > 0.");
-      const outletObj = buyerAddresses.find((a) => a.id === formOutletId);
+
       if (editingOrder) {
         return updateConsignmentOrder(editingOrder.id, {
-          buyer_id: formBuyerId,
-          outlet_id: formOutletId,
-          outlet_name: outletObj?.location_name || editingOrder.outlet_name || "",
-          delivery_address: outletObj?.address || editingOrder.delivery_address || "",
-          delivery_date: formDate,
+          buyer_id: buyerIdToUse,
+          outlet_id: val.address_id && val.address_id !== "__HSG_GLOBAL__" ? val.address_id : null,
+          outlet_name: val.location_name || editingOrder.outlet_name || "",
+          delivery_address: val.delivery_address || editingOrder.delivery_address || "",
+          delivery_date: val.delivery_date || formDate,
           remark: formRemark,
           edit_source: "OP",
           items: clean,
@@ -294,11 +451,11 @@ export function ConsignmentOrdersPage() {
         order_type: createType,
         source: "OP",
         supplier_id: formSupplierId,
-        buyer_id: formBuyerId,
-        outlet_id: formOutletId,
-        outlet_name: outletObj?.location_name || "",
-        delivery_address: outletObj?.address || "",
-        delivery_date: formDate,
+        buyer_id: buyerIdToUse,
+        outlet_id: val.address_id && val.address_id !== "__HSG_GLOBAL__" ? val.address_id : null,
+        outlet_name: val.location_name || "",
+        delivery_address: val.delivery_address || "",
+        delivery_date: val.delivery_date || formDate,
         remark: formRemark,
         items: clean,
       });
@@ -410,8 +567,8 @@ export function ConsignmentOrdersPage() {
       {parentTab === "scan-sales" ? (
         <ConsignmentScanSalesPanel />
       ) : (
-        <>
-          <Group justify="space-between" align="center" mb="sm">
+        <Stack gap="md" flex={1} mih={0}>
+          <Group justify="space-between" align="center" wrap="nowrap">
             <Tabs
               value={statusTab}
               onChange={(v) => {
@@ -427,17 +584,7 @@ export function ConsignmentOrdersPage() {
               </Tabs.List>
             </Tabs>
 
-            <Group gap="xs">
-              <TextInput
-                w={260}
-                placeholder="Search doc number, supplier, buyer, outlet..."
-                leftSection={<IconSearch size={15} />}
-                value={search}
-                onChange={(e) => {
-                  setSearch(e.currentTarget.value);
-                  setPage(1);
-                }}
-              />
+            <Group gap="xs" wrap="nowrap">
               <SplitActionButton
                 size="sm"
                 label="Create Delivery"
@@ -447,6 +594,13 @@ export function ConsignmentOrdersPage() {
                   Create Return
                 </Menu.Item>
               </SplitActionButton>
+              <ExpandableSearchInput
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.currentTarget.value);
+                  setPage(1);
+                }}
+              />
             </Group>
           </Group>
 
@@ -468,12 +622,12 @@ export function ConsignmentOrdersPage() {
             }}
             header={
               <Table.Tr>
-                <Table.Th w={145}>Doc Number</Table.Th>
-                <Table.Th w={105}>Date</Table.Th>
-                <Table.Th w={175}>Supplier</Table.Th>
-                <Table.Th>Location Store</Table.Th>
-                <Table.Th w={170}>Ref Document</Table.Th>
-                <Table.Th w={175}>Action</Table.Th>
+                <Table.Th w={145} style={{ whiteSpace: "nowrap" }}>Doc Number</Table.Th>
+                <Table.Th w={105} style={{ whiteSpace: "nowrap" }}>Date</Table.Th>
+                <Table.Th w={175} style={{ whiteSpace: "nowrap" }}>Supplier</Table.Th>
+                <Table.Th style={{ whiteSpace: "nowrap" }}>Location Store</Table.Th>
+                <Table.Th w={170} style={{ whiteSpace: "nowrap" }}>Ref Document</Table.Th>
+                <Table.Th w={175} style={{ whiteSpace: "nowrap" }}>Action</Table.Th>
               </Table.Tr>
             }
           >
@@ -541,7 +695,6 @@ export function ConsignmentOrdersPage() {
                         <Menu.Item onClick={() => openEditModal(o)}>Edit</Menu.Item>
                         <Menu.Item
                           color="red"
-                          leftSection={<IconTrash size={14} />}
                           onClick={() => setDeleteTarget(o)}
                         >
                           Delete
@@ -560,7 +713,6 @@ export function ConsignmentOrdersPage() {
                         <Menu.Item onClick={() => openEditModal(o)}>Edit</Menu.Item>
                         <Menu.Item
                           color="red"
-                          leftSection={<IconTrash size={14} />}
                           onClick={() => setDeleteTarget(o)}
                         >
                           Delete
@@ -603,10 +755,11 @@ export function ConsignmentOrdersPage() {
             })}
           </DataTable>
 
-          {/* Create / Edit Consignment Delivery / Return Modal (Shared 2-Column OrderFormModal) */}
-          <OrderFormModal
+          {/* Unified Create / Edit Consignment Delivery / Return Modal */}
+          <UnifiedOrderFormModal
             opened={Boolean(createType)}
             onClose={() => {
+              if (saveOrderMutation.isPending) return;
               setCreateType(null);
               setEditingOrder(null);
             }}
@@ -617,8 +770,6 @@ export function ConsignmentOrdersPage() {
                   ? "Create Return"
                   : "Create Consignment"
             }
-            leftTitle="Order Details"
-            rightTitle={`Order Items (${formItems.length})`}
             submitLabel={
               editingOrder
                 ? "Save Changes"
@@ -627,214 +778,28 @@ export function ConsignmentOrdersPage() {
                   : "Create Consignment"
             }
             submitLoading={saveOrderMutation.isPending}
-            submitDisabled={
-              !formBuyerId || formItems.every((i) => !i.sku.trim() || i.qty <= 0)
+            hideBilling
+            headerNotice={
+              <Select
+                label="Supplier"
+                size="xs"
+                required
+                searchable
+                disabled={Boolean(editingOrder)}
+                data={supplierOptions}
+                value={formSupplierId}
+                onChange={(v) => {
+                  setFormSupplierId(v || "HSG");
+                  setFormBuyerId(null);
+                }}
+              />
             }
-            onSubmit={() => saveOrderMutation.mutate()}
-            leftContent={
-              <Stack gap="sm">
-                <Select
-                  label="Supplier"
-                  required
-                  searchable
-                  disabled={Boolean(editingOrder)}
-                  data={supplierOptions}
-                  value={formSupplierId}
-                  onChange={(v) => {
-                    setFormSupplierId(v || "HSG");
-                    setFormBuyerId(null);
-                    setFormOutletId(null);
-                    setFormItems([EMPTY_ORDER_ITEM()]);
-                  }}
-                />
-                <Select
-                  label="Buyer"
-                  required
-                  searchable
-                  placeholder="Select Buyer"
-                  data={buyerOptions}
-                  value={formBuyerId}
-                  onChange={(v) => {
-                    setFormBuyerId(v);
-                    setFormOutletId(null);
-                  }}
-                />
-                <Select
-                  label="Outlet / Store"
-                  searchable
-                  clearable
-                  disabled={!formBuyerId}
-                  placeholder="Select Store / Outlet"
-                  data={outletOptions}
-                  value={formOutletId}
-                  onChange={setFormOutletId}
-                />
-                <TextInput
-                  label="Date"
-                  type="date"
-                  value={formDate}
-                  onChange={(e) => setFormDate(e.currentTarget.value)}
-                />
-                <Textarea
-                  label="Remark"
-                  rows={2}
-                  value={formRemark}
-                  onChange={(e) => setFormRemark(e.currentTarget.value)}
-                />
-              </Stack>
-            }
-            rightContent={
-              <Stack flex={1} mih={0} gap="xs" style={{ overflow: "hidden" }}>
-                <Group justify="flex-end">
-                  <Button
-                    size="xs"
-                    variant="default"
-                    leftSection={<IconPlus size={14} />}
-                    onClick={() => setFormItems((p) => [...p, EMPTY_ORDER_ITEM()])}
-                  >
-                    Add Item
-                  </Button>
-                </Group>
-                <ScrollArea
-                  flex={1}
-                  mih={0}
-                  style={{
-                    border: "1px solid var(--mantine-color-default-border)",
-                    borderRadius: "var(--mantine-radius-default)",
-                  }}
-                >
-                  <Table striped highlightOnHover stickyHeader verticalSpacing="xs">
-                    <Table.Thead bg="var(--mantine-color-body)">
-                      <Table.Tr>
-                        <Table.Th w={125}>SKU</Table.Th>
-                        <Table.Th>Product Name</Table.Th>
-                        <Table.Th w={95}>Qty</Table.Th>
-                        <Table.Th w={75}>Packing</Table.Th>
-                        <Table.Th w={155}>Remark</Table.Th>
-                        <Table.Th w={40} />
-                      </Table.Tr>
-                    </Table.Thead>
-                    <Table.Tbody>
-                      {formItems.map((it, idx) => (
-                        <Table.Tr key={idx}>
-                          <Table.Td>
-                            <Select
-                              size="xs"
-                              searchable
-                              placeholder="Select SKU"
-                              data={availableGoods.map((g) => ({
-                                value: g.sku,
-                                label: g.sku,
-                              }))}
-                              value={it.sku || null}
-                              onChange={(sku) => {
-                                const g = availableGoods.find((x) => x.sku === sku);
-                                setFormItems((p) =>
-                                  p.map((r, i) =>
-                                    i === idx
-                                      ? {
-                                          ...r,
-                                          sku: sku || "",
-                                          product_name: g?.product_name || r.product_name,
-                                          barcode: g?.barcode || r.barcode,
-                                          packing: g?.packing || r.packing || 1,
-                                          unit_price: g?.unit_price ?? r.unit_price,
-                                        }
-                                      : r
-                                  )
-                                );
-                              }}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <TextInput
-                              size="xs"
-                              value={it.product_name}
-                              onChange={(e) => {
-                                const val = e.currentTarget.value.toUpperCase();
-                                setFormItems((p) =>
-                                  p.map((r, i) =>
-                                    i === idx ? { ...r, product_name: val } : r
-                                  )
-                                );
-                              }}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              hideControls
-                              rightSection={
-                                <Text size="xs" c="dimmed">
-                                  EA
-                                </Text>
-                              }
-                              rightSectionWidth={26}
-                              rightSectionPointerEvents="none"
-                              value={it.qty}
-                              onChange={(v) =>
-                                setFormItems((p) =>
-                                  p.map((r, i) =>
-                                    i === idx ? { ...r, qty: Number(v) || 0 } : r
-                                  )
-                                )
-                              }
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={1}
-                              hideControls
-                              value={it.packing}
-                              onChange={(v) =>
-                                setFormItems((p) =>
-                                  p.map((r, i) =>
-                                    i === idx
-                                      ? { ...r, packing: Math.max(1, Number(v) || 1) }
-                                      : r
-                                  )
-                                )
-                              }
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <TextInput
-                              size="xs"
-                              placeholder="Line remark"
-                              value={it.remark}
-                              onChange={(e) => {
-                                const val = e.currentTarget.value;
-                                setFormItems((p) =>
-                                  p.map((r, i) =>
-                                    i === idx ? { ...r, remark: val } : r
-                                  )
-                                );
-                              }}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <ActionIcon
-                              size="sm"
-                              variant="subtle"
-                              color="gray"
-                              aria-label="Delete line"
-                              disabled={formItems.length <= 1}
-                              onClick={() =>
-                                setFormItems((p) => p.filter((_, i) => i !== idx))
-                              }
-                            >
-                              <IconTrash size={15} stroke={1.6} />
-                            </ActionIcon>
-                          </Table.Td>
-                        </Table.Tr>
-                      ))}
-                    </Table.Tbody>
-                  </Table>
-                </ScrollArea>
-              </Stack>
-            }
+            initialValue={coInitialValue}
+            buyers={unifiedBuyers}
+            catalogProducts={unifiedCatalogProducts}
+            vendorGoods={unifiedVendorGoods}
+            onBuyerChange={(buyerId) => setFormBuyerId(buyerId || null)}
+            onSubmit={(val) => saveOrderMutation.mutate(val)}
           />
 
           {/* Logs Modal */}
@@ -1008,7 +973,7 @@ export function ConsignmentOrdersPage() {
             loading={deleteMutation.isPending}
             onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget.id)}
           />
-        </>
+        </Stack>
       )}
     </PageContainer>
   );

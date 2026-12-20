@@ -1,4 +1,9 @@
 import { WORKER_URL } from '../../core/api/client';
+import {
+  cacheOaSnapshot,
+  oaMutationFetch,
+  readOaSnapshot,
+} from '../../core/lib/offlineQueue';
 
 export interface PickerOrderItem {
   sku: string;
@@ -57,11 +62,23 @@ export interface PickerOrdersResponse {
 }
 
 export async function fetchPickerOrders(): Promise<PickerOrdersResponse> {
-  const res = await fetch(`${WORKER_URL}/api/picker/orders?t=${Date.now()}`);
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const cached = await readOaSnapshot<PickerOrdersResponse>('oa_picker_orders');
+    if (cached) return cached;
   }
-  return (await res.json()) as PickerOrdersResponse;
+  try {
+    const res = await fetch(`${WORKER_URL}/api/picker/orders?t=${Date.now()}`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as PickerOrdersResponse;
+    await cacheOaSnapshot('oa_picker_orders', data);
+    return data;
+  } catch (err) {
+    const cached = await readOaSnapshot<PickerOrdersResponse>('oa_picker_orders');
+    if (cached) return cached;
+    throw err;
+  }
 }
 
 export async function fetchPickerLocks(): Promise<
@@ -83,35 +100,61 @@ export async function updatePickerOrderStatus(
   actionBy: string,
   proofPhotosBase64?: string[],
   takeOver?: boolean
-): Promise<void> {
-  const res = await fetch(`${WORKER_URL}/api/picker/orders/${encodeURIComponent(docNumber)}/status`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      fulfillment_status: fulfillmentStatus,
-      action_by: actionBy,
-      ...(takeOver ? { take_over: true } : {}),
-      ...(proofPhotosBase64 && proofPhotosBase64.length > 0
-        ? { proof_photos_base64: proofPhotosBase64 }
-        : {}),
-    }),
-  });
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error((errBody as { error?: string }).error || `HTTP ${res.status}`);
+): Promise<{ queued?: boolean }> {
+  const res = await oaMutationFetch(
+    `${WORKER_URL}/api/picker/orders/${encodeURIComponent(docNumber)}/status`,
+    {
+      method: 'POST',
+      label: `Picker ${fulfillmentStatus} (${docNumber})`,
+      body: {
+        fulfillment_status: fulfillmentStatus,
+        action_by: actionBy,
+        ...(takeOver ? { take_over: true } : {}),
+        ...(proofPhotosBase64 && proofPhotosBase64.length > 0
+          ? { proof_photos_base64: proofPhotosBase64 }
+          : {}),
+      },
+    }
+  );
+  if (res.queued) {
+    const snap = await readOaSnapshot<PickerOrdersResponse>('oa_picker_orders');
+    if (snap) {
+      const all = [...snap.pending, ...snap.goods_ready, ...snap.complete];
+      const target = all.find((o) => o.doc_number === docNumber);
+      if (target) {
+        const updated: PickerOrder = {
+          ...target,
+          fulfillment_status: fulfillmentStatus,
+          last_handled_by: actionBy,
+          updated_at: Date.now(),
+        };
+        const filterOut = (arr: PickerOrder[]) => arr.filter((o) => o.doc_number !== docNumber);
+        const next: PickerOrdersResponse = {
+          pending: filterOut(snap.pending),
+          goods_ready: filterOut(snap.goods_ready),
+          complete: filterOut(snap.complete),
+        };
+        if (fulfillmentStatus === 'Ready to Delivery') {
+          next.goods_ready.unshift(updated);
+        } else {
+          next.pending.unshift(updated);
+        }
+        await cacheOaSnapshot('oa_picker_orders', next);
+      }
+    }
   }
+  return { queued: Boolean(res.queued) };
 }
 
 export async function revertPickerOrder(docNumber: string, actionBy: string): Promise<void> {
-  const res = await fetch(`${WORKER_URL}/api/picker/orders/${encodeURIComponent(docNumber)}/revert`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action_by: actionBy }),
-  });
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error((errBody as { error?: string }).error || `HTTP ${res.status}`);
-  }
+  await oaMutationFetch(
+    `${WORKER_URL}/api/picker/orders/${encodeURIComponent(docNumber)}/revert`,
+    {
+      method: 'POST',
+      label: `Picker Revert (${docNumber})`,
+      body: { action_by: actionBy },
+    }
+  );
 }
 
 export async function completeHandoverOrder(
@@ -126,12 +169,12 @@ export async function completeHandoverOrder(
     remark?: string;
   }>
 ): Promise<void> {
-  const res = await fetch(
+  await oaMutationFetch(
     `${WORKER_URL}/api/picker/orders/${encodeURIComponent(docNumber)}/handover`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      label: `Picker Handover (${docNumber})`,
+      body: {
         action_by: actionBy,
         ...(proofPhotoBase64 ? { proof_photo_base64: proofPhotoBase64 } : {}),
         ...(supportingPhotosBase64 && supportingPhotosBase64.length > 0
@@ -140,13 +183,9 @@ export async function completeHandoverOrder(
         ...(itemDeliveries && itemDeliveries.length > 0
           ? { item_deliveries: itemDeliveries }
           : {}),
-      }),
+      },
     }
   );
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error((errBody as { error?: string }).error || `HTTP ${res.status}`);
-  }
 }
 
 export async function compressImageToDataUrl(file: File): Promise<string> {

@@ -1,4 +1,9 @@
 import { WORKER_URL } from '../../core/api/client';
+import {
+  cacheOaSnapshot,
+  oaMutationFetch,
+  readOaSnapshot,
+} from '../../core/lib/offlineQueue';
 import { compressImageToDataUrl } from '../app2-Picker/api';
 
 export { compressImageToDataUrl };
@@ -43,7 +48,10 @@ export interface DriverOrder {
   deliver_method: string;
   last_handled_by: string;
   supporting_images?: string[];
+  picking_photos?: string[];
   signed_paper_img?: string;
+  driver_phase?: 'heading' | 'arrived' | null;
+  driver_phase_at?: number | null;
   logs: DriverOrderLog[];
   buyer_name: string;
   chain_name: string;
@@ -63,41 +71,139 @@ export interface DriverOrdersResponse {
 }
 
 export async function fetchDriverOrders(): Promise<DriverOrdersResponse> {
-  const res = await fetch(`${WORKER_URL}/api/driver/orders?t=${Date.now()}`);
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const cached = await readOaSnapshot<DriverOrdersResponse>('oa_driver_orders');
+    if (cached) return cached;
   }
-  return res.json();
+  try {
+    const res = await fetch(`${WORKER_URL}/api/driver/orders?t=${Date.now()}`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as DriverOrdersResponse;
+    await cacheOaSnapshot('oa_driver_orders', data);
+    return data;
+  } catch (err) {
+    const cached = await readOaSnapshot<DriverOrdersResponse>('oa_driver_orders');
+    if (cached) return cached;
+    throw err;
+  }
 }
 
-export async function startDriverOrder(docNumber: string, actionBy: string): Promise<void> {
-  const res = await fetch(
+async function applyDriverOptimisticStatus(
+  docNumber: string,
+  actionBy: string,
+  nextStatus: 'Out for Delivery' | 'Ready to Delivery' | 'Delivered'
+): Promise<void> {
+  const snap = await readOaSnapshot<DriverOrdersResponse>('oa_driver_orders');
+  if (!snap) return;
+  const all = [...snap.pending, ...snap.in_progress, ...snap.complete];
+  const target = all.find((o) => o.doc_number === docNumber);
+  if (!target) return;
+  const now = Date.now();
+  const updated: DriverOrder = {
+    ...target,
+    fulfillment_status: nextStatus,
+    last_handled_by: actionBy,
+    updated_at: now,
+    ...(nextStatus === 'Delivered' ? { delivered_at: now } : {}),
+  };
+  const filterOut = (arr: DriverOrder[]) => arr.filter((o) => o.doc_number !== docNumber);
+  const next: DriverOrdersResponse = {
+    pending: filterOut(snap.pending),
+    in_progress: filterOut(snap.in_progress),
+    complete: filterOut(snap.complete),
+  };
+  if (nextStatus === 'Out for Delivery') next.in_progress.unshift(updated);
+  else if (nextStatus === 'Delivered') next.complete.unshift(updated);
+  else next.pending.unshift(updated);
+  await cacheOaSnapshot('oa_driver_orders', next);
+}
+
+export async function startDriverOrder(
+  docNumber: string,
+  actionBy: string
+): Promise<{ queued?: boolean }> {
+  const res = await oaMutationFetch(
     `${WORKER_URL}/api/driver/orders/${encodeURIComponent(docNumber)}/start`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action_by: actionBy }),
+      label: `Driver Start (${docNumber})`,
+      body: { action_by: actionBy },
     }
   );
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error((errBody as { error?: string }).error || `HTTP ${res.status}`);
-  }
+  if (res.queued) await applyDriverOptimisticStatus(docNumber, actionBy, 'Out for Delivery');
+  return { queued: Boolean(res.queued) };
 }
 
-export async function unloadDriverOrder(docNumber: string, actionBy: string): Promise<void> {
-  const res = await fetch(
+export async function unloadDriverOrder(
+  docNumber: string,
+  actionBy: string
+): Promise<{ queued?: boolean }> {
+  const res = await oaMutationFetch(
     `${WORKER_URL}/api/driver/orders/${encodeURIComponent(docNumber)}/unload`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action_by: actionBy }),
+      label: `Driver Unload (${docNumber})`,
+      body: { action_by: actionBy },
     }
   );
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error((errBody as { error?: string }).error || `HTTP ${res.status}`);
-  }
+  if (res.queued) await applyDriverOptimisticStatus(docNumber, actionBy, 'Ready to Delivery');
+  return { queued: Boolean(res.queued) };
+}
+
+async function applyDriverOptimisticPhase(
+  docNumber: string,
+  phase: 'heading' | 'arrived' | null,
+  actionBy: string
+): Promise<void> {
+  const snap = await readOaSnapshot<DriverOrdersResponse>('oa_driver_orders');
+  if (!snap) return;
+  const now = Date.now();
+  const next: DriverOrdersResponse = {
+    ...snap,
+    in_progress: snap.in_progress.map((o) => {
+      if (o.doc_number === docNumber) {
+        return {
+          ...o,
+          driver_phase: phase,
+          driver_phase_at: phase ? now : null,
+          updated_at: now,
+        };
+      }
+      if (
+        (phase === 'heading' || phase === 'arrived') &&
+        (!o.last_handled_by || o.last_handled_by === actionBy) &&
+        (o.driver_phase === 'heading' || o.driver_phase === 'arrived')
+      ) {
+        return { ...o, driver_phase: null, driver_phase_at: null };
+      }
+      return o;
+    }),
+  };
+  await cacheOaSnapshot('oa_driver_orders', next);
+}
+
+export async function setDriverOrderPhase(
+  docNumber: string,
+  phase: 'heading' | 'arrived' | null,
+  actionBy: string,
+  cancelReason?: string
+): Promise<{ queued?: boolean }> {
+  const res = await oaMutationFetch(
+    `${WORKER_URL}/api/driver/orders/${encodeURIComponent(docNumber)}/phase`,
+    {
+      method: 'POST',
+      label: `Driver Phase (${docNumber})`,
+      body: {
+        phase,
+        action_by: actionBy,
+        ...(cancelReason ? { cancel_reason: cancelReason } : {}),
+      },
+    }
+  );
+  if (res.queued) await applyDriverOptimisticPhase(docNumber, phase, actionBy);
+  return { queued: Boolean(res.queued) };
 }
 
 export async function deliverDriverOrder(
@@ -111,25 +217,22 @@ export async function deliverDriverOrder(
     delivered_qty: number;
     remark?: string;
   }>
-): Promise<{ photo_urls?: string[] }> {
-  const res = await fetch(
+): Promise<{ photo_urls?: string[]; queued?: boolean }> {
+  const res = await oaMutationFetch<{ photo_urls?: string[] }>(
     `${WORKER_URL}/api/driver/orders/${encodeURIComponent(docNumber)}/deliver`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      label: `Driver Deliver (${docNumber})`,
+      body: {
         action_by: actionBy,
         proof_photo_base64: proofPhotoBase64,
         supporting_photos_base64: supportingPhotosBase64,
         item_deliveries: itemDeliveries,
-      }),
+      },
     }
   );
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error((errBody as { error?: string }).error || `HTTP ${res.status}`);
-  }
-  return res.json();
+  if (res.queued) await applyDriverOptimisticStatus(docNumber, actionBy, 'Delivered');
+  return res;
 }
 
 // ============================================================================
@@ -172,7 +275,10 @@ export interface DriverReturnOrder {
   deliver_method: string;
   last_handled_by: string;
   supporting_images?: string[];
+  picking_photos?: string[];
   signed_paper_img?: string;
+  driver_phase?: 'heading' | 'arrived' | null;
+  driver_phase_at?: number | null;
   logs: DriverOrderLog[];
   buyer_id: string;
   buyer_name: string;

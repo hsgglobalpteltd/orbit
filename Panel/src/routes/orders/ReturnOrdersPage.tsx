@@ -1,13 +1,20 @@
 import { useMemo, useState } from "react";
 import { PdfModule } from "../../../../shared/components/PdfModule";
+import { TablePaginationFooter } from "../../../../shared/components/DataTable";
+import { ExpandableSearchInput } from "../../../../shared/components/ExpandableSearchInput";
+import {
+  UnifiedOrderFormModal,
+  type UnifiedBuyerOption,
+  type UnifiedOrderFormValue,
+  type UnifiedProductOption,
+} from "../../../../shared/components/UnifiedOrderFormModal";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useDebouncedValue, useElementSize } from "@mantine/hooks";
+import { useDebouncedValue } from "@mantine/hooks";
 import {
   IconAlertTriangle,
   IconChevronDown,
   IconFileText,
   IconPlus,
-  IconSearch,
   IconTrash,
   IconUpload,
 } from "@tabler/icons-react";
@@ -25,7 +32,6 @@ import {
   Menu,
   Modal,
   NumberInput,
-  Pagination,
   ScrollArea,
   Select,
   Stack,
@@ -39,9 +45,12 @@ import {
 import {
   createReturnOrder,
   deleteReturnOrder,
-  fetchBuyers,
+  fetchAllBuyerLocations,
   fetchBuyerLocations,
+  fetchBuyerPriceSheets,
+  fetchBuyers,
   fetchCatalogProducts,
+  fetchPagedBuyerListingItems,
   fetchReturnOrders,
   generateReturnCn,
   parseRtvPdf,
@@ -55,8 +64,6 @@ import { generateReturnPdfBlobUrl, type ReturnDocType } from "../../../../shared
 
 type ReturnTabFilter = "Pending" | "Processing" | "Completed";
 const RETURN_STATUS_TABS: ReturnTabFilter[] = ["Pending", "Processing", "Completed"];
-const HEADER_HEIGHT = 40;
-const ROW_HEIGHT = 49;
 
 function formatDateDMY(ms?: number | null): string {
   if (!ms) return "-";
@@ -99,13 +106,8 @@ export function ReturnOrdersPanel() {
   const [search, setSearch] = useState("");
   const [debouncedSearch] = useDebouncedValue(search, 250);
   const [page, setPage] = useState(1);
-
-  const { ref: tableContainerRef, height: tableContainerHeight } = useElementSize();
-  const rawPageSize =
-    tableContainerHeight > 0
-      ? Math.max(5, Math.floor((tableContainerHeight - HEADER_HEIGHT) / ROW_HEIGHT))
-      : 10;
-  const [pageSize] = useDebouncedValue(rawPageSize, 150);
+  const [pageSizeStr, setPageSizeStr] = useState<string>("15");
+  const pageSize = Number(pageSizeStr) || 15;
 
   // Upload RTV Modal state
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -117,6 +119,14 @@ export function ReturnOrdersPanel() {
   const [rtvItems, setRtvItems] = useState<Array<OrderLineItem & { matched?: boolean }>>([]);
   const [isParsingRtv, setIsParsingRtv] = useState(false);
   const [registeringRtvIdx, setRegisteringRtvIdx] = useState<number | null>(null);
+
+  // Unified RTV Modal state (Upload RTV Pre-filled & Create Custom Return)
+  const [unifiedRtvOpen, setUnifiedRtvOpen] = useState(false);
+  const [unifiedRtvMode, setUnifiedRtvMode] = useState<"upload" | "custom">("custom");
+  const [unifiedActiveBuyerId, setUnifiedActiveBuyerId] = useState<string>("");
+  const [unifiedRtvInitialValue, setUnifiedRtvInitialValue] = useState<
+    Partial<UnifiedOrderFormValue> | undefined
+  >(undefined);
 
   // PDF Blob Viewer state (matching Purchase Orders)
   const [viewer, setViewer] = useState<{
@@ -215,14 +225,120 @@ export function ReturnOrdersPanel() {
     [catalogProducts]
   );
 
-  const buyerOptions = useMemo(
+  const allBuyerLocationsQuery = useQuery({
+    queryKey: ["buyer-locations", "all-unified-rtv"],
+    queryFn: () => fetchAllBuyerLocations(),
+    enabled: unifiedRtvOpen || uploadOpen,
+    staleTime: 5 * 60_000,
+  });
+
+  const buyerSheetsQuery = useQuery({
+    queryKey: ["buyer-price-sheets"],
+    queryFn: fetchBuyerPriceSheets,
+    staleTime: 30 * 60_000,
+  });
+
+  const unifiedBuyerSheetId = useMemo(() => {
+    if (!unifiedActiveBuyerId) return null;
+    const sheets = buyerSheetsQuery.data?.sheets || [];
+    return sheets.find((s) => s.buyer_id === unifiedActiveBuyerId)?.id || null;
+  }, [unifiedActiveBuyerId, buyerSheetsQuery.data]);
+
+  const unifiedBuyerPriceItemsQuery = useQuery({
+    queryKey: ["buyer-listing-items", "unified-rtv", unifiedBuyerSheetId],
+    queryFn: () =>
+      fetchPagedBuyerListingItems({
+        sheetId: unifiedBuyerSheetId!,
+        status: "Active",
+        page: 1,
+        limit: 500,
+      }),
+    enabled: Boolean(unifiedRtvOpen && unifiedBuyerSheetId),
+    staleTime: 5 * 60_000,
+  });
+
+  const getUnifiedCatalogPrice = useMemo(() => {
+    const priceMap = new Map<string, number>();
+    for (const it of unifiedBuyerPriceItemsQuery.data?.items || []) {
+      const k = String(it.product_sku || "").trim().toUpperCase();
+      if (k && it.buyer_price !== null && it.buyer_price !== undefined) {
+        priceMap.set(k, Number(it.buyer_price));
+      }
+    }
+    return (_buyerId: string, sku: string): number | undefined => {
+      const k = String(sku || "").trim().toUpperCase();
+      return priceMap.has(k) ? priceMap.get(k) : undefined;
+    };
+  }, [unifiedBuyerPriceItemsQuery.data]);
+
+  const activeBuyers = useMemo(
     () =>
-      (buyersQuery.data?.buyers || []).map((b) => ({
-        value: b.id,
-        label: `${b.company_code} — ${b.buyer_name}`,
-      })),
+      (buyersQuery.data?.buyers || []).filter(
+        (b) => String(b.status || "").trim().toLowerCase() === "active"
+      ),
     [buyersQuery.data]
   );
+
+  const buyerOptions = useMemo(
+    () =>
+      activeBuyers.map((b) => ({
+        value: b.id,
+        label: b.company_code ? `${b.buyer_name} (${b.company_code})` : b.buyer_name,
+      })),
+    [activeBuyers]
+  );
+
+  const unifiedBuyers = useMemo<UnifiedBuyerOption[]>(() => {
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+    return activeBuyers.map((b) => ({
+      id: b.id,
+      buyer_name: b.buyer_name,
+      payment_terms_days: Number(b.payment_terms_days || 0),
+      chains: allChains
+        .filter((c) => c.buyer_id === b.id)
+        .map((c) => ({ id: c.id, chain_name: c.chain_name })),
+      addresses: allAddresses
+        .filter((a) => a.buyer_id === b.id)
+        .map((a) => ({
+          id: a.id,
+          address_type: a.address_type,
+          chain_id: a.chain_id,
+          location_name: a.location_name,
+          full_address: a.address,
+          postal_code: a.postal_code,
+          is_default: b.default_billing_address_id === a.id,
+        })),
+    }));
+  }, [activeBuyers, allBuyerLocationsQuery.data]);
+
+  const unifiedCatalogProducts = useMemo<UnifiedProductOption[]>(() => {
+    return catalogProducts.map((p) => {
+      const m = String(p.pack_size || "").match(/(\d+)/);
+      const packNum = m ? Math.max(1, Number(m[1])) : 1;
+      return {
+        sku: p.sku,
+        product_name: p.product_name,
+        packing: packNum,
+        uom: p.uom || "EA",
+      };
+    });
+  }, [catalogProducts]);
+
+  const openCustomReturnModal = () => {
+    setUnifiedRtvMode("custom");
+    setUnifiedActiveBuyerId("");
+    setUnifiedRtvInitialValue({
+      po_number: "",
+      order_date: toDateInputValue(),
+      delivery_date: toDateInputValue(),
+      account_key: "__CUSTOM__",
+      chargeable: "C",
+      payment_terms: "Cash Sales",
+      items: [],
+    });
+    setUnifiedRtvOpen(true);
+  };
 
   const selectedBuyer = useMemo(
     () => (buyersQuery.data?.buyers || []).find((b) => b.id === rtvBuyerId) || null,
@@ -288,6 +404,72 @@ export function ReturnOrdersPanel() {
       if (first.pickup_date) setRtvDateStr(first.pickup_date);
       if (first.matched_address_id) setRtvAddressId(first.matched_address_id);
       setRtvItems(first.items || []);
+
+      const buyerObj = activeBuyers.find((b) => b.id === targetBuyerId);
+      const allChains = allBuyerLocationsQuery.data?.chains || [];
+      const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+      const buyerChains = allChains.filter((c) => c.buyer_id === targetBuyerId);
+      const buyerAddrs = allAddresses.filter((a) => a.buyer_id === targetBuyerId);
+      const matchedAddr = first.matched_address_id
+        ? buyerAddrs.find((a) => a.id === first.matched_address_id)
+        : undefined;
+      const matchedChain = matchedAddr?.chain_id
+        ? buyerChains.find((c) => c.id === matchedAddr.chain_id)
+        : buyerChains.length === 1
+          ? buyerChains[0]
+          : undefined;
+      const billingAddr =
+        buyerAddrs.find(
+          (a) =>
+            String(a.address_type || "").toLowerCase() === "billing" &&
+            buyerObj?.default_billing_address_id === a.id
+        ) ||
+        buyerAddrs.find((a) => String(a.address_type || "").toLowerCase() === "billing");
+      const termsDays = Number(buyerObj?.payment_terms_days || 0);
+      const accountKey = buyerObj
+        ? matchedChain
+          ? `buyer:${buyerObj.id}:chain:${matchedChain.id}`
+          : `buyer:${buyerObj.id}`
+        : "__CUSTOM__";
+
+      setUploadOpen(false);
+      setUnifiedRtvMode("upload");
+      setUnifiedActiveBuyerId(targetBuyerId);
+      setUnifiedRtvInitialValue({
+        po_number: first.rtv_number || "",
+        order_date: first.pickup_date || toDateInputValue(),
+        delivery_date: first.pickup_date || toDateInputValue(),
+        account_key: accountKey,
+        buyer_id: buyerObj?.id || "",
+        chain_id: matchedChain?.id || "",
+        chain_name: matchedChain?.chain_name || "",
+        recipient_name: matchedChain?.chain_name || buyerObj?.buyer_name || "",
+        address_id: matchedAddr?.id || "",
+        location_name: matchedAddr?.location_name || "",
+        delivery_address: matchedAddr?.address || "",
+        postal_code: matchedAddr?.postal_code || "",
+        chargeable: "C",
+        bill_to: buyerObj?.buyer_name || "",
+        billing_address: billingAddr?.address || "",
+        payment_terms: termsDays > 0 ? `${termsDays} Days` : "Cash Sales",
+        items: (first.items || []).map((it) => {
+          const sku = String(it.sku || "").trim();
+          return {
+            sku,
+            sku_mode: sku ? "catalog" : "custom",
+            product_name: String(it.product_name || ""),
+            qty: Math.max(1, Math.floor(Number(it.qty || 1))),
+            packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
+            unit_price: Number(it.unit_price || 0),
+            tax_type:
+              it.tax_type === "ZR" ? "ZR" : it.tax_type === "SR9i" ? "SR9i" : "SR9",
+            remarks: [],
+            remark: String(it.remark || ""),
+          };
+        }),
+      });
+      setUnifiedRtvOpen(true);
+
       notifications.show({
         color: "green",
         title: "RTV Extracted",
@@ -313,6 +495,7 @@ export function ReturnOrdersPanel() {
         title: "RTV Created",
         message: `Return Order ${res.return_order.rtv_number} is now Pending.`,
       });
+      setUnifiedRtvOpen(false);
       resetUploadModal();
     },
     onError: (err) => {
@@ -589,29 +772,52 @@ export function ReturnOrdersPanel() {
           </Tabs>
 
           <Group gap="xs" wrap="nowrap">
-            <TextInput
-              placeholder="Search"
-              leftSection={<IconSearch size={16} stroke={1.6} />}
+            <Group gap={0} wrap="nowrap">
+              <Button
+                size="xs"
+                h={36}
+                leftSection={<IconUpload size={14} stroke={1.6} />}
+                style={{
+                  borderTopRightRadius: 0,
+                  borderBottomRightRadius: 0,
+                }}
+                onClick={() => setUploadOpen(true)}
+              >
+                Upload RTV
+              </Button>
+              <Menu position="bottom-end" withinPortal>
+                <Menu.Target>
+                  <ActionIcon
+                    size={36}
+                    variant="filled"
+                    aria-label="Upload RTV and custom return actions"
+                    style={{
+                      borderTopLeftRadius: 0,
+                      borderBottomLeftRadius: 0,
+                      borderLeft: "1px solid rgba(255,255,255,0.22)",
+                    }}
+                  >
+                    <IconChevronDown size={14} stroke={1.6} />
+                  </ActionIcon>
+                </Menu.Target>
+                <Menu.Dropdown>
+                  <Menu.Item onClick={openCustomReturnModal}>
+                    Create Custom Return
+                  </Menu.Item>
+                </Menu.Dropdown>
+              </Menu>
+            </Group>
+            <ExpandableSearchInput
               value={search}
               onChange={(e) => {
                 setSearch(e.currentTarget.value);
                 setPage(1);
               }}
-              w={260}
             />
-            <Button
-              size="xs"
-              h={36}
-              leftSection={<IconUpload size={14} stroke={1.6} />}
-              onClick={() => setUploadOpen(true)}
-            >
-              Upload RTV
-            </Button>
           </Group>
         </Group>
 
         <Box
-          ref={tableContainerRef}
           flex={1}
           mih={0}
           style={{
@@ -622,6 +828,20 @@ export function ReturnOrdersPanel() {
             borderRadius: "var(--mantine-radius-default)",
           }}
         >
+          <Table verticalSpacing="xs" style={{ tableLayout: "fixed", width: "100%" }}>
+            <Table.Thead bg="var(--mantine-color-body)">
+              <Table.Tr>
+                <Table.Th w={160}>Return Order</Table.Th>
+                <Table.Th w={115}>Date</Table.Th>
+                <Table.Th>Buyer</Table.Th>
+                <Table.Th>Collect From</Table.Th>
+                <Table.Th w={125}>Collection Date</Table.Th>
+                <Table.Th w={150}>Ref Document</Table.Th>
+                <Table.Th w={175}>Action</Table.Th>
+              </Table.Tr>
+            </Table.Thead>
+          </Table>
+
           {returnOrdersQuery.isLoading ? (
             <Center flex={1}>
               <Loader size="sm" />
@@ -629,23 +849,17 @@ export function ReturnOrdersPanel() {
           ) : returnOrders.length === 0 ? (
             <Center flex={1}>
               <Text size="sm" c="dimmed">
-                No return orders found.
+                No Return Order Found
               </Text>
             </Center>
           ) : (
             <ScrollArea flex={1}>
-              <Table striped highlightOnHover style={{ tableLayout: "fixed", width: "100%" }}>
-                <Table.Thead>
-                  <Table.Tr>
-                    <Table.Th w={160}>Return Order</Table.Th>
-                    <Table.Th w={115}>Date</Table.Th>
-                    <Table.Th>Buyer</Table.Th>
-                    <Table.Th>Collect From</Table.Th>
-                    <Table.Th w={125}>Collection Date</Table.Th>
-                    <Table.Th w={150}>Ref Document</Table.Th>
-                    <Table.Th w={175}>Action</Table.Th>
-                  </Table.Tr>
-                </Table.Thead>
+              <Table
+                striped
+                highlightOnHover
+                verticalSpacing="xs"
+                style={{ tableLayout: "fixed", width: "100%" }}
+              >
                 <Table.Tbody>
                   {returnOrders.map((ro) => {
                     const hasGrtn = Boolean(ro.ref_document?.grtn_number);
@@ -783,374 +997,136 @@ export function ReturnOrdersPanel() {
               </Table>
             </ScrollArea>
           )}
-        </Box>
 
-        <Group justify="space-between" align="center">
-          <Text size="xs" c="dimmed">
-            Showing {returnOrders.length} of {returnOrdersQuery.data?.total || 0} return order(s)
-          </Text>
-          <Pagination value={page} onChange={setPage} total={totalPages} size="sm" />
-        </Group>
+          <TablePaginationFooter
+            page={page}
+            totalPages={totalPages}
+            pageSize={pageSizeStr}
+            onPageChange={setPage}
+            onPageSizeChange={(val) => {
+              setPageSizeStr(val);
+              setPage(1);
+            }}
+            totalCount={returnOrdersQuery.data?.total ?? 0}
+            countLabel={activeTab === "Completed" ? "Returns Completed" : `Returns ${activeTab}`}
+          />
+        </Box>
       </Stack>
 
-      {/* Upload RTV Modal (2-Column Fixed Height matching Upload PO) */}
+      {/* Upload RTV Modal (Compact Centered — parses file then loads into UnifiedOrderFormModal) */}
       <Modal
         opened={uploadOpen}
-        onClose={resetUploadModal}
-        title="Upload Buyer Return Order (RTV)"
-        size="92%"
-        centered
-        styles={{
-          content: { overflow: "hidden" },
-          body: {
-            height: "78vh",
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          },
+        onClose={() => {
+          if (!isParsingRtv) resetUploadModal();
         }}
+        title="Upload RTV"
+        size="sm"
+        centered
       >
-        <Flex flex={1} mih={0} gap="md" style={{ overflow: "hidden" }}>
-          {/* Column 1: Buyer, PDF Upload, RTV Header & Collection Location */}
-          <ScrollArea w={405} style={{ flexShrink: 0 }} type="auto">
-            <Stack gap="sm" pr="md">
-              <Select
-                label="Buyer"
-                placeholder="Select buyer first..."
-                searchable
-                nothingFoundMessage="No buyer found"
-                required
-                data={buyerOptions}
-                value={rtvBuyerId}
-                onChange={(val) => {
-                  setRtvBuyerId(val);
-                  setRtvAddressId(null);
-                  if (val && rtvFile) {
-                    void handleReadRtv(rtvFile, val);
-                  }
-                }}
-              />
+        <Stack gap="md">
+          <Select
+            label="Select Buyer"
+            placeholder="Choose buyer..."
+            searchable
+            nothingFoundMessage="No buyer found"
+            required
+            data={buyerOptions}
+            value={rtvBuyerId}
+            onChange={(val) => setRtvBuyerId(val)}
+          />
 
-              <Group align="flex-end" gap="xs" wrap="nowrap" miw={0}>
-                <FileInput
-                  flex={1}
-                  miw={0}
-                  maw={265}
-                  label="Return Order (PDF / Image)"
-                  placeholder="Select PDF or image..."
-                  accept="application/pdf,image/*"
-                  leftSection={<IconUpload size={16} stroke={1.6} />}
-                  styles={{
-                    input: {
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    },
-                  }}
-                  value={rtvFile}
-                  onChange={(file) => {
-                    setRtvFile(file);
-                    if (file && rtvBuyerId) {
-                      void handleReadRtv(file, rtvBuyerId);
-                    }
-                  }}
-                />
-                <Button
-                  style={{ flexShrink: 0 }}
-                  loading={isParsingRtv}
-                  disabled={!rtvBuyerId || !rtvFile}
-                  onClick={() => void handleReadRtv()}
-                >
-                  Read RTV
-                </Button>
-              </Group>
+          <FileInput
+            label="Select File to Upload"
+            placeholder="Select PDF or image..."
+            required
+            accept="application/pdf,image/*"
+            leftSection={<IconUpload size={16} stroke={1.6} />}
+            value={rtvFile}
+            onChange={(file) => setRtvFile(file)}
+          />
 
-              <Divider label="Return Order Details" />
-
-              <TextInput
-                label="RTV Number"
-                placeholder="e.g. RTV-2026-001"
-                value={rtvNumber}
-                onChange={(e) => setRtvNumber(e.currentTarget.value)}
-                required
-              />
-
-              <TextInput
-                label="Collection Date"
-                type="date"
-                value={rtvDateStr}
-                onChange={(e) => setRtvDateStr(e.currentTarget.value)}
-              />
-
-              <Select
-                label="Collection Outlet / Location"
-                placeholder="Select outlet (optional)"
-                searchable
-                clearable
-                data={addressOptions}
-                value={rtvAddressId}
-                onChange={setRtvAddressId}
-                disabled={!rtvBuyerId}
-              />
-            </Stack>
-          </ScrollArea>
-
-          {/* Column 2: Scrollable Return Items Table */}
-          <Stack
-            flex={1}
-            miw={0}
-            mih={0}
-            gap="sm"
-            style={{
-              borderLeft: "1px solid var(--mantine-color-default-border)",
-              paddingLeft: "var(--mantine-spacing-md)",
-            }}
-          >
-            <Group justify="space-between" align="center">
-              <Text size="sm" fw={600}>
-                Return Line Items ({rtvItems.length})
-              </Text>
-              <Button
-                size="xs"
-                variant="default"
-                leftSection={<IconPlus size={14} />}
-                onClick={() =>
-                  setRtvItems((prev) => [
-                    ...prev,
-                    { sku: "", product_name: "", uom: "PCS", unit_price: 0, qty: 1 },
-                  ])
-                }
-              >
-                Add Item Row
-              </Button>
-            </Group>
-
-            <ScrollArea flex={1} mih={0}>
-              <Table withTableBorder striped>
-                <Table.Thead>
-                  <Table.Tr>
-                    <Table.Th w={110}>Buyer SKU</Table.Th>
-                    <Table.Th>Our SKU / Product</Table.Th>
-                    <Table.Th w={85}>Qty</Table.Th>
-                    <Table.Th w={75}>UOM</Table.Th>
-                    <Table.Th w={100}>Unit Price</Table.Th>
-                    <Table.Th w={95} ta="right">
-                      Total
-                    </Table.Th>
-                    <Table.Th w={46}></Table.Th>
-                  </Table.Tr>
-                </Table.Thead>
-                <Table.Tbody>
-                  {rtvItems.length === 0 ? (
-                    <Table.Tr>
-                      <Table.Td colSpan={7}>
-                        <Center py="xl">
-                          <Text size="xs" c="dimmed">
-                            Upload an RTV PDF and click &ldquo;Read RTV&rdquo;, or click &ldquo;Add Item Row&rdquo; (optional — driver can count on pickup).
-                          </Text>
-                        </Center>
-                      </Table.Td>
-                    </Table.Tr>
-                  ) : (
-                    rtvItems.map((it, idx) => {
-                      const isMissingSku = !it.sku || !it.sku.trim();
-                      return (
-                        <Table.Tr
-                          key={idx}
-                          style={{
-                            backgroundColor: isMissingSku
-                              ? "rgba(250, 82, 82, 0.08)"
-                              : undefined,
-                          }}
-                        >
-                          <Table.Td>
-                            <Text size="xs" ff="monospace" fw={600}>
-                              {it.buyer_sku || "-"}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Stack gap={4}>
-                              {isMissingSku && (
-                                <Group gap={4} wrap="nowrap">
-                                  <IconAlertTriangle
-                                    size={13}
-                                    color="var(--mantine-color-red-6)"
-                                  />
-                                  <Text fz={11} c="red" fw={600}>
-                                    Not in listing — assign SKU
-                                  </Text>
-                                </Group>
-                              )}
-                              <Group gap={6} wrap="nowrap">
-                                <Select
-                                  flex={1}
-                                  size="xs"
-                                  placeholder="Select Our SKU..."
-                                  searchable
-                                  data={catalogOptions}
-                                  value={it.sku || null}
-                                  onChange={(val) => {
-                                    const found = catalogProducts.find((p) => p.sku === val);
-                                    setRtvItems((prev) =>
-                                      prev.map((row, i) =>
-                                        i === idx
-                                          ? {
-                                              ...row,
-                                              sku: val || "",
-                                              matched: false,
-                                              product_name: found?.product_name || row.product_name,
-                                            }
-                                          : row
-                                      )
-                                    );
-                                  }}
-                                />
-                                {it.sku && !it.matched && rtvBuyerId && (
-                                  <Button
-                                    size="compact-xs"
-                                    variant="light"
-                                    color="teal"
-                                    loading={registeringRtvIdx === idx}
-                                    onClick={async () => {
-                                      if (!rtvBuyerId || !it.sku) return;
-                                      setRegisteringRtvIdx(idx);
-                                      try {
-                                        const res = await quickRegisterBuyerListingItem({
-                                          buyer_id: rtvBuyerId,
-                                          buyer_name: selectedBuyer?.buyer_name,
-                                          product_sku: it.sku,
-                                          product_name: it.product_name,
-                                          buyer_sku: it.buyer_sku || "",
-                                          buyer_price: Number(it.unit_price) || 0,
-                                          uom: it.uom || "PCS",
-                                          action_by: actionBy,
-                                        });
-                                        setRtvItems((prev) =>
-                                          prev.map((row, i) =>
-                                            i === idx ? { ...row, matched: true } : row
-                                          )
-                                        );
-                                        queryClient.invalidateQueries({
-                                          queryKey: ["buyer-price-sheets"],
-                                        });
-                                        queryClient.invalidateQueries({
-                                          queryKey: ["buyer-listing-items"],
-                                        });
-                                        notifications.show({
-                                          color: "green",
-                                          title: res.created_sheet
-                                            ? "Listing Sheet Created & Item Registered"
-                                            : "Registered to Listing",
-                                          message: `${it.sku} saved to ${res.sheet_name}.`,
-                                        });
-                                      } catch (err) {
-                                        notifications.show({
-                                          color: "red",
-                                          title: "Register Failed",
-                                          message:
-                                            err instanceof Error
-                                              ? err.message
-                                              : "Failed to register item",
-                                        });
-                                      } finally {
-                                        setRegisteringRtvIdx(null);
-                                      }
-                                    }}
-                                  >
-                                    + Listing
-                                  </Button>
-                                )}
-                              </Group>
-                              {it.product_name && (
-                                <Text size="xs" c="dimmed" truncate maw={260}>
-                                  {it.product_name}
-                                </Text>
-                              )}
-                            </Stack>
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              hideControls
-                              value={it.qty}
-                              onChange={(val) => {
-                                const n = Number(val) || 0;
-                                setRtvItems((prev) =>
-                                  prev.map((row, i) => (i === idx ? { ...row, qty: n } : row))
-                                );
-                              }}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <TextInput
-                              size="xs"
-                              value={it.uom}
-                              onChange={(e) => {
-                                const v = e.currentTarget.value;
-                                setRtvItems((prev) =>
-                                  prev.map((row, i) => (i === idx ? { ...row, uom: v } : row))
-                                );
-                              }}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              decimalScale={2}
-                              hideControls
-                              value={it.unit_price}
-                              onChange={(val) => {
-                                const n = Number(val) || 0;
-                                setRtvItems((prev) =>
-                                  prev.map((row, i) =>
-                                    i === idx ? { ...row, unit_price: n } : row
-                                  )
-                                );
-                              }}
-                            />
-                          </Table.Td>
-                          <Table.Td ta="right">
-                            <Text size="xs" fw={600}>
-                              ${((Number(it.qty) || 0) * (Number(it.unit_price) || 0)).toFixed(2)}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <ActionIcon
-                              size="sm"
-                              color="red"
-                              variant="subtle"
-                              onClick={() =>
-                                setRtvItems((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                            >
-                              <IconTrash size={14} />
-                            </ActionIcon>
-                          </Table.Td>
-                        </Table.Tr>
-                      );
-                    })
-                  )}
-                </Table.Tbody>
-              </Table>
-            </ScrollArea>
-
-            <Group
-              justify="flex-end"
-              pt="xs"
-              style={{ borderTop: "1px solid var(--mantine-color-default-border)" }}
+          <Group justify="flex-end" gap="xs" mt="xs">
+            <Button
+              variant="default"
+              disabled={isParsingRtv}
+              onClick={resetUploadModal}
             >
-              <Button variant="default" onClick={resetUploadModal}>
-                Cancel
-              </Button>
-              <Button loading={createMutation.isPending} onClick={handleSubmitRtv}>
-                Create Return Order
-              </Button>
-            </Group>
-          </Stack>
-        </Flex>
+              Cancel
+            </Button>
+            <Button
+              loading={isParsingRtv}
+              disabled={!rtvBuyerId || !rtvFile}
+              onClick={() => void handleReadRtv()}
+            >
+              Continue
+            </Button>
+          </Group>
+        </Stack>
       </Modal>
+
+      {/* Unified Return Order Modal (Upload RTV Pre-filled & Create Custom Return) */}
+      <UnifiedOrderFormModal
+        opened={unifiedRtvOpen}
+        onClose={() => {
+          if (createMutation.isPending) return;
+          setUnifiedRtvOpen(false);
+          if (unifiedRtvMode === "upload") {
+            resetUploadModal();
+          }
+        }}
+        title={unifiedRtvMode === "upload" ? "Upload RTV" : "Create Custom Return"}
+        submitLabel="Create Return Order"
+        submitLoading={createMutation.isPending}
+        showPoFields
+        poNumberLabel="RTV Number"
+        orderDateLabel="RTV Date"
+        initialValue={unifiedRtvInitialValue}
+        buyers={unifiedBuyers}
+        catalogProducts={unifiedCatalogProducts}
+        getCatalogPrice={getUnifiedCatalogPrice}
+        onBuyerChange={(buyerId) => setUnifiedActiveBuyerId(buyerId)}
+        onSubmit={(val) => {
+          const activeBuyer = val.buyer_id
+            ? activeBuyers.find((b) => b.id === val.buyer_id)
+            : undefined;
+          const isCustom = !activeBuyer;
+          const createMs = fromDateInputValue(val.order_date);
+          const pickupMs = fromDateInputValue(val.delivery_date || val.order_date);
+          const rtvNum = val.po_number.trim() || `RTV-${Date.now()}`;
+
+          createMutation.mutate({
+            rtv_number: rtvNum,
+            create_date: createMs,
+            pickup_date: pickupMs,
+            buyer_details: {
+              buyer_id: activeBuyer?.id,
+              address_id: val.address_id || undefined,
+              buyer_code: activeBuyer?.company_code || "",
+              buyer_name: isCustom
+                ? val.recipient_name.trim()
+                : String(
+                    activeBuyer?.company_details?.company_name || activeBuyer?.buyer_name || ""
+                  ).trim(),
+              chain_name: val.chain_name || (isCustom ? "Direct Consumer" : ""),
+              location_name: val.location_name || "",
+              delivery_address: val.delivery_address.trim(),
+              postal_code: val.postal_code.trim(),
+            },
+            rtv_items: val.items.map((it) => ({
+              sku: it.sku,
+              product_name: it.product_name,
+              uom: "EA",
+              packing: it.packing ?? undefined,
+              qty: it.qty,
+              unit_price: it.unit_price,
+              tax_type: it.tax_type,
+              remark: it.remark || undefined,
+              remarks: it.remarks.length > 0 ? it.remarks : undefined,
+            })),
+            created_by: actionBy,
+          });
+        }}
+      />
 
       {/* Generate GRTN Modal */}
       <Modal

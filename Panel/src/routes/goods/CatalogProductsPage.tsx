@@ -716,7 +716,7 @@ export function CatalogProductsPage() {
   return (
     <PageContainer
       title="Catalog Products"
-      subtitle="Standalone active product catalog (Active, Dormant, Delist, Salable, B2B / B2C)."
+      subtitle="Standalone active product catalog (Active, Dormant, Delist, Salable, Trade / Retail)."
       headerRight={
         <SplitActionButton
           label="Add Product"
@@ -772,11 +772,11 @@ export function CatalogProductsPage() {
               }}
               data={[
                 { value: "all", label: "All Channels" },
-                { value: "b2b", label: "B2B" },
-                { value: "b2c", label: "B2C" },
+                { value: "b2b", label: "Trade" },
+                { value: "b2c", label: "Retail" },
                 { value: "tiktok", label: "TikTok" },
                 { value: "shopee", label: "Shopee" },
-                { value: "both", label: "B2B & B2C" },
+                { value: "both", label: "Trade & Retail" },
               ]}
             />
             <Select
@@ -936,7 +936,7 @@ export function CatalogProductsPage() {
                     <Table.Td>
                       <Group gap={6} wrap="nowrap">
                         {p.sell_b2b !== false && (
-                          <Tooltip label="Sell to B2B" withArrow>
+                          <Tooltip label="Sell to Trade" withArrow>
                             <Box
                               display="inline-flex"
                               style={{ color: "var(--mantine-color-blue-6)" }}
@@ -946,7 +946,7 @@ export function CatalogProductsPage() {
                           </Tooltip>
                         )}
                         {p.sell_b2c === true && (
-                          <Tooltip label="Sell to B2C" withArrow>
+                          <Tooltip label="Sell to Retail" withArrow>
                             <Box
                               display="inline-flex"
                               style={{ color: "var(--mantine-color-teal-6)" }}
@@ -1170,12 +1170,12 @@ export function CatalogProductsPage() {
 
           <SimpleGrid cols={4} spacing="sm">
             <Switch
-              label="Sell to B2B"
+              label="Sell to Trade"
               checked={sellB2b}
               onChange={(e) => setSellB2b(e.currentTarget.checked)}
             />
             <Switch
-              label="Sell to B2C"
+              label="Sell to Retail"
               checked={sellB2c}
               onChange={(e) => setSellB2c(e.currentTarget.checked)}
             />

@@ -5,6 +5,7 @@
   "workspaces": [
     "App",
     "Panel",
+    "Retail",
     "Trade",
     "TiktokTerminal",
     "Worker"
@@ -15,14 +16,16 @@
   "scripts": {
     "dev:app": "npm run dev -w App",
     "dev:panel": "npm run dev -w Panel",
+    "dev:retail": "npm run dev -w Retail",
     "dev:trade": "npm run dev -w Trade",
     "dev:tiktok-terminal": "npm run dev -w TiktokTerminal",
     "dev:worker": "npm run dev -w Worker",
     "build:app": "npm run build -w App",
     "build:panel": "npm run build -w Panel",
+    "build:retail": "npm run build -w Retail",
     "build:trade": "npm run build -w Trade",
     "build:tiktok-terminal": "npm run build -w TiktokTerminal",
-    "build:all": "npm run build:app && npm run build:panel && npm run build:trade && npm run build:tiktok-terminal",
+    "build:all": "npm run build:app && npm run build:panel && npm run build:retail && npm run build:trade && npm run build:tiktok-terminal",
     "deploy:worker": "npm run deploy -w Worker"
   }
 }

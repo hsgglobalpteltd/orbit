@@ -1,5 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { OrderFormModal } from "../../../../shared/components/OrderFormModal";
+import {
+  UnifiedOrderFormModal,
+  type UnifiedBuyerOption,
+  type UnifiedOrderFormValue,
+  type UnifiedProductOption,
+} from "../../../../shared/components/UnifiedOrderFormModal";
 import { PdfModule } from "../../../../shared/components/PdfModule";
+import { TablePaginationFooter } from "../../../../shared/components/DataTable";
+import { ExpandableSearchInput } from "../../../../shared/components/ExpandableSearchInput";
 import { ReturnOrdersPanel } from "./ReturnOrdersPage";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useDebouncedValue } from "@mantine/hooks";
@@ -49,7 +58,9 @@ import {
   counterGdnWithCn,
   createBuyerAddress,
   createBuyerPriceSheet,
+  createOrder,
   deleteOrder,
+  fetchAllBuyerLocations,
   fetchBuyerLocations,
   fetchBuyerPriceSheets,
   fetchBuyers,
@@ -72,6 +83,7 @@ import {
   sendOrderToMillion,
   sendOrdersToMillionBatch,
   updateMillionSyncSettings,
+  updateOrder,
   uploadOrderPoSnapshots,
   type MillionDoQueueMatch,
   type MillionSyncPollRow,
@@ -83,6 +95,7 @@ import { notifyApiError } from "@/lib/notifyApiError";
 import {
   formatDateDMY,
   generateB2BPdfBlobUrl,
+  generateOriginalPoPdfBlobUrl,
   syncOrderDoSnapshot,
   type B2BDocType,
   renderPdfFilePagesToDataUrls,
@@ -90,13 +103,14 @@ import {
 import { getStoredUser } from "@/lib/session";
 
 type TabFilter = "Pending" | "In Progress" | "Complete" | "Issue" | "All" | "Deleted";
-
+type ViewerDocType = B2BDocType | "ORIGINAL_PO";
 const BASE_STATUS_TABS: TabFilter[] = ["Pending", "In Progress", "Complete", "Issue", "All"];
 const TABLE_HEADER_HEIGHT = 38;
 const TABLE_ROW_HEIGHT = 48;
 
-const DOC_MODAL_TITLES: Record<B2BDocType, string> = {
+const DOC_MODAL_TITLES: Record<ViewerDocType, string> = {
   PO: "Purchase Order",
+  ORIGINAL_PO: "Original PO",
   DO: "Delivery Order",
   GDN: "Goods Delivery Note",
   INV: "Tax Invoice",
@@ -140,7 +154,7 @@ function createEmptyLine(): OrderLineItem {
   return { sku: "", product_name: "", uom: "EA", unit_price: 0, qty: 1, remark: "" };
 }
 
-export function B2BOrdersPage() {
+export function TradeOrdersPage() {
   const queryClient = useQueryClient();
   const currentUser = getStoredUser();
   const actorName = currentUser?.name || currentUser?.email || "Operator";
@@ -163,8 +177,9 @@ export function B2BOrdersPage() {
   // PDF Viewer state
   const [viewer, setViewer] = useState<{
     order: OrderRecord;
-    docType: B2BDocType;
+    docType: ViewerDocType;
     blobUrl: string | null;
+    loading?: boolean;
   } | null>(null);
 
   // Logs Modal state
@@ -268,13 +283,53 @@ export function B2BOrdersPage() {
   } | null>(null);
   const [registeringLineKey, setRegisteringLineKey] = useState<string | null>(null);
 
+  // Unified PO Modal state (Custom Order, Edit PO, and Upload PO pre-filled)
+  const [unifiedPoOpen, setUnifiedPoOpen] = useState(false);
+  const [unifiedPoMode, setUnifiedPoMode] = useState<"custom" | "edit" | "upload">("custom");
+  const [unifiedActiveBuyerId, setUnifiedActiveBuyerId] = useState<string>("");
+  const [unifiedPoInitialValue, setUnifiedPoInitialValue] = useState<
+    Partial<UnifiedOrderFormValue> | undefined
+  >(undefined);
+
+  // Create / Edit Custom Order (Active Buyer or Cash Sales / Direct Consumer)
+  const [customOrderOpen, setCustomOrderOpen] = useState(false);
+  const [editingOrderDocNumber, setEditingOrderDocNumber] = useState<string | null>(null);
+  const [customMode, setCustomMode] = useState<"active_buyer" | "cash_sales">("active_buyer");
+  const [customBuyerId, setCustomBuyerId] = useState<string | null>(null);
+  const [customLocId, setCustomLocId] = useState<string | null>(null);
+  const [customCustomerName, setCustomCustomerName] = useState("");
+  const [customAddress, setCustomAddress] = useState("");
+  const [customPostal, setCustomPostal] = useState("");
+  const [customContact, setCustomContact] = useState("");
+  const [customTermsDays, setCustomTermsDays] = useState<number>(30);
+  const [customDeliveryDate, setCustomDeliveryDate] = useState(() => {
+    const d = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000);
+    return d.toISOString().slice(0, 10);
+  });
+  const [customRemark, setCustomRemark] = useState("");
+  const [customSelectedSku, setCustomSelectedSku] = useState<string | null>(null);
+  const [customItems, setCustomItems] = useState<
+    Array<{
+      sku: string;
+      product_name: string;
+      uom: string;
+      packing: number;
+      qty: number;
+      unit_price: number;
+      tax_type: "SR9" | "ZR";
+    }>
+  >([]);
+
   const buyersQuery = useQuery({
     queryKey: ["buyers"],
     queryFn: fetchBuyers,
   });
 
   const buyers = buyersQuery.data?.buyers || [];
-  const buyerOptions = buyers.map((b) => ({
+  const activeBuyers = buyers.filter(
+    (b) => String(b.status || "").trim().toLowerCase() === "active"
+  );
+  const buyerOptions = activeBuyers.map((b) => ({
     value: b.id,
     label: b.company_code ? `${b.buyer_name} (${b.company_code})` : b.buyer_name,
   }));
@@ -362,6 +417,92 @@ export function B2BOrdersPage() {
     }
   }, [doModalOrder, doLocationsQuery.data]);
 
+  const customBuyerLocationsQuery = useQuery({
+    queryKey: ["buyer-locations-custom-order", customBuyerId],
+    queryFn: () => fetchBuyerLocations(customBuyerId!),
+    enabled: customOrderOpen && customMode === "active_buyer" && Boolean(customBuyerId),
+  });
+
+  const createCustomOrderMutation = useMutation({
+    mutationFn: () => {
+      const isCash = customMode === "cash_sales";
+      const activeBuyer = !isCash
+        ? buyers.find((b) => b.id === customBuyerId)
+        : undefined;
+      const locObj =
+        !isCash && customLocId
+          ? (customBuyerLocationsQuery.data?.addresses || []).find((a) => a.id === customLocId)
+          : undefined;
+      const chainObj =
+        locObj?.chain_id
+          ? (customBuyerLocationsQuery.data?.chains || []).find((c) => c.id === locObj.chain_id)
+          : undefined;
+
+      const deliveryMs = customDeliveryDate
+        ? new Date(`${customDeliveryDate}T12:00:00+08:00`).getTime()
+        : Date.now() + 4 * 24 * 60 * 60 * 1000;
+
+      const customerName = isCash
+        ? customCustomerName.trim()
+        : String(activeBuyer?.company_details?.company_name || activeBuyer?.buyer_name || "").trim();
+
+      const buyer_details = {
+        buyer_id: activeBuyer?.id,
+        buyer_name: customerName,
+        channel: isCash ? "Direct Consumer" : activeBuyer?.channel || "B2B",
+        chain_name: chainObj?.chain_name || (isCash ? "Direct Consumer" : ""),
+        location_name: locObj?.location_name || (isCash ? "Cash Sales" : ""),
+        delivery_address: customAddress.trim() || locObj?.address || "",
+        postal_code: customPostal.trim() || locObj?.postal_code || "",
+        billing_address: isCash ? customAddress.trim() : "",
+        payment_terms_days: isCash ? 0 : customTermsDays,
+        contact_phone: customContact.trim() || undefined,
+        remark: customRemark.trim() || undefined,
+      } as OrderRecord["buyer_details"];
+
+      const po_items = customItems.map((it) => ({
+        sku: it.sku,
+        product_name: it.product_name,
+        uom: it.uom,
+        packing: it.packing,
+        qty: it.qty,
+        unit_price: it.unit_price,
+        tax_type: it.tax_type,
+      }));
+
+      if (editingOrderDocNumber) {
+        return updateOrder(editingOrderDocNumber, {
+          delivery_date: deliveryMs,
+          buyer_details,
+          po_items,
+          action_by: currentUser?.name || currentUser?.email || "Operator",
+        });
+      }
+
+      return createOrder({
+        channel: "B2B",
+        source: "direct",
+        delivery_date: deliveryMs,
+        buyer_details,
+        po_items,
+        created_by: currentUser?.name || currentUser?.email || "Operator",
+      });
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["orders"] });
+      setCustomOrderOpen(false);
+      notifications.show({
+        color: "green",
+        title: editingOrderDocNumber ? "Purchase Order Updated" : "Custom Order Created",
+        message: editingOrderDocNumber
+          ? `Updated PO ${res.order.po_number} (${res.order.doc_number}).`
+          : `Created PO ${res.order.po_number} (${res.order.doc_number}).`,
+      });
+    },
+    onError: (err) =>
+      notifyApiError(err, editingOrderDocNumber ? "Failed to update PO" : "Failed to create custom order"),
+  });
+
   const catalogProductsQuery = useQuery({
     queryKey: ["buyer-listing-catalog"],
     queryFn: fetchCatalogProducts,
@@ -372,6 +513,528 @@ export function B2BOrdersPage() {
     queryFn: fetchBuyerPriceSheets,
     staleTime: 30 * 60_000,
   });
+
+  const allBuyerLocationsQuery = useQuery({
+    queryKey: ["buyer-locations", "all-unified-b2b"],
+    queryFn: () => fetchAllBuyerLocations(),
+    enabled: unifiedPoOpen || uploadModalOpen || Boolean(doModalOrder) || Boolean(invModalOrder),
+    staleTime: 5 * 60_000,
+  });
+
+  const unifiedBuyers = useMemo<UnifiedBuyerOption[]>(() => {
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+    return buyers
+      .filter((b) => String(b.status || "").trim().toLowerCase() === "active")
+      .map((b) => ({
+        id: b.id,
+        buyer_name: b.buyer_name,
+        payment_terms_days: Number(b.payment_terms_days || 0),
+        chains: allChains
+          .filter((c) => c.buyer_id === b.id)
+          .map((c) => ({ id: c.id, chain_name: c.chain_name })),
+        addresses: allAddresses
+          .filter((a) => a.buyer_id === b.id)
+          .map((a) => ({
+            id: a.id,
+            address_type: a.address_type,
+            chain_id: a.chain_id,
+            location_name: a.location_name,
+            full_address: a.address,
+            postal_code: a.postal_code,
+            is_default: b.default_billing_address_id === a.id,
+          })),
+      }));
+  }, [buyers, allBuyerLocationsQuery.data]);
+
+  const unifiedBuyerSheetId = useMemo(() => {
+    if (!unifiedActiveBuyerId) return null;
+    const sheets = buyerSheetsQuery.data?.sheets || [];
+    return (
+      sheets.find(
+        (s) =>
+          s.buyer_id === unifiedActiveBuyerId ||
+          (Array.isArray(s.buyer_ids) && s.buyer_ids.includes(unifiedActiveBuyerId))
+      )?.id || null
+    );
+  }, [unifiedActiveBuyerId, buyerSheetsQuery.data]);
+
+  const unifiedBuyerPriceItemsQuery = useQuery({
+    queryKey: ["buyer-listing-items", "unified-b2b", unifiedBuyerSheetId],
+    queryFn: () =>
+      fetchPagedBuyerListingItems({
+        sheetId: unifiedBuyerSheetId!,
+        status: "Active",
+        page: 1,
+        limit: 500,
+      }),
+    enabled: Boolean(
+      (unifiedPoOpen || Boolean(doModalOrder) || Boolean(invModalOrder)) && unifiedBuyerSheetId
+    ),
+    staleTime: 5 * 60_000,
+  });
+
+  const unifiedCatalogProducts = useMemo<UnifiedProductOption[]>(() => {
+    const list = catalogProductsQuery.data?.products || [];
+    const mapCatalog = (p: (typeof list)[number]): UnifiedProductOption => {
+      const m = String(p.pack_size || "").match(/(\d+)/);
+      const packNum = m ? Math.max(1, Number(m[1])) : 1;
+      return {
+        sku: p.sku,
+        product_name: p.product_name,
+        packing: packNum,
+        uom: p.uom || "EA",
+      };
+    };
+
+    if (!unifiedActiveBuyerId) {
+      return list.map(mapCatalog);
+    }
+
+    if (!unifiedBuyerSheetId) {
+      return [];
+    }
+
+    const listingItems = unifiedBuyerPriceItemsQuery.data?.items || [];
+    const catalogBySku = new Map<string, (typeof list)[number]>();
+    for (const p of list) {
+      const k = String(p.sku || "").trim().toUpperCase();
+      if (k) catalogBySku.set(k, p);
+    }
+
+    const seen = new Set<string>();
+    const filtered: UnifiedProductOption[] = [];
+    for (const item of listingItems) {
+      const sku = String(item.product_sku || "").trim();
+      const k = sku.toUpperCase();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      const cat = catalogBySku.get(k);
+      const packRaw = item.pack_size ?? cat?.pack_size ?? "";
+      const m = String(packRaw).match(/(\d+)/);
+      const packNum = m ? Math.max(1, Number(m[1])) : 1;
+      filtered.push({
+        sku: cat?.sku || sku,
+        product_name: cat?.product_name || item.product_name || sku,
+        packing: packNum,
+        uom: cat?.uom || "EA",
+      });
+    }
+    return filtered;
+  }, [catalogProductsQuery.data, unifiedActiveBuyerId, unifiedBuyerSheetId, unifiedBuyerPriceItemsQuery.data]);
+
+  const getUnifiedCatalogPrice = useMemo(() => {
+    const priceMap = new Map<string, number>();
+    for (const it of unifiedBuyerPriceItemsQuery.data?.items || []) {
+      const k = String(it.product_sku || "").trim().toUpperCase();
+      if (k && it.buyer_price !== null && it.buyer_price !== undefined) {
+        priceMap.set(k, Number(it.buyer_price));
+      }
+    }
+    return (_buyerId: string, sku: string): number | undefined => {
+      const k = String(sku || "").trim().toUpperCase();
+      return priceMap.has(k) ? priceMap.get(k) : undefined;
+    };
+  }, [unifiedBuyerPriceItemsQuery.data]);
+
+  const buildDraftInitialValue = (
+    draft: DraftPoState,
+    buyerId: string
+  ): Partial<UnifiedOrderFormValue> => {
+    const buyer = buyers.find((b) => b.id === buyerId);
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+    const buyerChains = allChains.filter((c) => c.buyer_id === buyerId);
+    const buyerAddrs = allAddresses.filter((a) => a.buyer_id === buyerId);
+    const matchedChain = draft.matched_chain_name
+      ? buyerChains.find(
+          (c) =>
+            c.chain_name.trim().toLowerCase() ===
+            draft.matched_chain_name!.trim().toLowerCase()
+        )
+      : buyerChains.length === 1
+        ? buyerChains[0]
+        : undefined;
+    const billingAddr =
+      buyerAddrs.find(
+        (a) =>
+          String(a.address_type || "").toLowerCase() === "billing" &&
+          buyer?.default_billing_address_id === a.id
+      ) ||
+      buyerAddrs.find((a) => String(a.address_type || "").toLowerCase() === "billing");
+    const termsDays = Number(buyer?.payment_terms_days || 0);
+    const termsLabel = termsDays > 0 ? `${termsDays} Days` : "Cash Sales";
+    const accountKey = buyer
+      ? matchedChain
+        ? `buyer:${buyer.id}:chain:${matchedChain.id}`
+        : `buyer:${buyer.id}`
+      : "__CUSTOM__";
+
+    return {
+      po_number: draft.purchase_order_number || "",
+      order_date: new Date().toISOString().slice(0, 10),
+      account_key: accountKey,
+      buyer_id: buyer?.id || "",
+      chain_id: matchedChain?.id || "",
+      chain_name: matchedChain?.chain_name || draft.matched_chain_name || "",
+      recipient_name: matchedChain?.chain_name || buyer?.buyer_name || draft.po_buyer_name || "",
+      contact_name: "",
+      contact_phone: "",
+      address_id: draft.matched_address_id || "",
+      location_name: draft.location_name || draft.delivery_to || "",
+      delivery_address: draft.delivery_address || "",
+      postal_code: draft.postal_code || "",
+      delivery_date: draft.delivery_date || new Date(Date.now() + 4 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      chargeable: "C",
+      particulars: buyer?.buyer_name || "",
+      bill_to: buyer?.buyer_name || "",
+      billing_address: billingAddr?.address || "",
+      payment_terms: termsLabel,
+      items: (draft.items || []).map((it) => {
+        const sku = String(it.sku || "").trim();
+        const rawPack = Number(it.packing || 1);
+        const rawTax = String((it as { tax_type?: string }).tax_type || "SR9");
+        return {
+          sku,
+          sku_mode: sku ? "catalog" : "custom",
+          product_name: String(it.product_name || ""),
+          qty: Math.max(1, Math.floor(Number(it.qty || 1))),
+          packing: sku ? Math.max(1, Math.floor(rawPack || 1)) : null,
+          unit_price: Number(it.unit_price || 0),
+          tax_type: rawTax === "ZR" ? "ZR" : rawTax === "SR9i" ? "SR9i" : "SR9",
+          remarks: [],
+          remark: "",
+        };
+      }),
+    };
+  };
+
+  const saveUnifiedPoMutation = useMutation({
+    mutationFn: async (val: UnifiedOrderFormValue) => {
+      const activeBuyer = val.buyer_id ? buyers.find((b) => b.id === val.buyer_id) : undefined;
+      const isCustom = !activeBuyer;
+      const deliveryMs = val.delivery_date
+        ? new Date(`${val.delivery_date}T12:00:00+08:00`).getTime()
+        : Date.now() + 4 * 24 * 60 * 60 * 1000;
+      const createMs = val.order_date
+        ? new Date(`${val.order_date}T12:00:00+08:00`).getTime()
+        : Date.now();
+      const parsedTerms = (() => {
+        if (val.chargeable === "NC") return 0;
+        const m = String(val.payment_terms || "").match(/(\d+)/);
+        return m ? Number(m[1]) : 0;
+      })();
+
+      const buyer_details = {
+        buyer_id: activeBuyer?.id,
+        buyer_name: isCustom
+          ? val.recipient_name.trim()
+          : String(activeBuyer?.company_details?.company_name || activeBuyer?.buyer_name || "").trim(),
+        channel: isCustom ? "Direct Consumer" : activeBuyer?.channel || "B2B",
+        chain_name: val.chain_name || (isCustom ? "Direct Consumer" : ""),
+        location_name: val.location_name || (isCustom ? "Cash Sales" : ""),
+        delivery_address: val.delivery_address.trim(),
+        postal_code: val.postal_code.trim(),
+        billing_address: val.chargeable === "C" ? val.billing_address.trim() : "",
+        payment_terms_days: parsedTerms,
+        contact_name: val.contact_name.trim() || undefined,
+        contact_phone: val.contact_phone.trim() || undefined,
+        chargeable: val.chargeable,
+        particulars: val.chargeable === "C" ? val.particulars.trim() : "",
+        bill_to: val.chargeable === "C" ? val.bill_to.trim() : "",
+      } as OrderRecord["buyer_details"];
+
+      const po_items: OrderLineItem[] = val.items.map((it) => ({
+        sku: it.sku,
+        product_name: it.product_name,
+        uom: "EA",
+        packing: it.packing ?? undefined,
+        qty: it.qty,
+        unit_price: it.unit_price,
+        tax_type: it.tax_type,
+        remark: it.remark || undefined,
+        remarks: it.remarks.length > 0 ? it.remarks : undefined,
+      }));
+
+      if (unifiedPoMode === "edit" && editingOrderDocNumber) {
+        const res = await updateOrder(editingOrderDocNumber, {
+          delivery_date: deliveryMs,
+          buyer_details,
+          po_items,
+          action_by: currentUser?.name || currentUser?.email || "Operator",
+        });
+        return { kind: "edit" as const, order: res.order };
+      }
+
+      if (unifiedPoMode === "upload") {
+        const poNum = val.po_number.trim() || `PO-${Date.now()}`;
+        const res = await batchCreatePoOrders({
+          orders: [
+            {
+              po_number: poNum,
+              delivery_date: deliveryMs,
+              buyer_details,
+              po_items,
+            },
+          ],
+          created_by: currentUser?.name || currentUser?.email || "Operator",
+        });
+        const created = res.orders?.[0];
+        if (!created) {
+          throw new Error(res.errors?.[0]?.error || "Failed to register uploaded PO.");
+        }
+        const activeDraftObj = draftPos[activeDraftIdx];
+        if (activeDraftObj && uploadFile) {
+          void uploadPoSnapshotsForCreatedOrders(
+            [created],
+            [{ ...activeDraftObj, purchase_order_number: poNum }],
+            uploadFile
+          );
+        }
+        return { kind: "upload" as const, order: created };
+      }
+
+      const res = await createOrder({
+        channel: "B2B",
+        source: "direct",
+        po_number: val.po_number.trim() || undefined,
+        create_date: createMs,
+        delivery_date: deliveryMs,
+        buyer_details,
+        po_items,
+        created_by: currentUser?.name || currentUser?.email || "Operator",
+      });
+      return { kind: "custom" as const, order: res.order };
+    },
+    onMutate: async (val) => {
+      await queryClient.cancelQueries({ queryKey: ["orders", "B2B"] });
+      const prevQueries = queryClient.getQueriesData<{ orders: OrderRecord[]; total: number }>({
+        queryKey: ["orders", "B2B"],
+      });
+      const now = Date.now();
+      const activeBuyer = val.buyer_id ? buyers.find((b) => b.id === val.buyer_id) : undefined;
+      const isCustom = !activeBuyer;
+      const deliveryMs = val.delivery_date
+        ? new Date(`${val.delivery_date}T12:00:00+08:00`).getTime()
+        : now + 4 * 24 * 60 * 60 * 1000;
+      const createMs = val.order_date
+        ? new Date(`${val.order_date}T12:00:00+08:00`).getTime()
+        : now;
+      const optimisticPo = val.po_number.trim() || `PO-${now}`;
+      const optimisticItems: OrderLineItem[] = val.items.map((it) => ({
+        sku: it.sku,
+        product_name: it.product_name,
+        uom: "EA",
+        packing: it.packing ?? undefined,
+        qty: it.qty,
+        unit_price: it.unit_price,
+        tax_type: it.tax_type,
+        remark: it.remark || undefined,
+      }));
+      const optimisticOrder: OrderRecord = {
+        doc_number:
+          unifiedPoMode === "edit" && editingOrderDocNumber
+            ? editingOrderDocNumber
+            : `TEMP-${now}`,
+        po_number: optimisticPo,
+        channel: "B2B",
+        source: unifiedPoMode === "upload" ? "upload_po" : "direct",
+        status: "Pending",
+        create_date: createMs,
+        delivery_date: deliveryMs,
+        updated_at: now,
+        buyer_details: {
+          buyer_id: activeBuyer?.id,
+          buyer_name: isCustom
+            ? val.recipient_name.trim()
+            : String(activeBuyer?.company_details?.company_name || activeBuyer?.buyer_name || "").trim(),
+          channel: isCustom ? "Direct Consumer" : activeBuyer?.channel || "B2B",
+          chain_name: val.chain_name || (isCustom ? "Direct Consumer" : ""),
+          location_name: val.location_name || (isCustom ? "Cash Sales" : ""),
+          delivery_address: val.delivery_address.trim(),
+          postal_code: val.postal_code.trim(),
+        } as OrderRecord["buyer_details"],
+        order_items: { po_items: optimisticItems, do_items: [], gdn_items: [] },
+        ref_document: {},
+        final_invoice: {},
+        logs: [],
+        created_by: currentUser?.name || currentUser?.email || "Operator",
+      };
+
+      queryClient.setQueriesData<{ orders: OrderRecord[]; total: number }>(
+        { queryKey: ["orders", "B2B"] },
+        (old) => {
+          if (!old || !Array.isArray(old.orders)) return old;
+          if (unifiedPoMode === "edit" && editingOrderDocNumber) {
+            return {
+              ...old,
+              orders: old.orders.map((o) =>
+                o.doc_number === editingOrderDocNumber
+                  ? { ...o, ...optimisticOrder, doc_number: o.doc_number }
+                  : o
+              ),
+            };
+          }
+          return {
+            ...old,
+            orders: [optimisticOrder, ...old.orders],
+            total: (old.total || 0) + 1,
+          };
+        }
+      );
+
+      if (unifiedPoMode !== "upload") {
+        setUnifiedPoOpen(false);
+      }
+      return { prevQueries, tempDoc: optimisticOrder.doc_number };
+    },
+    onSuccess: (res, _val, ctx) => {
+      queryClient.setQueriesData<{ orders: OrderRecord[]; total: number }>(
+        { queryKey: ["orders", "B2B"] },
+        (old) => {
+          if (!old || !Array.isArray(old.orders)) return old;
+          return {
+            ...old,
+            orders: old.orders.map((o) =>
+              o.doc_number === (ctx?.tempDoc || res.order.doc_number) ? res.order : o
+            ),
+          };
+        }
+      );
+      queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
+      if (res.kind === "upload") {
+        const remaining = draftPos.filter((_, i) => i !== activeDraftIdx);
+        if (remaining.length > 0 && selectedBuyerId) {
+          const nextIdx = Math.min(activeDraftIdx, remaining.length - 1);
+          setDraftPos(remaining);
+          setActiveDraftIdx(nextIdx);
+          setUnifiedPoInitialValue(buildDraftInitialValue(remaining[nextIdx], selectedBuyerId));
+          notifications.show({
+            color: "green",
+            title: "PO Registered",
+            message: `Registered ${res.order.po_number}. Loaded next PO (${remaining.length} remaining).`,
+          });
+          return;
+        }
+        setUnifiedPoOpen(false);
+        resetUploadModal();
+        notifications.show({
+          color: "green",
+          title: "PO Registered",
+          message: `Registered ${res.order.po_number} (${res.order.doc_number}).`,
+        });
+        return;
+      }
+
+      setUnifiedPoOpen(false);
+      setEditingOrderDocNumber(null);
+      notifications.show({
+        color: "green",
+        title: res.kind === "edit" ? "Purchase Order Updated" : "Custom Order Created",
+        message: `${res.kind === "edit" ? "Updated" : "Created"} PO ${res.order.po_number} (${res.order.doc_number}).`,
+      });
+    },
+    onError: (err, _val, ctx) => {
+      if (ctx?.prevQueries) {
+        ctx.prevQueries.forEach(([key, data]) => queryClient.setQueryData(key, data));
+      }
+      notifyApiError(err, "Failed to save Purchase Order");
+    },
+  });
+
+  const openCustomOrderModal = () => {
+    setEditingOrderDocNumber(null);
+    setUnifiedPoMode("custom");
+    setUnifiedActiveBuyerId("");
+    setUnifiedPoInitialValue({
+      po_number: "",
+      order_date: new Date().toISOString().slice(0, 10),
+      delivery_date: new Date(Date.now() + 4 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      account_key: "__CUSTOM__",
+      chargeable: "C",
+      payment_terms: "Cash Sales",
+      items: [],
+    });
+    setUnifiedPoOpen(true);
+  };
+
+  const openEditOrderModal = (order: OrderRecord) => {
+    const bd = (order.buyer_details || {}) as Record<string, unknown>;
+    const isCash = String(bd.channel || "").trim() === "Direct Consumer";
+    const matchedBuyer = !isCash
+      ? buyers.find(
+          (b) =>
+            b.id === bd.buyer_id ||
+            b.buyer_name.trim().toLowerCase() === String(bd.buyer_name || "").trim().toLowerCase()
+        )
+      : undefined;
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const matchedChain =
+      matchedBuyer && bd.chain_name
+        ? allChains.find(
+            (c) =>
+              c.buyer_id === matchedBuyer.id &&
+              c.chain_name.trim().toLowerCase() === String(bd.chain_name || "").trim().toLowerCase()
+          )
+        : undefined;
+    const accountKey = matchedBuyer
+      ? matchedChain
+        ? `buyer:${matchedBuyer.id}:chain:${matchedChain.id}`
+        : `buyer:${matchedBuyer.id}`
+      : "__CUSTOM__";
+    const termsDays = Number(bd.payment_terms_days ?? (isCash ? 0 : matchedBuyer?.payment_terms_days ?? 30));
+
+    setEditingOrderDocNumber(order.doc_number);
+    setUnifiedPoMode("edit");
+    setUnifiedActiveBuyerId(matchedBuyer?.id || "");
+    setUnifiedPoInitialValue({
+      po_number: order.po_number || "",
+      order_date: order.create_date
+        ? new Date(order.create_date).toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10),
+      account_key: accountKey,
+      buyer_id: matchedBuyer?.id || "",
+      chain_id: matchedChain?.id || "",
+      chain_name: matchedChain?.chain_name || String(bd.chain_name || ""),
+      recipient_name: matchedChain?.chain_name || String(bd.buyer_name || ""),
+      contact_name: String(bd.contact_name || ""),
+      contact_phone: String(bd.contact_phone || ""),
+      location_name: String(bd.location_name || ""),
+      delivery_address: String(bd.delivery_address || ""),
+      postal_code: String(bd.postal_code || ""),
+      delivery_date: order.delivery_date
+        ? new Date(order.delivery_date).toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10),
+      chargeable: bd.chargeable === "NC" && !matchedBuyer ? "NC" : "C",
+      particulars: String(bd.particulars || matchedBuyer?.buyer_name || bd.buyer_name || ""),
+      bill_to: String(bd.bill_to || matchedBuyer?.buyer_name || bd.buyer_name || ""),
+      billing_address: String(bd.billing_address || ""),
+      payment_terms: termsDays > 0 ? `${termsDays} Days` : "Cash Sales",
+      items: (order.order_items?.po_items || []).map((it) => {
+        const sku = String(it.sku || "").trim();
+        const remarksArr = Array.isArray(it.remarks)
+          ? it.remarks.map((r) => String(r || "").trim()).filter(Boolean).slice(0, 5)
+          : String(it.remark || "")
+              .split("\n")
+              .map((r) => r.trim())
+              .filter(Boolean)
+              .slice(0, 5);
+        return {
+          sku,
+          sku_mode: sku ? "catalog" : "custom",
+          product_name: it.product_name || "",
+          qty: Number(it.qty || 1) || 1,
+          packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
+          unit_price: Number(it.unit_price || 0) || 0,
+          tax_type: it.tax_type === "ZR" ? "ZR" : it.tax_type === "SR9i" ? "SR9i" : "SR9",
+          remarks: remarksArr,
+          remark: remarksArr.join("\n"),
+        };
+      }),
+    });
+    setUnifiedPoOpen(true);
+  };
+
   const doBuyerSheetId = useMemo(() => {
     if (!doBuyerIdForLocations) return null;
     const sheets = buyerSheetsQuery.data?.sheets || [];
@@ -1432,25 +2095,34 @@ export function B2BOrdersPage() {
           title: "No POs Detected",
           message: "Could not detect any purchase orders in the uploaded PDF.",
         });
-      } else if (mapped.some((p) => p.buyer_mismatch)) {
-        const firstMismatch = mapped.find((p) => p.buyer_mismatch);
-        notifications.show({
-          color: "red",
-          title: "Wrong Buyer Detected",
-          message: `PO appears to belong to "${firstMismatch?.detected_buyer_name || firstMismatch?.po_buyer_name}", not "${buyerObj?.buyer_name || "selected buyer"}".`,
-        });
-      } else if (res.has_listing_sheet === false) {
-        notifications.show({
-          color: "yellow",
-          title: "No Listing Sheet",
-          message: `"${buyerObj?.buyer_name || "Selected buyer"}" has no listing sheet yet.`,
-        });
       } else {
-        notifications.show({
-          color: "green",
-          title: "PO Read Complete",
-          message: `Extracted ${mapped.length} PO${mapped.length === 1 ? "" : "s"} from PDF.`,
-        });
+        if (mapped.some((p) => p.buyer_mismatch)) {
+          const firstMismatch = mapped.find((p) => p.buyer_mismatch);
+          notifications.show({
+            color: "red",
+            title: "Wrong Buyer Detected",
+            message: `PO appears to belong to "${firstMismatch?.detected_buyer_name || firstMismatch?.po_buyer_name}", not "${buyerObj?.buyer_name || "selected buyer"}".`,
+          });
+        } else if (res.has_listing_sheet === false) {
+          notifications.show({
+            color: "yellow",
+            title: "No Listing Sheet",
+            message: `"${buyerObj?.buyer_name || "Selected buyer"}" has no listing sheet yet.`,
+          });
+        } else {
+          notifications.show({
+            color: "green",
+            title: "PO Read Complete",
+            message: `Extracted ${mapped.length} PO${mapped.length === 1 ? "" : "s"} from PDF.`,
+          });
+        }
+        // Close the small Upload PO modal and load directly into UnifiedOrderFormModal
+        setUploadModalOpen(false);
+        setUnifiedPoMode("upload");
+        setEditingOrderDocNumber(null);
+        setUnifiedActiveBuyerId(bId);
+        setUnifiedPoInitialValue(buildDraftInitialValue(mapped[0], bId));
+        setUnifiedPoOpen(true);
       }
     } catch (err) {
       notifications.show({
@@ -1696,120 +2368,27 @@ export function B2BOrdersPage() {
     };
   }, [viewer]);
 
-  const enrichOrderForPdf = async (order: OrderRecord): Promise<OrderRecord> => {
-    let enrichedOrder = order;
-    const matchedBuyer = buyers.find(
-      (b) =>
-        b.id === order.buyer_details?.buyer_id ||
-        b.buyer_name.trim().toLowerCase() ===
-          (order.buyer_details?.buyer_name || "").trim().toLowerCase()
-    );
-    const buyerIdForLookup =
-      order.buyer_details?.buyer_id || matchedBuyer?.id;
-
-    if (matchedBuyer) {
-      enrichedOrder = {
-        ...enrichedOrder,
-        buyer_details: {
-          ...enrichedOrder.buyer_details,
-          payment_terms_days: Number(matchedBuyer.payment_terms_days ?? 30),
-        },
-      };
-    }
-
-    if (!order.buyer_details?.chain_name && buyerIdForLookup) {
-      try {
-        const locRes = await fetchBuyerLocations(buyerIdForLookup);
-        const normPostal = (v: unknown) => String(v || "").replace(/\D/g, "");
-        const normText = (v: unknown) =>
-          String(v || "")
-            .toLowerCase()
-            .replace(/[^a-z0-9]/g, "");
-        const targetPostal = normPostal(order.buyer_details?.postal_code);
-        const targetLoc = normText(order.buyer_details?.location_name);
-        const matchedAddr =
-          (targetPostal.length >= 5
-            ? (locRes.addresses || []).find((a) => normPostal(a.postal_code) === targetPostal)
-            : undefined) ||
-          (targetLoc.length >= 3
-            ? (locRes.addresses || []).find((a) => {
-                const n = normText(a.location_name);
-                return n && (n.includes(targetLoc) || targetLoc.includes(n));
-              })
-            : undefined);
-        if (matchedAddr?.chain_id) {
-          const matchedChain = (locRes.chains || []).find((c) => c.id === matchedAddr.chain_id);
-          if (matchedChain?.chain_name) {
-            enrichedOrder = {
-              ...enrichedOrder,
-              buyer_details: {
-                ...enrichedOrder.buyer_details,
-                chain_name: matchedChain.chain_name,
-              },
-            };
-          }
-        }
-      } catch {
-        // Keep existing buyer_name fallback if location lookup fails
-      }
-    }
-
-    // Enrich packing strictly from Buyer Listing for items that have a SKU
-    const doItems = enrichedOrder.order_items?.do_items || [];
-    const poItems = enrichedOrder.order_items?.po_items || [];
-    const needsSkuPack =
-      doItems.some((it) => Boolean(it.sku?.trim()) && (!it.packing || it.packing <= 1)) ||
-      poItems.some((it) => Boolean(it.sku?.trim()) && (!it.packing || it.packing <= 1));
-    if (needsSkuPack && buyerIdForLookup) {
-      try {
-        const sheetsRes = await fetchBuyerPriceSheets();
-        const buyerSheets = (sheetsRes.sheets || []).filter(
-          (sh) => sh.buyer_id === buyerIdForLookup
-        );
-        const packMap = new Map<string, number>();
-        for (const sh of buyerSheets) {
-          const listRes = await fetchPagedBuyerListingItems({
-            sheetId: sh.id,
-            page: 1,
-            limit: 1000,
-          });
-          for (const item of listRes.items || []) {
-            const m = String(item.pack_size ?? "").match(/(\d+(?:\.\d+)?)/);
-            const pack = m ? Number(m[1]) : 0;
-            if (!Number.isFinite(pack) || pack <= 0) continue;
-            const pSku = String(item.product_sku || "").trim().toUpperCase();
-            if (pSku && !packMap.has(pSku)) packMap.set(pSku, pack);
-            const bSku = String(item.buyer_sku || "").trim().toUpperCase();
-            if (bSku && !packMap.has(bSku)) packMap.set(bSku, pack);
-          }
-        }
-        const applyListingPack = (list: OrderLineItem[]) =>
-          list.map((it) => {
-            const skuKey = String(it.sku || "").trim().toUpperCase();
-            if (!skuKey) return { ...it, packing: Number(it.packing || 0) };
-            const resolved = packMap.get(skuKey);
-            return resolved ? { ...it, packing: resolved } : it;
-          });
-        enrichedOrder = {
-          ...enrichedOrder,
-          order_items: {
-            ...enrichedOrder.order_items,
-            do_items: applyListingPack(doItems),
-            po_items: applyListingPack(poItems),
-          },
-        };
-      } catch {
-        // Keep existing packing if buyer listing lookup fails
-      }
-    }
-
-    return enrichedOrder;
-  };
-
-  const openDocument = async (order: OrderRecord, docType: B2BDocType) => {
+  const openDocument = async (order: OrderRecord, docType: ViewerDocType) => {
     try {
       if (viewer?.blobUrl) {
         URL.revokeObjectURL(viewer.blobUrl);
+      }
+      if (docType === "ORIGINAL_PO") {
+        if (order.ref_document?.po_file_url) {
+          setViewer({ order, docType, blobUrl: order.ref_document.po_file_url, loading: false });
+          return;
+        }
+        const snapUrls = Array.isArray(order.ref_document?.po_snapshot_urls)
+          ? order.ref_document.po_snapshot_urls
+          : [];
+        if (snapUrls.length === 0) {
+          setViewer({ order, docType, blobUrl: null, loading: false });
+          return;
+        }
+        setViewer({ order, docType, blobUrl: null, loading: true });
+        const origUrl = await generateOriginalPoPdfBlobUrl(snapUrls);
+        setViewer({ order, docType, blobUrl: origUrl, loading: false });
+        return;
       }
       const isAvailable =
         docType === "PO" ||
@@ -1817,13 +2396,14 @@ export function B2BOrdersPage() {
         (docType === "GDN" && Boolean(order.ref_document?.gdn_number)) ||
         (docType === "INV" && Boolean(order.ref_document?.inv_number));
       if (!isAvailable) {
-        setViewer({ order, docType, blobUrl: null });
+        setViewer({ order, docType, blobUrl: null, loading: false });
         return;
       }
-      const enrichedOrder = await enrichOrderForPdf(order);
-      const blobUrl = await generateB2BPdfBlobUrl(enrichedOrder, docType);
-      setViewer({ order: enrichedOrder, docType, blobUrl });
+      setViewer({ order, docType, blobUrl: null, loading: true });
+      const blobUrl = await generateB2BPdfBlobUrl(order, docType);
+      setViewer({ order, docType, blobUrl, loading: false });
     } catch (err) {
+      setViewer(null);
       notifications.show({
         color: "red",
         title: "PDF Generation Failed",
@@ -1850,7 +2430,7 @@ export function B2BOrdersPage() {
       notifications.show({
         color: "green",
         title: "All Orders Synced",
-        message: "All visible B2B orders already have DO and Million Invoice numbers.",
+        message: "All visible Trade orders already have DO and Million Invoice numbers.",
       });
       return;
     }
@@ -1984,8 +2564,206 @@ export function B2BOrdersPage() {
     );
     setDoBuyerDetails({ ...(order.buyer_details || {}) });
     setIsChangingDoLocation(false);
+    const bd = (order.buyer_details || {}) as Record<string, unknown>;
+    const matchedBuyer = buyers.find(
+      (b) =>
+        b.id === bd.buyer_id ||
+        b.buyer_name.trim().toLowerCase() === String(bd.buyer_name || "").trim().toLowerCase()
+    );
+    setUnifiedActiveBuyerId(matchedBuyer?.id || "");
     setDoModalOrder(order);
   };
+
+  const doModalInitialValue = useMemo<Partial<UnifiedOrderFormValue> | undefined>(() => {
+    if (!doModalOrder) return undefined;
+    const bd = (doModalOrder.buyer_details || {}) as Record<string, unknown>;
+    const isCash = String(bd.channel || "").trim() === "Direct Consumer";
+    const matchedBuyer = !isCash
+      ? buyers.find(
+          (b) =>
+            b.id === bd.buyer_id ||
+            b.buyer_name.trim().toLowerCase() === String(bd.buyer_name || "").trim().toLowerCase()
+        )
+      : undefined;
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+    const matchedChain =
+      matchedBuyer && bd.chain_name
+        ? allChains.find(
+            (c) =>
+              c.buyer_id === matchedBuyer.id &&
+              c.chain_name.trim().toLowerCase() === String(bd.chain_name || "").trim().toLowerCase()
+          )
+        : undefined;
+    const buyerAddrs = matchedBuyer
+      ? allAddresses.filter((a) => a.buyer_id === matchedBuyer.id)
+      : [];
+    const defaultBillingAddr =
+      buyerAddrs.find(
+        (a) =>
+          String(a.address_type || "").toLowerCase() === "billing" &&
+          matchedBuyer?.default_billing_address_id === a.id
+      ) ||
+      buyerAddrs.find((a) => String(a.address_type || "").toLowerCase() === "billing");
+    const accountKey = matchedBuyer
+      ? matchedChain
+        ? `buyer:${matchedBuyer.id}:chain:${matchedChain.id}`
+        : `buyer:${matchedBuyer.id}`
+      : "__CUSTOM__";
+    const termsDays = Number(
+      bd.payment_terms_days ?? (isCash ? 0 : matchedBuyer?.payment_terms_days ?? 30)
+    );
+    const sourceLines = doModalOrder.order_items?.do_items?.length
+      ? doModalOrder.order_items.do_items
+      : (doModalOrder.order_items?.po_items || []).filter((it) => !it.exclude_from_do);
+
+    return {
+      do_number: doNumber,
+      account_key: accountKey,
+      buyer_id: matchedBuyer?.id || "",
+      chain_id: matchedChain?.id || "",
+      chain_name: matchedChain?.chain_name || String(bd.chain_name || ""),
+      recipient_name: matchedChain?.chain_name || String(bd.buyer_name || ""),
+      contact_name: String(bd.contact_name || ""),
+      contact_phone: String(bd.contact_phone || ""),
+      location_name: String(bd.location_name || ""),
+      delivery_address: String(bd.delivery_address || ""),
+      postal_code: String(bd.postal_code || ""),
+      delivery_date: doModalOrder.delivery_date
+        ? new Date(doModalOrder.delivery_date).toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10),
+      chargeable: bd.chargeable === "NC" && !matchedBuyer ? "NC" : "C",
+      particulars: String(bd.particulars || matchedBuyer?.buyer_name || bd.buyer_name || ""),
+      bill_to: String(bd.bill_to || matchedBuyer?.buyer_name || bd.buyer_name || ""),
+      billing_address: String(bd.billing_address || defaultBillingAddr?.address || ""),
+      payment_terms: termsDays > 0 ? `${termsDays} Days` : "Cash Sales",
+      items: sourceLines.map((it) => {
+        const sku = String(it.sku || "").trim();
+        const isBcrs =
+          sku.toUpperCase().includes("BCRS") ||
+          String(it.product_name || "").toUpperCase().includes("BCRS");
+        const remarksArr = Array.isArray(it.remarks)
+          ? it.remarks.map((r) => String(r || "").trim()).filter(Boolean).slice(0, 5)
+          : String(it.remark || "")
+              .split("\n")
+              .map((r) => r.trim())
+              .filter(Boolean)
+              .slice(0, 5);
+        return {
+          sku,
+          sku_mode: sku ? "catalog" : "custom",
+          product_name: String(it.product_name || ""),
+          qty: Number(it.qty || 1) || 1,
+          packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
+          unit_price: Number(it.unit_price || 0) || 0,
+          tax_type:
+            it.tax_type === "ZR"
+              ? "ZR"
+              : it.tax_type === "SR9i"
+                ? "SR9i"
+                : isBcrs
+                  ? "ZR"
+                  : "SR9",
+          remarks: remarksArr,
+          remark: remarksArr.join("\n"),
+        };
+      }),
+    };
+  }, [doModalOrder, doNumber, buyers, allBuyerLocationsQuery.data]);
+
+  const invModalInitialValue = useMemo<Partial<UnifiedOrderFormValue> | undefined>(() => {
+    if (!invModalOrder) return undefined;
+    const bd = (invModalOrder.buyer_details || {}) as Record<string, unknown>;
+    const isCash = String(bd.channel || "").trim() === "Direct Consumer";
+    const matchedBuyer = !isCash
+      ? buyers.find(
+          (b) =>
+            b.id === bd.buyer_id ||
+            b.buyer_name.trim().toLowerCase() === String(bd.buyer_name || "").trim().toLowerCase()
+        )
+      : undefined;
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+    const matchedChain =
+      matchedBuyer && bd.chain_name
+        ? allChains.find(
+            (c) =>
+              c.buyer_id === matchedBuyer.id &&
+              c.chain_name.trim().toLowerCase() === String(bd.chain_name || "").trim().toLowerCase()
+          )
+        : undefined;
+    const buyerAddrs = matchedBuyer
+      ? allAddresses.filter((a) => a.buyer_id === matchedBuyer.id)
+      : [];
+    const defaultBillingAddr =
+      buyerAddrs.find(
+        (a) =>
+          String(a.address_type || "").toLowerCase() === "billing" &&
+          matchedBuyer?.default_billing_address_id === a.id
+      ) ||
+      buyerAddrs.find((a) => String(a.address_type || "").toLowerCase() === "billing");
+    const accountKey = matchedBuyer
+      ? matchedChain
+        ? `buyer:${matchedBuyer.id}:chain:${matchedChain.id}`
+        : `buyer:${matchedBuyer.id}`
+      : "__CUSTOM__";
+    const termsDays = Number(
+      bd.payment_terms_days ?? (isCash ? 0 : matchedBuyer?.payment_terms_days ?? 30)
+    );
+
+    return {
+      inv_number: invNumber,
+      account_key: accountKey,
+      buyer_id: matchedBuyer?.id || "",
+      chain_id: matchedChain?.id || "",
+      chain_name: matchedChain?.chain_name || String(bd.chain_name || ""),
+      recipient_name: matchedChain?.chain_name || String(bd.buyer_name || ""),
+      contact_name: String(bd.contact_name || ""),
+      contact_phone: String(bd.contact_phone || ""),
+      location_name: String(bd.location_name || ""),
+      delivery_address: String(bd.delivery_address || ""),
+      postal_code: String(bd.postal_code || ""),
+      delivery_date: invModalOrder.delivery_date
+        ? new Date(invModalOrder.delivery_date).toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10),
+      chargeable: "C",
+      particulars: String(bd.particulars || matchedBuyer?.buyer_name || bd.buyer_name || ""),
+      bill_to: String(bd.bill_to || matchedBuyer?.buyer_name || bd.buyer_name || ""),
+      billing_address: String(bd.billing_address || defaultBillingAddr?.address || ""),
+      payment_terms: termsDays > 0 ? `${termsDays} Days` : "Cash Sales",
+      items: invLines.map((it) => {
+        const sku = String(it.sku || "").trim();
+        const isBcrs =
+          sku.toUpperCase().includes("BCRS") ||
+          String(it.product_name || "").toUpperCase().includes("BCRS");
+        const remarksArr = Array.isArray(it.remarks)
+          ? it.remarks.map((r) => String(r || "").trim()).filter(Boolean).slice(0, 5)
+          : String(it.remark || "")
+              .split("\n")
+              .map((r) => r.trim())
+              .filter(Boolean)
+              .slice(0, 5);
+        return {
+          sku,
+          sku_mode: sku ? "catalog" : "custom",
+          product_name: String(it.product_name || ""),
+          qty: Number(it.qty || 1) || 1,
+          packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
+          unit_price: Number(it.unit_price || 0) || 0,
+          tax_type:
+            it.tax_type === "ZR"
+              ? "ZR"
+              : it.tax_type === "SR9i"
+                ? "SR9i"
+                : isBcrs
+                  ? "ZR"
+                  : "SR9",
+          remarks: remarksArr,
+          remark: remarksArr.join("\n"),
+        };
+      }),
+    };
+  }, [invModalOrder, invNumber, invLines, buyers, allBuyerLocationsQuery.data]);
 
   const updateDoLine = (idx: number, patch: Partial<OrderLineItem>) => {
     setDoLines((prev) => prev.map((line, i) => (i === idx ? { ...line, ...patch } : line)));
@@ -2067,7 +2845,7 @@ export function B2BOrdersPage() {
       >
         <Box>
           <Text size="md" fw={700}>
-            B2B Orders
+            Trade Orders
           </Text>
           <Text size="xs" c="dimmed">
             Review uploaded buyer purchase orders, verify line items, and track fulfillment status.
@@ -2089,7 +2867,7 @@ export function B2BOrdersPage() {
         <ReturnOrdersPanel />
       ) : (
       <Stack flex={1} mih={0} p="md" gap="md">
-      <Group justify="space-between" align="center" wrap="wrap">
+      <Group justify="space-between" align="center" wrap="nowrap">
         <Tabs
           value={activeTab}
           onChange={(val) => {
@@ -2114,16 +2892,6 @@ export function B2BOrdersPage() {
         </Tabs>
 
         <Group gap="xs" wrap="nowrap">
-          <TextInput
-            placeholder="Search"
-            leftSection={<IconSearch size={16} stroke={1.6} />}
-            value={search}
-            onChange={(e) => {
-              setSearch(e.currentTarget.value);
-              setPage(1);
-            }}
-            w={260}
-          />
           {millionDoMatches.length > 0 && (
             <Button size="xs" h={36} variant="default" onClick={openSyncDoModal}>
               Sync DO
@@ -2158,6 +2926,10 @@ export function B2BOrdersPage() {
                 </ActionIcon>
               </Menu.Target>
               <Menu.Dropdown>
+                <Menu.Item onClick={openCustomOrderModal}>
+                  Create Custom Order
+                </Menu.Item>
+                <Menu.Divider />
                 <Menu.Item onClick={() => void handleOpenSyncMillion()}>
                   Sync Million
                 </Menu.Item>
@@ -2232,6 +3004,13 @@ export function B2BOrdersPage() {
               </Menu.Dropdown>
             </Menu>
           </Group>
+          <ExpandableSearchInput
+            value={search}
+            onChange={(e) => {
+              setSearch(e.currentTarget.value);
+              setPage(1);
+            }}
+          />
         </Group>
       </Group>
 
@@ -2246,12 +3025,13 @@ export function B2BOrdersPage() {
           borderRadius: "var(--mantine-radius-default)",
         }}
       >
-        <Table style={{ tableLayout: "fixed", width: "100%" }}>
-          <Table.Thead>
+        <Table verticalSpacing="xs" style={{ tableLayout: "fixed", width: "100%" }}>
+          <Table.Thead bg="var(--mantine-color-body)">
             <Table.Tr>
               {showSelectionCol && (
-                <Table.Th w={42}>
+                <Table.Th w={38} ta="center">
                   <Checkbox
+                    size="xs"
                     aria-label="Select eligible orders"
                     checked={
                       showInvCheckboxes && !showBatchMillion
@@ -2299,7 +3079,7 @@ export function B2BOrdersPage() {
                   <Table.Th>Deliver To</Table.Th>
                   <Table.Th w={125}>Delivery Date</Table.Th>
                   <Table.Th w={150}>Ref Document</Table.Th>
-                  <Table.Th w={175}>Action</Table.Th>
+                  <Table.Th w={165}>Action</Table.Th>
                 </>
               )}
             </Table.Tr>
@@ -2321,6 +3101,7 @@ export function B2BOrdersPage() {
             <Table
               striped
               highlightOnHover
+              verticalSpacing="xs"
               style={{ tableLayout: "fixed", width: "100%" }}
             >
               <Table.Tbody>
@@ -2339,8 +3120,9 @@ export function B2BOrdersPage() {
                 return (
                   <Table.Tr key={order.doc_number}>
                     {showSelectionCol && (
-                      <Table.Td w={42}>
+                      <Table.Td w={38} ta="center">
                         <Checkbox
+                          size="xs"
                           aria-label={`Select ${order.po_number}`}
                           disabled={!isSelectable}
                           checked={isSelected}
@@ -2505,7 +3287,7 @@ export function B2BOrdersPage() {
                         )}
                       </Group>
                     </Table.Td>
-                    <Table.Td w={175}>
+                    <Table.Td w={165}>
                       {order.status === "Deleted" ? (
                         <Button
                           size="xs"
@@ -2531,7 +3313,7 @@ export function B2BOrdersPage() {
                         >
                           {!hasDo
                             ? flowMode === "final_to_finance"
-                              ? "Generate DO & INV"
+                              ? "Issue DO"
                               : "Generate DO"
                             : !hasInv
                               ? "Generate INV"
@@ -2555,6 +3337,12 @@ export function B2BOrdersPage() {
                           <Menu.Dropdown>
                             {!hasDo ? (
                               <>
+                                {!order.ref_document?.po_file_url &&
+                                  !(order.ref_document?.po_snapshot_urls && order.ref_document.po_snapshot_urls.length > 0) && (
+                                    <Menu.Item onClick={() => openEditOrderModal(order)}>
+                                      Edit PO
+                                    </Menu.Item>
+                                  )}
                                 <Menu.Item
                                   disabled={sendMillionMutation.isPending}
                                   onClick={() => sendMillionMutation.mutate(order.doc_number)}
@@ -2688,48 +3476,18 @@ export function B2BOrdersPage() {
           </ScrollArea>
         )}
 
-        <Box
-          px="md"
-          py="xs"
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1fr auto 1fr",
-            alignItems: "center",
-            gap: 12,
-            borderTop: "1px solid var(--mantine-color-default-border)",
+        <TablePaginationFooter
+          page={page}
+          totalPages={totalPages}
+          pageSize={pageSizeStr}
+          onPageChange={setPage}
+          onPageSizeChange={(val) => {
+            setPageSizeStr(val);
+            setPage(1);
           }}
-        >
-          <Group gap="xs" align="center">
-            <Text size="xs" c="dimmed">
-              Page {page} of {totalPages}
-            </Text>
-            <Select
-              aria-label="Rows per page"
-              data={[
-                { value: "15", label: "15 / page" },
-                { value: "30", label: "30 / page" },
-                { value: "100", label: "100 / page" },
-                { value: "300", label: "300 / page" },
-              ]}
-              value={pageSizeStr}
-              onChange={(val) => {
-                setPageSizeStr(val || "15");
-                setPage(1);
-              }}
-              w={120}
-              size="xs"
-            />
-          </Group>
-          <Text size="xs" c="dimmed" ta="center">
-            {ordersQuery.data?.total ?? 0}{" "}
-            {activeTab === "All" ? "Orders" : `Orders ${activeTab}`}
-          </Text>
-          <Group justify="flex-end">
-            {totalPages > 1 && (
-              <Pagination total={totalPages} value={page} onChange={setPage} size="xs" />
-            )}
-          </Group>
-        </Box>
+          totalCount={ordersQuery.data?.total ?? 0}
+          countLabel={activeTab === "All" ? "Orders" : `Orders ${activeTab}`}
+        />
       </Box>
 
       {/* PDF Blob Viewer Modal */}
@@ -2737,10 +3495,15 @@ export function B2BOrdersPage() {
         opened={Boolean(viewer)}
         onClose={closeViewer}
         blobUrl={viewer?.blobUrl}
+        loading={Boolean(viewer?.loading)}
         iframeTitle={
           viewer ? `${viewer.order.po_number} ${DOC_MODAL_TITLES[viewer.docType]}` : "Document Preview"
         }
         tabs={[
+          ...(viewer?.order.ref_document?.po_file_url ||
+          viewer?.order.ref_document?.po_snapshot_urls?.length
+            ? [{ value: "ORIGINAL_PO", label: "Original PO" }]
+            : []),
           { value: "PO", label: "Purchase Order" },
           { value: "DO", label: "Delivery Order" },
           { value: "GDN", label: "Goods Delivery Note" },
@@ -2748,21 +3511,25 @@ export function B2BOrdersPage() {
         ]}
         activeTab={viewer?.docType}
         onTabChange={(val) => {
-          if (viewer) openDocument(viewer.order, val as B2BDocType);
+          if (viewer) openDocument(viewer.order, val as ViewerDocType);
         }}
         emptyTitle={
-          viewer?.docType === "DO"
-            ? "Delivery Order Not Generated Yet"
-            : viewer?.docType === "GDN"
-              ? "Goods Delivery Note Pending Delivery"
-              : "Tax Invoice Not Generated Yet"
+          viewer?.docType === "ORIGINAL_PO"
+            ? "Original PO Unavailable"
+            : viewer?.docType === "DO"
+              ? "Delivery Order Not Generated Yet"
+              : viewer?.docType === "GDN"
+                ? "Goods Delivery Note Pending Delivery"
+                : "Tax Invoice Not Generated Yet"
         }
         emptyDescription={
-          viewer?.docType === "DO"
-            ? "Generate a Delivery Order first to preview this document."
-            : viewer?.docType === "GDN"
-              ? "The Goods Delivery Note will be available once delivery is completed."
-              : "Generate a Tax Invoice after the Delivery Order is ready to preview this document."
+          viewer?.docType === "ORIGINAL_PO"
+            ? "Could not load the uploaded original PO file or snapshot."
+            : viewer?.docType === "DO"
+              ? "Generate a Delivery Order first to preview this document."
+              : viewer?.docType === "GDN"
+                ? "The Goods Delivery Note will be available once delivery is completed."
+                : "Generate a Tax Invoice after the Delivery Order is ready to preview this document."
         }
       />
 
@@ -3531,1342 +4298,180 @@ export function B2BOrdersPage() {
         })()}
       </Modal>
 
-      {/* Generate / Edit Delivery Order Modal (2-Column Fixed Height matching PO Form) */}
-      <Modal
+      {/* Unified Generate / Edit Delivery Order Modal */}
+      <UnifiedOrderFormModal
         opened={Boolean(doModalOrder)}
-        onClose={() => setDoModalOrder(null)}
+        onClose={() => {
+          if (!saveDoMutation.isPending) setDoModalOrder(null);
+        }}
         title={
           doModalOrder?.ref_document?.do_number
             ? `Edit Delivery Order — ${doModalOrder.po_number}`
             : flowMode === "final_to_finance"
               ? `Generate DO & INV — ${doModalOrder?.po_number || ""}`
-              : `Generate Delivery Order — ${doModalOrder?.po_number || ""}`
+              : `Issue Delivery Order — ${doModalOrder?.po_number || ""}`
         }
-        size="92%"
-        centered
-        styles={{
-          content: { overflow: "hidden" },
-          body: {
-            height: "78vh",
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          },
+        submitLabel={
+          doModalOrder?.ref_document?.do_number
+            ? "Save Delivery Order"
+            : flowMode === "final_to_finance"
+              ? "Generate DO & INV"
+              : "Issue DO"
+        }
+        submitLoading={saveDoMutation.isPending}
+        showDoNumber
+        lockAccount
+        doNumberLabel={flowMode === "final_to_finance" ? "DO & INV Number" : "DO Number"}
+        doNumberRequired
+        doNumberDisabled={
+          flowMode === "final_to_finance" && !doModalOrder?.ref_document?.do_number
+        }
+        initialValue={doModalInitialValue}
+        buyers={unifiedBuyers}
+        catalogProducts={unifiedCatalogProducts}
+        getCatalogPrice={getUnifiedCatalogPrice}
+        onBuyerChange={(buyerId) => setUnifiedActiveBuyerId(buyerId)}
+        onSubmit={(val) => {
+          if (!doModalOrder) return;
+          const activeBuyer = val.buyer_id ? buyers.find((b) => b.id === val.buyer_id) : undefined;
+          const isCustom = !activeBuyer;
+          const parsedTerms = (() => {
+            if (val.chargeable === "NC") return 0;
+            const m = String(val.payment_terms || "").match(/(\d+)/);
+            return m ? Number(m[1]) : 0;
+          })();
+          const nextBuyerDetails = {
+            ...(doModalOrder.buyer_details || {}),
+            buyer_id: activeBuyer?.id,
+            buyer_name: isCustom
+              ? val.recipient_name.trim()
+              : String(
+                  activeBuyer?.company_details?.company_name || activeBuyer?.buyer_name || ""
+                ).trim(),
+            channel: isCustom ? "Direct Consumer" : activeBuyer?.channel || "B2B",
+            chain_name: val.chain_name || (isCustom ? "Direct Consumer" : ""),
+            location_name: val.location_name || (isCustom ? "Cash Sales" : ""),
+            delivery_address: val.delivery_address.trim(),
+            postal_code: val.postal_code.trim(),
+            billing_address: val.chargeable === "C" ? val.billing_address.trim() : "",
+            payment_terms_days: parsedTerms,
+            contact_name: val.contact_name.trim() || undefined,
+            contact_phone: val.contact_phone.trim() || undefined,
+            chargeable: val.chargeable,
+            particulars: val.chargeable === "C" ? val.particulars.trim() : "",
+            bill_to: val.chargeable === "C" ? val.bill_to.trim() : "",
+          } as OrderRecord["buyer_details"];
+
+          const nextItems: OrderLineItem[] = val.items.map((it) => ({
+            sku: it.sku,
+            product_name: it.product_name,
+            uom: "EA",
+            packing: it.packing ?? undefined,
+            qty: it.qty,
+            unit_price: it.unit_price,
+            tax_type: it.tax_type,
+            remark: it.remark || undefined,
+            remarks: it.remarks.length > 0 ? it.remarks : undefined,
+          }));
+
+          saveDoMutation.mutate({
+            docNumber: doModalOrder.doc_number,
+            doNumber: val.do_number.trim(),
+            doItems: nextItems,
+            buyerDetails: nextBuyerDetails,
+          });
         }}
-      >
-        {doModalOrder && (
-          <>
-            <Flex flex={1} mih={0} gap="md" style={{ overflow: "hidden" }}>
-              {/* Column 1 (Left): DO Header & Delivery Details */}
-              <ScrollArea w={405} style={{ flexShrink: 0 }} type="auto">
-                <Stack gap="sm" pr="md">
-                  <TextInput
-                    label={flowMode === "final_to_finance" ? "DO & INV Number" : "DO Number"}
-                    placeholder="DO number from Million System (e.g. DO002570)"
-                    required
-                    disabled={
-                      flowMode === "final_to_finance" &&
-                      !doModalOrder?.ref_document?.do_number
-                    }
-                    value={doNumber}
-                    onChange={(e) => setDoNumber(e.currentTarget.value)}
-                  />
+      />
 
-                  <Group grow>
-                    <TextInput
-                      label="PO Number"
-                      value={doModalOrder.po_number}
-                      disabled
-                    />
-                    <TextInput
-                      label="Delivery Date"
-                      value={formatDateDMY(doModalOrder.delivery_date)}
-                      readOnly
-                    />
-                  </Group>
-
-                  <Group justify="space-between" align="center">
-                    <Text size="xs" c="dimmed" fw={500}>
-                      Delivery Location
-                    </Text>
-                    <Button
-                      size="compact-xs"
-                      variant="subtle"
-                      onClick={() => setIsChangingDoLocation((v) => !v)}
-                    >
-                      {isChangingDoLocation ? "Cancel" : "Change"}
-                    </Button>
-                  </Group>
-
-                  {isChangingDoLocation && (
-                    <Select
-                      label="Search Outlet Name"
-                      placeholder="Type outlet name to change location..."
-                      searchable
-                      clearable
-                      nothingFoundMessage="No outlet found"
-                      data={doLocationOptions}
-                      onChange={(addrId) => {
-                        const found = doSavedAddresses.find((a) => a.id === addrId);
-                        if (found) {
-                          const chName =
-                            doSavedChains.find((c) => c.id === found.chain_id)?.chain_name ||
-                            doBuyerDetails?.chain_name;
-                          setDoBuyerDetails({
-                            ...doBuyerDetails,
-                            address_id: found.id,
-                            chain_name: chName,
-                            location_name: found.location_name,
-                            delivery_address: found.address,
-                            postal_code: found.postal_code,
-                          });
-                          setIsChangingDoLocation(false);
-                        }
-                      }}
-                    />
-                  )}
-
-                  <TextInput
-                    label="Buyer / Chain"
-                    value={
-                      doBuyerDetails?.chain_name ||
-                      doBuyerDetails?.buyer_name ||
-                      "-"
-                    }
-                    readOnly
-                  />
-
-                  <Group gap="xs" wrap="nowrap" align="flex-end">
-                    <TextInput
-                      flex={1}
-                      label="Location / Outlet Name"
-                      value={doBuyerDetails?.location_name || "-"}
-                      readOnly
-                    />
-                    <TextInput
-                      w={110}
-                      label="Postal Code"
-                      value={doBuyerDetails?.postal_code || "-"}
-                      readOnly
-                    />
-                  </Group>
-
-                  <Textarea
-                    label="Delivery Address"
-                    rows={2}
-                    value={doBuyerDetails?.delivery_address || "-"}
-                    readOnly
-                  />
-
-                  {flowMode === "final_to_finance" && (
-                    <Textarea
-                      label="Billing Address"
-                      placeholder="Enter billing address (required for INV)"
-                      required
-                      error={
-                        !doBuyerDetails?.billing_address?.trim()
-                          ? "Billing address is required for Invoice"
-                          : undefined
-                      }
-                      rows={2}
-                      value={doBuyerDetails?.billing_address || ""}
-                      onChange={(e) =>
-                        setDoBuyerDetails((prev) => ({
-                          ...(prev || {}),
-                          billing_address: e.currentTarget.value,
-                        }))
-                      }
-                    />
-                  )}
-
-                  <Divider />
-
-                  <Group justify="space-between">
-                    <Text size="xs" c="dimmed">
-                      Total DO Qty
-                    </Text>
-                    <Text size="sm" fw={700}>
-                      {(() => {
-                        const totalEa = doLines.reduce((sum, l) => sum + (Number(l.qty) || 0), 0);
-                        const totalCtn = doLines.reduce((sum, l) => {
-                          const q = Number(l.qty) || 0;
-                          const p = Number(l.packing) || 1;
-                          return sum + (p > 0 ? q / p : q);
-                        }, 0);
-                        const ctnFmt = Number.isInteger(totalCtn)
-                          ? String(totalCtn)
-                          : totalCtn.toFixed(2);
-                        return `${totalEa} EA | ${ctnFmt} CTN`;
-                      })()}
-                    </Text>
-                  </Group>
-                </Stack>
-              </ScrollArea>
-
-              <Divider orientation="vertical" />
-
-              {/* Column 2 (Right): Scrollable Delivery Order Items Table */}
-              <Box
-                flex={1}
-                miw={0}
-                mih={0}
-                style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}
-              >
-                <Group justify="space-between" align="center" mb="xs">
-                  <Text size="sm" fw={600}>
-                    Delivery Order Items ({doLines.length})
-                  </Text>
-                  <Button
-                    size="xs"
-                    variant="default"
-                    leftSection={<IconPlus size={14} />}
-                    onClick={() => setDoLines((prev) => [...prev, createEmptyLine()])}
-                  >
-                    Add Line
-                  </Button>
-                </Group>
-
-                <ScrollArea
-                  flex={1}
-                  mih={0}
-                  style={{
-                    border: "1px solid var(--mantine-color-default-border)",
-                    borderRadius: "var(--mantine-radius-default)",
-                  }}
-                >
-                  <Table highlightOnHover>
-                    <Table.Thead>
-                      <Table.Tr>
-                        <Table.Th w={110}>SKU</Table.Th>
-                        <Table.Th>Description</Table.Th>
-                        <Table.Th w={75}>Qty (EA)</Table.Th>
-                        <Table.Th w={75}>Packing</Table.Th>
-                        <Table.Th w={90}>Unit Price</Table.Th>
-                        <Table.Th w={95}>Tax Code</Table.Th>
-                        <Table.Th w={150}>Remark</Table.Th>
-                        <Table.Th w={40} />
-                      </Table.Tr>
-                    </Table.Thead>
-                    <Table.Tbody>
-                      {doLines.map((line, idx) => (
-                        <Table.Tr key={idx}>
-                          <Table.Td>
-                            <TextInput
-                              size="xs"
-                              value={line.sku}
-                              onChange={(e) => updateDoLine(idx, { sku: e.currentTarget.value })}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <TextInput
-                              size="xs"
-                              value={line.product_name}
-                              onChange={(e) =>
-                                updateDoLine(idx, { product_name: e.currentTarget.value })
-                              }
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              hideControls
-                              value={line.qty}
-                              onChange={(val) => updateDoLine(idx, { qty: Number(val) || 0 })}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              hideControls
-                              value={line.packing ?? (line.sku?.trim() ? 1 : 0)}
-                              onChange={(val) =>
-                                updateDoLine(idx, { packing: Math.max(0, Number(val) || 0) })
-                              }
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              decimalScale={4}
-                              hideControls
-                              value={line.unit_price ?? 0}
-                              onChange={(val) =>
-                                updateDoLine(idx, { unit_price: Number(val) || 0 })
-                              }
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <Select
-                              size="xs"
-                              data={[
-                                { value: "SR9", label: "SR9" },
-                                { value: "SR9i", label: "SR9i" },
-                                { value: "ZR", label: "ZR" },
-                              ]}
-                              value={
-                                line.tax_type ||
-                                ((line.sku || "").toUpperCase().includes("BCRS") ||
-                                (line.product_name || "").toUpperCase().includes("BCRS")
-                                  ? "ZR"
-                                  : "SR9")
-                              }
-                              onChange={(val) =>
-                                updateDoLine(idx, {
-                                  tax_type:
-                                    val === "SR9i" || val === "ZR" ? val : "SR9",
-                                })
-                              }
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <TextInput
-                              size="xs"
-                              placeholder="Line remark"
-                              value={line.remark || ""}
-                              onChange={(e) => updateDoLine(idx, { remark: e.currentTarget.value })}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <ActionIcon
-                              size="sm"
-                              variant="subtle"
-                              color="red"
-                              aria-label="Delete line"
-                              onClick={() =>
-                                setDoLines((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                            >
-                              <IconTrash size={15} stroke={1.6} />
-                            </ActionIcon>
-                          </Table.Td>
-                        </Table.Tr>
-                      ))}
-                    </Table.Tbody>
-                  </Table>
-                </ScrollArea>
-              </Box>
-            </Flex>
-
-            <Divider my="sm" />
-
-            <Group justify="flex-end">
-              <Button variant="default" onClick={() => setDoModalOrder(null)}>
-                Cancel
-              </Button>
-              {!doModalOrder.ref_document?.do_number && (
-                <Button
-                  variant="light"
-                  loading={saveDraftDoMutation.isPending}
-                  onClick={() =>
-                    saveDraftDoMutation.mutate({
-                      docNumber: doModalOrder.doc_number,
-                      doItems: doLines.filter((l) => l.sku.trim() || l.product_name.trim()),
-                      buyerDetails: doBuyerDetails,
-                    })
-                  }
-                >
-                  Save Draft DO
-                </Button>
-              )}
-              <Button
-                loading={saveDoMutation.isPending}
-                disabled={
-                  !doNumber.trim() ||
-                  (flowMode === "final_to_finance" &&
-                    !doModalOrder.ref_document?.inv_number &&
-                    !doBuyerDetails?.billing_address?.trim())
-                }
-                onClick={() =>
-                  saveDoMutation.mutate({
-                    docNumber: doModalOrder.doc_number,
-                    doNumber: doNumber.trim(),
-                    doItems: doLines.filter((l) => l.sku.trim() || l.product_name.trim()),
-                    buyerDetails: doBuyerDetails,
-                  })
-                }
-              >
-                {doModalOrder.ref_document?.do_number
-                  ? "Save Delivery Order"
-                  : flowMode === "final_to_finance"
-                    ? "Generate DO & INV"
-                    : "Save Delivery Order"}
-              </Button>
-            </Group>
-          </>
-        )}
-      </Modal>
-
-      {/* Generate Invoice Modal (2-Column Fixed Height matching PO & DO Forms) */}
-      <Modal
+      {/* Unified Generate Invoice Modal */}
+      <UnifiedOrderFormModal
         opened={Boolean(invModalOrder)}
-        onClose={() => setInvModalOrder(null)}
-        title={`Generate Invoice — ${invModalOrder?.po_number || ""}`}
-        size="92%"
-        centered
-        styles={{
-          content: { overflow: "hidden" },
-          body: {
-            height: "78vh",
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          },
+        onClose={() => {
+          if (!saveInvoiceMutation.isPending) setInvModalOrder(null);
         }}
-      >
-        {invModalOrder && (
-          <>
-            <Flex flex={1} mih={0} gap="md" style={{ overflow: "hidden" }}>
-              {/* Column 1 (Left): Invoice Header, Disabled PO/DO & Totals */}
-              <ScrollArea w={405} style={{ flexShrink: 0 }} type="auto">
-                <Stack gap="sm" pr="md">
-                  <TextInput
-                    label="Invoice Number"
-                    placeholder="Invoice number from Million (e.g. INV001234)"
-                    required
-                    value={invNumber}
-                    onChange={(e) => setInvNumber(e.currentTarget.value)}
-                  />
+        title={`Generate Invoice — ${invModalOrder?.po_number || ""}`}
+        submitLabel="Generate Invoice"
+        submitLoading={saveInvoiceMutation.isPending}
+        showInvNumber
+        invNumberLabel="Million Invoice Number (Optional)"
+        invNumberRequired={false}
+        lockAccount
+        initialValue={invModalInitialValue}
+        buyers={unifiedBuyers}
+        catalogProducts={unifiedCatalogProducts}
+        getCatalogPrice={getUnifiedCatalogPrice}
+        onBuyerChange={(buyerId) => setUnifiedActiveBuyerId(buyerId)}
+        onSubmit={(val) => {
+          if (!invModalOrder) return;
+          const nextItems: OrderLineItem[] = val.items.map((it) => ({
+            sku: it.sku,
+            product_name: it.product_name,
+            uom: "EA",
+            packing: it.packing ?? undefined,
+            qty: it.qty,
+            unit_price: it.unit_price,
+            tax_type: it.tax_type,
+            remark: it.remark || undefined,
+            remarks: it.remarks.length > 0 ? it.remarks : undefined,
+          }));
+          saveInvoiceMutation.mutate({
+            docNumber: invModalOrder.doc_number,
+            invNumber: val.inv_number.trim(),
+            billingAddress: val.billing_address.trim() || undefined,
+            items: nextItems,
+          });
+        }}
+      />
 
-                  <Group grow>
-                    <TextInput
-                      label="PO Number"
-                      value={invModalOrder.po_number}
-                      disabled
-                    />
-                    <TextInput
-                      label="DO Number"
-                      value={invModalOrder.ref_document?.do_number || "-"}
-                      disabled
-                    />
-                  </Group>
-
-                  <Group justify="space-between" align="center">
-                    <Text size="xs" fw={600} c="dimmed">
-                      Billing Details
-                    </Text>
-                    {billingAddressOptions.length > 0 && !isAddingInvBilling && (
-                      <Button
-                        size="compact-xs"
-                        variant="subtle"
-                        onClick={() => setIsAddingInvBilling(true)}
-                      >
-                        + Register New
-                      </Button>
-                    )}
-                  </Group>
-
-                  <TextInput
-                    label="Buyer"
-                    value={
-                      invModalOrder.buyer_details?.buyer_name ||
-                      invModalOrder.buyer_details?.chain_name ||
-                      "-"
-                    }
-                    disabled
-                  />
-
-                  {billingAddressOptions.length > 0 && !isAddingInvBilling ? (
-                    <Select
-                      label="Billing Address"
-                      placeholder="Select billing address"
-                      searchable
-                      data={billingAddressOptions}
-                      value={selectedBillingAddrId || billingAddressOptions[0]?.value || null}
-                      onChange={(v) => setSelectedBillingAddrId(v)}
-                    />
-                  ) : (
-                    <Stack gap="xs">
-                      <Textarea
-                        label="Billing Address"
-                        placeholder="No billing address registered yet — enter billing address"
-                        required
-                        rows={2}
-                        value={invBillingAddress}
-                        onChange={(e) => setInvBillingAddress(e.currentTarget.value)}
-                      />
-                      <Group gap="xs" align="flex-end">
-                        <TextInput
-                          w={120}
-                          label="Postal Code"
-                          placeholder="e.g. 619523"
-                          value={invBillingPostal}
-                          onChange={(e) => setInvBillingPostal(e.currentTarget.value)}
-                        />
-                        <Button
-                          flex={1}
-                          variant="light"
-                          loading={isSavingInvBilling}
-                          disabled={!invBillingAddress.trim() || !invBuyerId}
-                          onClick={handleRegisterInvBillingAddress}
-                        >
-                          Register Billing Address
-                        </Button>
-                        {isAddingInvBilling && billingAddressOptions.length > 0 && (
-                          <Button
-                            variant="default"
-                            onClick={() => setIsAddingInvBilling(false)}
-                          >
-                            Cancel
-                          </Button>
-                        )}
-                      </Group>
-                    </Stack>
-                  )}
-
-                  <Divider />
-
-                  {(() => {
-                    let totalTaxable = 0;
-                    let totalZeroTax = 0;
-                    let totalTax = 0;
-                    for (const item of invLines) {
-                      const lineAmount = Number(item.unit_price || 0) * Number(item.qty || 0);
-                      const itemTax = item.tax_type || "SR9";
-                      if (itemTax === "ZR") {
-                        totalZeroTax += lineAmount;
-                      } else if (itemTax === "SR9i") {
-                        const taxable = lineAmount / 1.09;
-                        totalTaxable += taxable;
-                        totalTax += lineAmount - taxable;
-                      } else {
-                        totalTaxable += lineAmount;
-                        totalTax += lineAmount * 0.09;
-                      }
-                    }
-                    const subtotal = totalTaxable + totalZeroTax;
-                    const totalAmountToPaid = subtotal + totalTax;
-                    const hasZeroTaxItems = invLines.some((i) => (i.tax_type || "SR9") === "ZR");
-                    return (
-                      <Stack gap={4}>
-                        <Group justify="space-between">
-                          <Text size="xs" c="dimmed">
-                            Taxable Amount
-                          </Text>
-                          <Text size="xs" fw={600}>
-                            ${totalTaxable.toFixed(2)}
-                          </Text>
-                        </Group>
-                        {hasZeroTaxItems && (
-                          <Group justify="space-between">
-                            <Text size="xs" c="dimmed">
-                              Zero-Rated Amount
-                            </Text>
-                            <Text size="xs" fw={600}>
-                              ${totalZeroTax.toFixed(2)}
-                            </Text>
-                          </Group>
-                        )}
-                        <Group justify="space-between">
-                          <Text size="xs" c="dimmed">
-                            Subtotal
-                          </Text>
-                          <Text size="xs" fw={600}>
-                            ${subtotal.toFixed(2)}
-                          </Text>
-                        </Group>
-                        <Group justify="space-between">
-                          <Text size="xs" c="dimmed">
-                            Total GST
-                          </Text>
-                          <Text size="xs" fw={600}>
-                            ${totalTax.toFixed(2)}
-                          </Text>
-                        </Group>
-                        <Divider my={2} />
-                        <Group justify="space-between">
-                          <Text size="xs" fw={700}>
-                            Total Amount Payable
-                          </Text>
-                          <Text size="sm" fw={700}>
-                            ${totalAmountToPaid.toFixed(2)}
-                          </Text>
-                        </Group>
-                      </Stack>
-                    );
-                  })()}
-                </Stack>
-              </ScrollArea>
-
-              <Divider orientation="vertical" />
-
-              {/* Column 2 (Right): Scrollable Invoice Items Table */}
-              <Box
-                flex={1}
-                miw={0}
-                mih={0}
-                style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}
-              >
-                <Group justify="space-between" align="center" mb="xs">
-                  <Text size="sm" fw={600}>
-                    Invoice Line Items ({invLines.length})
-                  </Text>
-                </Group>
-
-                <ScrollArea
-                  flex={1}
-                  mih={0}
-                  style={{
-                    border: "1px solid var(--mantine-color-default-border)",
-                    borderRadius: "var(--mantine-radius-default)",
-                  }}
-                >
-                  <Table highlightOnHover>
-                    <Table.Thead>
-                      <Table.Tr>
-                        <Table.Th w={115}>SKU</Table.Th>
-                        <Table.Th>Description</Table.Th>
-                        <Table.Th w={95}>Qty (EA)</Table.Th>
-                        <Table.Th w={105}>Unit Price</Table.Th>
-                        <Table.Th w={95}>Tax</Table.Th>
-                        <Table.Th w={105} ta="right">
-                          Amount
-                        </Table.Th>
-                      </Table.Tr>
-                    </Table.Thead>
-                    <Table.Tbody>
-                      {invLines.map((line, idx) => (
-                        <Table.Tr key={idx}>
-                          <Table.Td>
-                            <Text size="xs" ff="monospace" fw={600}>
-                              {line.sku}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" truncate maw={220}>
-                              {line.product_name}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              hideControls
-                              value={line.qty}
-                              onChange={(val) => updateInvLine(idx, { qty: Number(val) || 0 })}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              decimalScale={4}
-                              hideControls
-                              value={line.unit_price}
-                              onChange={(val) =>
-                                updateInvLine(idx, { unit_price: Number(val) || 0 })
-                              }
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <Select
-                              size="xs"
-                              data={["SR9", "SR9i", "ZR"]}
-                              value={line.tax_type || "SR9"}
-                              onChange={(v) =>
-                                updateInvLine(idx, {
-                                  tax_type: v === "SR9i" || v === "ZR" ? v : "SR9",
-                                })
-                              }
-                            />
-                          </Table.Td>
-                          <Table.Td ta="right">
-                            <Text size="xs" fw={600}>
-                              ${(Number(line.qty || 0) * Number(line.unit_price || 0)).toFixed(2)}
-                              {(line.tax_type || "SR9") === "ZR" ? " *" : ""}
-                            </Text>
-                          </Table.Td>
-                        </Table.Tr>
-                      ))}
-                    </Table.Tbody>
-                  </Table>
-                </ScrollArea>
-              </Box>
-            </Flex>
-
-            <Divider my="sm" />
-
-            <Group justify="flex-end">
-              <Button variant="default" onClick={() => setInvModalOrder(null)}>
-                Cancel
-              </Button>
-              <Button
-                loading={saveInvoiceMutation.isPending}
-                disabled={!invNumber.trim() || !effectiveBillingAddress.trim()}
-                onClick={() =>
-                  saveInvoiceMutation.mutate({
-                    docNumber: invModalOrder.doc_number,
-                    invNumber: invNumber.trim(),
-                    billingAddress: effectiveBillingAddress,
-                    items: invLines.filter(
-                      (l) => (l.sku.trim() || l.product_name.trim()) && Number(l.qty || 0) > 0
-                    ),
-                  })
-                }
-              >
-                Generate Invoice
-              </Button>
-            </Group>
-          </>
-        )}
-      </Modal>
-
-      {/* Upload PO Modal (2-Column Fixed Height + Scrollable Table in Column 2) */}
+      {/* Upload PO Modal (Compact Centered — parses file then loads into UnifiedOrderFormModal) */}
       <Modal
         opened={uploadModalOpen}
-        onClose={resetUploadModal}
-        title="Upload Buyer Purchase Order"
-        size="92%"
-        centered
-        styles={{
-          content: { overflow: "hidden" },
-          body: {
-            height: "78vh",
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          },
+        onClose={() => {
+          if (!isParsingPo) resetUploadModal();
         }}
+        title="Upload PO"
+        size="sm"
+        centered
       >
-        <Flex flex={1} mih={0} gap="md" style={{ overflow: "hidden" }}>
-          {/* Column 1: Buyer, PDF Upload, PO Header & Delivery Location */}
-          <ScrollArea w={405} style={{ flexShrink: 0 }} type="auto">
-            <Stack gap="sm" pr="md">
-              <Select
-                label="Buyer"
-                placeholder="Select buyer first..."
-                searchable
-                nothingFoundMessage="No buyer found"
-                required
-                data={buyerOptions}
-                value={selectedBuyerId}
-                onChange={(val) => {
-                  setSelectedBuyerId(val);
-                  if (val && uploadFile) {
-                    void handleParsePo(uploadFile, val);
-                  }
-                }}
-              />
+        <Stack gap="md">
+          <Select
+            label="Select Buyer"
+            placeholder="Choose buyer..."
+            searchable
+            nothingFoundMessage="No buyer found"
+            required
+            data={buyerOptions}
+            value={selectedBuyerId}
+            onChange={(val) => setSelectedBuyerId(val)}
+          />
 
-              <Group align="flex-end" gap="xs" wrap="nowrap" miw={0}>
-                <FileInput
-                  flex={1}
-                  miw={0}
-                  maw={265}
-                  label="Purchase Order (PDF / Image)"
-                  placeholder="Select PDF or image..."
-                  accept="application/pdf,image/*"
-                  leftSection={<IconUpload size={16} stroke={1.6} />}
-                  styles={{
-                    input: {
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    },
-                  }}
-                  value={uploadFile}
-                  onChange={(file) => {
-                    setUploadFile(file);
-                    if (file && selectedBuyerId) {
-                      void handleParsePo(file, selectedBuyerId);
-                    }
-                  }}
-                />
-                <Button
-                  style={{ flexShrink: 0 }}
-                  loading={isParsingPo}
-                  disabled={!selectedBuyerId || !uploadFile}
-                  onClick={() => void handleParsePo()}
-                >
-                  Read PO
-                </Button>
-              </Group>
+          <FileInput
+            label="Select File to Upload"
+            placeholder="Select PDF or image..."
+            required
+            accept="application/pdf,image/*"
+            leftSection={<IconUpload size={16} stroke={1.6} />}
+            value={uploadFile}
+            onChange={(file) => setUploadFile(file)}
+          />
 
-              {activeDraft && (
-                <>
-                  {activeDraft.buyer_mismatch && (
-                    <Box
-                      p="xs"
-                      style={{
-                        border: "1px solid var(--mantine-color-red-5)",
-                        backgroundColor: "rgba(250, 82, 82, 0.08)",
-                        borderRadius: "var(--mantine-radius-default)",
-                      }}
-                    >
-                      <Group gap={6} wrap="nowrap" align="flex-start">
-                        <IconAlertTriangle
-                          size={15}
-                          color="var(--mantine-color-red-6)"
-                          style={{ flexShrink: 0, marginTop: 2 }}
-                        />
-                        <Stack gap={6} flex={1}>
-                          <Text size="xs" c="red" fw={700}>
-                            Wrong Buyer Detected
-                          </Text>
-                          <Text size="xs" c="red">
-                            PO shows &ldquo;{activeDraft.detected_buyer_name || activeDraft.po_buyer_name}&rdquo;, but selected buyer is &ldquo;{selectedBuyer?.buyer_name}&rdquo;.
-                          </Text>
-                          {activeDraft.detected_buyer_id && uploadFile && (
-                            <Button
-                              size="compact-xs"
-                              color="red"
-                              variant="light"
-                              onClick={() => {
-                                const nextBuyerId = activeDraft.detected_buyer_id!;
-                                setSelectedBuyerId(nextBuyerId);
-                                void handleParsePo(uploadFile, nextBuyerId);
-                              }}
-                            >
-                              Switch to {activeDraft.detected_buyer_name} &amp; Re-read
-                            </Button>
-                          )}
-                        </Stack>
-                      </Group>
-                    </Box>
-                  )}
-
-                  {hasListingSheet === false && (
-                    <Box
-                      p="xs"
-                      style={{
-                        border: "1px solid var(--mantine-color-yellow-6)",
-                        backgroundColor: "rgba(250, 176, 5, 0.08)",
-                        borderRadius: "var(--mantine-radius-default)",
-                      }}
-                    >
-                      <Stack gap={6}>
-                        <Text size="xs" fw={700}>
-                          No Listing Sheet Found
-                        </Text>
-                        <Text size="xs" c="dimmed">
-                          {selectedBuyer?.buyer_name} has no listing sheet yet. Create one now or assign SKUs manually.
-                        </Text>
-                        <Button
-                          size="compact-xs"
-                          variant="default"
-                          loading={isCreatingSheet}
-                          onClick={() => void handleCreateListingSheet()}
-                        >
-                          Create Listing Sheet
-                        </Button>
-                      </Stack>
-                    </Box>
-                  )}
-
-                  <Divider />
-
-                  {/* Multi-PO Left / Right Switcher */}
-                  <Group justify="space-between" align="center">
-                    {draftPos.length > 1 ? (
-                      <Group gap={4}>
-                        <ActionIcon
-                          size="sm"
-                          variant="default"
-                          disabled={activeDraftIdx === 0}
-                          aria-label="Previous PO"
-                          onClick={() => setActiveDraftIdx((i) => Math.max(0, i - 1))}
-                        >
-                          <IconChevronLeft size={14} />
-                        </ActionIcon>
-                        <Text size="xs" fw={700} px={6}>
-                          PO {activeDraftIdx + 1} of {draftPos.length}
-                        </Text>
-                        <ActionIcon
-                          size="sm"
-                          variant="default"
-                          disabled={activeDraftIdx >= draftPos.length - 1}
-                          aria-label="Next PO"
-                          onClick={() =>
-                            setActiveDraftIdx((i) => Math.min(draftPos.length - 1, i + 1))
-                          }
-                        >
-                          <IconChevronRight size={14} />
-                        </ActionIcon>
-                      </Group>
-                    ) : (
-                      <Text size="xs" fw={600}>
-                        Draft PO Details
-                      </Text>
-                    )}
-                    <Text size="xs" c="dimmed">
-                      Pages: {activeDraft.page_numbers.join(", ") || "-"}
-                    </Text>
-                  </Group>
-
-                  <Group grow>
-                    <TextInput
-                      label="PO Number"
-                      required
-                      value={activeDraft.purchase_order_number}
-                      error={
-                        activeDraft.already_exists
-                          ? "PO number already exists in B2B Orders"
-                          : draftPos.filter(
-                                (p) =>
-                                  p.purchase_order_number.trim().toUpperCase() ===
-                                  activeDraft.purchase_order_number.trim().toUpperCase()
-                              ).length > 1
-                            ? "Duplicate PO number in this upload"
-                            : undefined
-                      }
-                      onChange={(e) =>
-                        updateDraftPo({
-                          purchase_order_number: e.currentTarget.value,
-                          already_exists: false,
-                        })
-                      }
-                    />
-                    <TextInput
-                      label="Delivery Date"
-                      type="date"
-                      value={activeDraft.delivery_date}
-                      onChange={(e) => updateDraftPo({ delivery_date: e.currentTarget.value })}
-                    />
-                  </Group>
-
-                  <Divider label="Delivery Location" labelPosition="left" />
-
-                  <Text size="xs" c={activeDraft.matched_address_id ? "green" : "orange"} fw={600}>
-                    {activeDraft.matched_address_id
-                      ? `Matched Chain Address${activeDraft.matched_chain_name ? ` (${activeDraft.matched_chain_name})` : ""}`
-                      : "New / Unmatched Delivery Address"}
-                  </Text>
-
-                  {addressOptions.length > 0 && (
-                    <Select
-                      label="Select Saved Chain Address"
-                      placeholder="Auto-matched or choose outlet/DC..."
-                      searchable
-                      clearable
-                      data={addressOptions}
-                      value={activeDraft.matched_address_id}
-                      onChange={(addrId) => {
-                        const found = savedAddresses.find((a) => a.id === addrId);
-                        if (found) {
-                          const chName =
-                            savedChains.find((c) => c.id === found.chain_id)?.chain_name || null;
-                          updateDraftPo({
-                            matched_address_id: found.id,
-                            matched_chain_name: chName,
-                            location_name: found.location_name,
-                            delivery_address: found.address,
-                            postal_code: found.postal_code,
-                          });
-                        } else {
-                          updateDraftPo({
-                            matched_address_id: null,
-                            matched_chain_name: null,
-                          });
-                        }
-                      }}
-                    />
-                  )}
-
-                  <Group gap="xs" wrap="nowrap" align="flex-end">
-                    <TextInput
-                      flex={1}
-                      label="Delivery To / Location Name"
-                      placeholder="Outlet or DC name"
-                      value={activeDraft.location_name}
-                      onChange={(e) => updateDraftPo({ location_name: e.currentTarget.value })}
-                    />
-                    <TextInput
-                      w={110}
-                      label="Postal Code"
-                      placeholder="6 digits"
-                      value={activeDraft.postal_code}
-                      onChange={(e) => updateDraftPo({ postal_code: e.currentTarget.value })}
-                    />
-                  </Group>
-
-                  <Textarea
-                    label="Delivery Address"
-                    placeholder="Street & unit number"
-                    rows={2}
-                    value={activeDraft.delivery_address}
-                    onChange={(e) =>
-                      updateDraftPo({ delivery_address: e.currentTarget.value })
-                    }
-                  />
-
-                  {/* Save New Address when unmatched */}
-                  {!activeDraft.matched_address_id &&
-                    (activeDraft.location_name.trim() || activeDraft.delivery_address.trim()) && (
-                      <Box
-                        p="xs"
-                        style={{
-                          border: "1px dashed var(--mantine-color-default-border)",
-                          borderRadius: "var(--mantine-radius-default)",
-                        }}
-                      >
-                        <Text size="xs" fw={600} mb={6}>
-                          Save New Address to Buyer Registry
-                        </Text>
-                        <Stack gap="xs">
-                          <Group grow>
-                            <Select
-                              size="xs"
-                              placeholder="Select Chain..."
-                              searchable
-                              data={chainOptions}
-                              value={saveAddrChainId}
-                              onChange={setSaveAddrChainId}
-                            />
-                            <Select
-                              size="xs"
-                              data={["Outlet", "DC"]}
-                              value={saveAddrLocType}
-                              onChange={(v) => setSaveAddrLocType(v === "DC" ? "DC" : "Outlet")}
-                              maw={100}
-                            />
-                          </Group>
-                          <Button
-                            size="xs"
-                            variant="default"
-                            loading={isSavingNewAddr}
-                            disabled={!saveAddrChainId}
-                            onClick={() => void handleSaveNewAddress()}
-                          >
-                            Save New Address
-                          </Button>
-                        </Stack>
-                      </Box>
-                    )}
-                </>
-              )}
-            </Stack>
-          </ScrollArea>
-
-          <Divider orientation="vertical" />
-
-          {/* Column 2: Fixed-height Scrollable PO Line Items Table */}
-          <Box
-            flex={1}
-            miw={0}
-            mih={0}
-            style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}
-          >
-            <Group justify="space-between" align="center" mb="xs">
-              <Text size="sm" fw={600}>
-                PO Line Items{activeDraft ? ` (${activeDraft.items.length})` : ""}
-              </Text>
-            </Group>
-
-            {isParsingPo ? (
-              <Center flex={1}>
-                <Stack align="center" gap="xs">
-                  <Loader size="sm" />
-                  <Text size="xs" c="dimmed">
-                    Reading PO PDF with OCR, matching Buyer SKUs &amp; delivery address...
-                  </Text>
-                </Stack>
-              </Center>
-            ) : !activeDraft ? (
-              <Center
-                flex={1}
-                style={{
-                  border: "1px dashed var(--mantine-color-default-border)",
-                  borderRadius: "var(--mantine-radius-default)",
-                }}
-              >
-                <Text size="xs" c="dimmed">
-                  Select a Buyer and upload a PO PDF on the left to preview extracted items.
-                </Text>
-              </Center>
-            ) : (
-              <ScrollArea
-                flex={1}
-                mih={0}
-                style={{
-                  border: "1px solid var(--mantine-color-default-border)",
-                  borderRadius: "var(--mantine-radius-default)",
-                }}
-              >
-                <Table highlightOnHover>
-                  <Table.Thead>
-                    <Table.Tr>
-                      <Table.Th w={115}>Buyer SKU</Table.Th>
-                      <Table.Th>Our SKU / Product</Table.Th>
-                      <Table.Th w={105}>PO Qty / Pack</Table.Th>
-                      <Table.Th w={90}>Qty (EA)</Table.Th>
-                      <Table.Th w={105}>Price (EA)</Table.Th>
-                      <Table.Th w={90} ta="center">
-                        Exclude DO
-                      </Table.Th>
-                    </Table.Tr>
-                  </Table.Thead>
-                  <Table.Tbody>
-                    {activeDraft.items.map((line, idx) => {
-                      const isMissingSku = !line.exclude_from_do && (!line.sku || !line.sku.trim());
-                      const isRegisteredInListing =
-                        line.matched_via === "buyer_sku" || line.matched_via === "ean13_listing";
-                      const isEditingThisSku =
-                        editingSkuCell?.poIdx === activeDraftIdx &&
-                        editingSkuCell?.lineIdx === idx;
-                      return (
-                        <Table.Tr
-                          key={idx}
-                          style={{
-                            opacity: line.exclude_from_do ? 0.55 : 1,
-                            backgroundColor: isMissingSku
-                              ? "rgba(250, 82, 82, 0.08)"
-                              : undefined,
-                          }}
-                        >
-                          <Table.Td>
-                            <Text size="xs" ff="monospace" fw={600}>
-                              {line.buyer_sku || "-"}
-                            </Text>
-                            {line.ean13 && (
-                              <Text fz={10} c="dimmed" ff="monospace">
-                                {line.ean13}
-                              </Text>
-                            )}
-                          </Table.Td>
-                          <Table.Td>
-                            {line.sku && !isEditingThisSku ? (
-                              <Box>
-                                <Group justify="space-between" gap="xs" wrap="nowrap">
-                                  <Text size="xs" ff="monospace" fw={600}>
-                                    {line.sku}
-                                  </Text>
-                                  {!isRegisteredInListing && (
-                                    <Group gap={4} wrap="nowrap">
-                                      <Button
-                                        size="compact-xs"
-                                        variant="light"
-                                        color="teal"
-                                        loading={registeringLineKey === `${activeDraftIdx}:${idx}`}
-                                        onClick={async () => {
-                                          if (!selectedBuyerId || !line.sku) return;
-                                          const key = `${activeDraftIdx}:${idx}`;
-                                          setRegisteringLineKey(key);
-                                          try {
-                                            const res = await quickRegisterBuyerListingItem({
-                                              buyer_id: selectedBuyerId,
-                                              buyer_name: selectedBuyer?.buyer_name,
-                                              product_sku: line.sku,
-                                              product_name: line.product_name || line.description,
-                                              buyer_sku: line.buyer_sku || "",
-                                              buyer_price: Number(line.unit_price) || 0,
-                                              uom: line.raw_uom || "CTN",
-                                              action_by: actorName,
-                                            });
-                                            updateDraftLine(idx, {
-                                              matched: true,
-                                              matched_via: "buyer_sku",
-                                            });
-                                            setHasListingSheet(true);
-                                            queryClient.invalidateQueries({ queryKey: ["buyer-price-sheets"] });
-                                            queryClient.invalidateQueries({ queryKey: ["buyer-listing-items"] });
-                                            notifications.show({
-                                              color: "green",
-                                              title: res.created_sheet
-                                                ? "Listing Sheet Created & Item Registered"
-                                                : "Registered to Listing",
-                                              message: `${line.sku} saved to ${res.sheet_name}.`,
-                                            });
-                                          } catch (err) {
-                                            notifications.show({
-                                              color: "red",
-                                              title: "Register Failed",
-                                              message:
-                                                err instanceof Error ? err.message : "Failed to register item",
-                                            });
-                                          } finally {
-                                            setRegisteringLineKey(null);
-                                          }
-                                        }}
-                                      >
-                                        + Listing
-                                      </Button>
-                                      <Button
-                                        size="compact-xs"
-                                        variant="subtle"
-                                        onClick={() =>
-                                          setEditingSkuCell({ poIdx: activeDraftIdx, lineIdx: idx })
-                                        }
-                                      >
-                                        Change
-                                      </Button>
-                                    </Group>
-                                  )}
-                                </Group>
-                                <Text size="xs" c="dimmed" truncate maw={240}>
-                                  {line.product_name || line.description}
-                                </Text>
-                              </Box>
-                            ) : (
-                              <Stack gap={4}>
-                                {!line.sku && (
-                                  <Group gap={4} wrap="nowrap">
-                                    <IconAlertTriangle size={13} color="var(--mantine-color-red-6)" />
-                                    <Text fz={11} c="red" fw={600}>
-                                      Not in listing — assign SKU
-                                    </Text>
-                                  </Group>
-                                )}
-                                <Group gap={4} wrap="nowrap">
-                                  <Select
-                                    flex={1}
-                                    size="xs"
-                                    placeholder="Select Our SKU..."
-                                    searchable
-                                    data={catalogOptions}
-                                    value={line.sku}
-                                    onChange={(val) => {
-                                      const found = catalogProducts.find((p) => p.sku === val);
-                                      updateDraftLine(idx, {
-                                        sku: val,
-                                        matched: Boolean(val),
-                                        product_name: found?.product_name || line.description,
-                                      });
-                                      setEditingSkuCell(null);
-                                    }}
-                                  />
-                                  {isEditingThisSku && (
-                                    <Button
-                                      size="compact-xs"
-                                      variant="default"
-                                      onClick={() => setEditingSkuCell(null)}
-                                    >
-                                      Cancel
-                                    </Button>
-                                  )}
-                                </Group>
-                              </Stack>
-                            )}
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs">
-                              {line.raw_qty} {line.raw_uom}
-                              {line.packing > 1 ? ` × ${line.packing}` : ""}
-                            </Text>
-                            <Text fz={10} c="dimmed">
-                              Total: ${Number(line.total_amount || 0).toFixed(2)}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              hideControls
-                              value={line.qty}
-                              onChange={(val) => {
-                                const nextQty = Number(val) || 0;
-                                const nextUnit =
-                                  nextQty > 0 && line.total_amount > 0
-                                    ? Number((line.total_amount / nextQty).toFixed(4))
-                                    : line.unit_price;
-                                updateDraftLine(idx, { qty: nextQty, unit_price: nextUnit });
-                              }}
-                            />
-                          </Table.Td>
-                          <Table.Td>
-                            <NumberInput
-                              size="xs"
-                              min={0}
-                              decimalScale={4}
-                              hideControls
-                              value={line.unit_price}
-                              onChange={(val) =>
-                                updateDraftLine(idx, { unit_price: Number(val) || 0 })
-                              }
-                            />
-                          </Table.Td>
-                          <Table.Td ta="center">
-                            <Center>
-                              <Checkbox
-                                checked={Boolean(line.exclude_from_do)}
-                                onChange={(e) =>
-                                  updateDraftLine(idx, {
-                                    exclude_from_do: e.currentTarget.checked,
-                                  })
-                                }
-                              />
-                            </Center>
-                          </Table.Td>
-                        </Table.Tr>
-                      );
-                    })}
-                  </Table.Tbody>
-                </Table>
-              </ScrollArea>
-            )}
-          </Box>
-        </Flex>
-
-        <Divider my="sm" />
-
-        {(() => {
-          const activeUnmatched = activeDraft
-            ? activeDraft.items.filter((it) => !it.exclude_from_do && (!it.sku || !it.sku.trim()))
-                .length
-            : 0;
-          const poCounts = new Map<string, number>();
-          for (const p of draftPos) {
-            const k = p.purchase_order_number.trim().toUpperCase();
-            if (k) poCounts.set(k, (poCounts.get(k) || 0) + 1);
-          }
-          const activePoKey = activeDraft?.purchase_order_number.trim().toUpperCase() || "";
-          const activeDuplicatePo = Boolean(
-            activeDraft && (activeDraft.already_exists || (poCounts.get(activePoKey) || 0) > 1)
-          );
-          const anyDuplicatePo = draftPos.some(
-            (p) =>
-              p.already_exists ||
-              (poCounts.get(p.purchase_order_number.trim().toUpperCase()) || 0) > 1
-          );
-
-          return (
-            <Group justify="space-between" align="center">
-              <Box>
-                {anyDuplicatePo ? (
-                  <Text size="xs" c="red" fw={600}>
-                    Duplicate or existing PO number detected — update or register non-duplicate POs only.
-                  </Text>
-                ) : unmatchedDraftCount > 0 ? (
-                  <Text size="xs" c="red" fw={600}>
-                    {unmatchedDraftCount} item{unmatchedDraftCount === 1 ? "" : "s"} missing Our SKU — assign SKU or tick Exclude DO before registering.
-                  </Text>
-                ) : null}
-              </Box>
-              <Group>
-                <Button variant="default" onClick={resetUploadModal}>
-                  Cancel
-                </Button>
-                {draftPos.length > 1 && activeDraft && (
-                  <Button
-                    variant="default"
-                    loading={registerSinglePoMutation.isPending}
-                    disabled={
-                      !activeDraft.purchase_order_number.trim() ||
-                      activeUnmatched > 0 ||
-                      activeDuplicatePo
-                    }
-                    onClick={() => registerSinglePoMutation.mutate(activeDraft)}
-                  >
-                    Register This PO
-                  </Button>
-                )}
-                <Button
-                  loading={registerDraftPosMutation.isPending}
-                  disabled={
-                    draftPos.length === 0 ||
-                    unmatchedDraftCount > 0 ||
-                    anyDuplicatePo ||
-                    draftPos.some((p) => !p.purchase_order_number.trim())
-                  }
-                  onClick={() => registerDraftPosMutation.mutate()}
-                >
-                  {draftPos.length > 1 ? `Register All (${draftPos.length} POs)` : "Register PO"}
-                </Button>
-              </Group>
-            </Group>
-          );
-        })()}
+          <Group justify="flex-end" gap="xs" mt="xs">
+            <Button
+              variant="default"
+              disabled={isParsingPo}
+              onClick={resetUploadModal}
+            >
+              Cancel
+            </Button>
+            <Button
+              loading={isParsingPo}
+              disabled={!selectedBuyerId || !uploadFile}
+              onClick={() => void handleParsePo()}
+            >
+              Continue
+            </Button>
+          </Group>
+        </Stack>
       </Modal>
 
       {/* Delete Purchase Order Confirmation Modal */}
@@ -5406,6 +5011,91 @@ export function B2BOrdersPage() {
           </Group>
         </Stack>
       </Modal>
+
+      {/* Unified B2B PO Modal (Upload PO Pre-filled, Custom Order, and Edit PO) */}
+      <UnifiedOrderFormModal
+        opened={unifiedPoOpen}
+        onClose={() => {
+          if (saveUnifiedPoMutation.isPending) return;
+          setUnifiedPoOpen(false);
+          if (unifiedPoMode === "upload") {
+            resetUploadModal();
+          }
+        }}
+        title={
+          unifiedPoMode === "upload"
+            ? `Upload PO${draftPos.length > 1 ? ` (${activeDraftIdx + 1} of ${draftPos.length})` : ""}`
+            : unifiedPoMode === "edit" && editingOrderDocNumber
+              ? `Edit Purchase Order (${editingOrderDocNumber})`
+              : "Create Custom Order"
+        }
+        submitLabel={
+          unifiedPoMode === "edit"
+            ? "Save PO"
+            : unifiedPoMode === "upload"
+              ? draftPos.length > 1
+                ? "Register PO & Next"
+                : "Register PO"
+              : "Create PO"
+        }
+        submitLoading={saveUnifiedPoMutation.isPending}
+        showPoFields
+        lockAccount={unifiedPoMode === "edit"}
+        headerNotice={
+          unifiedPoMode === "upload" && (draftPos.length > 1 || draftPos[activeDraftIdx]?.already_exists) ? (
+            <Stack gap={6} mb={4}>
+              {draftPos[activeDraftIdx]?.already_exists && (
+                <Text size="xs" c="red" fw={600}>
+                  PO &ldquo;{draftPos[activeDraftIdx].purchase_order_number}&rdquo; already exists in the system.
+                </Text>
+              )}
+              {draftPos.length > 1 && (
+                <Group justify="space-between" align="center">
+                  <Text size="xs" fw={600}>
+                    PO {activeDraftIdx + 1} of {draftPos.length}
+                  </Text>
+                  <Group gap={6}>
+                    <Button
+                      size="xs"
+                      variant="default"
+                      disabled={activeDraftIdx <= 0}
+                      onClick={() => {
+                        const prevIdx = Math.max(0, activeDraftIdx - 1);
+                        setActiveDraftIdx(prevIdx);
+                        if (selectedBuyerId && draftPos[prevIdx]) {
+                          setUnifiedPoInitialValue(buildDraftInitialValue(draftPos[prevIdx], selectedBuyerId));
+                        }
+                      }}
+                    >
+                      Prev
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="default"
+                      disabled={activeDraftIdx >= draftPos.length - 1}
+                      onClick={() => {
+                        const nextIdx = Math.min(draftPos.length - 1, activeDraftIdx + 1);
+                        setActiveDraftIdx(nextIdx);
+                        if (selectedBuyerId && draftPos[nextIdx]) {
+                          setUnifiedPoInitialValue(buildDraftInitialValue(draftPos[nextIdx], selectedBuyerId));
+                        }
+                      }}
+                    >
+                      Next
+                    </Button>
+                  </Group>
+                </Group>
+              )}
+            </Stack>
+          ) : undefined
+        }
+        initialValue={unifiedPoInitialValue}
+        buyers={unifiedBuyers}
+        catalogProducts={unifiedCatalogProducts}
+        getCatalogPrice={getUnifiedCatalogPrice}
+        onBuyerChange={(buyerId) => setUnifiedActiveBuyerId(buyerId)}
+        onSubmit={(val) => saveUnifiedPoMutation.mutate(val)}
+      />
     </Stack>
       )}
     </Paper>

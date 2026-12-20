@@ -1,5 +1,5 @@
 {
-  "name": "ib-p12-web",
+  "name": "orbit-panel",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -26,9 +26,11 @@
     "@tiptap/pm": "^3.35.2",
     "@tiptap/react": "^3.35.2",
     "@tiptap/starter-kit": "^3.35.2",
+    "@types/leaflet": "^1.9.23",
     "firebase": "^11.0.2",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.9",
+    "leaflet": "^1.9.4",
     "mammoth": "^1.13.1",
     "pdfjs-dist": "^6.5.438",
     "qrcode": "^1.5.4",

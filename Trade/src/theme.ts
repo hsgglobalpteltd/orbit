@@ -1,4 +1,4 @@
-import { createTheme, NavLink, Tooltip, type MantineColorsTuple } from "@mantine/core";
+import { Anchor, createTheme, NavLink, Tooltip, type MantineColorsTuple } from "@mantine/core";
 
 const hsg: MantineColorsTuple = [
   "#f2f5f0",
@@ -38,6 +38,11 @@ export const theme = createTheme({
         fz: "xs",
         px: 8,
         py: 3,
+      },
+    }),
+    Anchor: Anchor.extend({
+      defaultProps: {
+        underline: "never",
       },
     }),
   },

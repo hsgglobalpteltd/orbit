@@ -35,11 +35,11 @@ export const NAV_SECTIONS: NavSection[] = [
     icon: IconShoppingCart,
     links: [
       { label: "Manage Fulfillment", to: "/orders/manage" },
-      { label: "B2B Orders", to: "/orders/b2b" },
-      { label: "Non-Sales Orders", to: "/orders/non-sales" },
-      { label: "B2C Orders", to: "/orders/b2c" },
-      { label: "Tiktok Orders", to: "/orders/tiktok" },
+      { label: "Trade Orders", to: "/orders/trade" },
       { label: "Consignment Orders", to: "/orders/consignment" },
+      { label: "Retail Orders", to: "/orders/retail" },
+      { label: "Tiktok Orders", to: "/orders/tiktok" },
+      { label: "Non-Sales Orders", to: "/orders/non-sales" },
     ],
   },
   {
@@ -59,6 +59,7 @@ export const NAV_SECTIONS: NavSection[] = [
     icon: IconPackage,
     links: [
       { label: "Catalog Products", to: "/trade/catalog-products" },
+      { label: "Retail Products", to: "/goods/retail-products" },
       { label: "TikTok Products", to: "/goods/tiktok-products" },
       { label: "Consignment Products", to: "/goods/consignment-products" },
     ],
@@ -90,6 +91,8 @@ export const NAV_SECTIONS: NavSection[] = [
     icon: IconFiles,
     links: [
       { label: "Documents", to: "/documents" },
+      { label: "Tax Invoices", to: "/documents/tax-invoices" },
+      { label: "Credit Notes", to: "/documents/credit-notes" },
       { label: "Letterhead", to: "/documents/letterhead" },
     ],
   },
@@ -98,10 +101,9 @@ export const NAV_SECTIONS: NavSection[] = [
     label: "Settings",
     icon: IconSettings,
     links: [
-      { label: "My Account", to: "/account" },
-      { label: "Users & Permissions", to: "/settings/users" },
-      { label: "TikTok", to: "/settings/tiktok" },
-      { label: "General", to: "/settings" },
+      { label: "My Account", to: "/setting/account" },
+      { label: "Users & Permissions", to: "/setting/users" },
+      { label: "System", to: "/setting/system" },
     ],
   },
 ];

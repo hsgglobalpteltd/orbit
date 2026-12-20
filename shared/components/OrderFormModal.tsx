@@ -7,6 +7,7 @@ export interface OrderFormModalProps {
   title: string;
   leftTitle?: string;
   rightTitle?: string;
+  rightHeaderAction?: ReactNode;
   leftContent: ReactNode;
   rightContent: ReactNode;
   submitLabel: string;
@@ -29,6 +30,7 @@ export function OrderFormModal({
   title,
   leftTitle,
   rightTitle,
+  rightHeaderAction,
   leftContent,
   rightContent,
   submitLabel,
@@ -79,10 +81,17 @@ export function OrderFormModal({
 
         {/* Column 2 (Right): Product Selector & Line Items Table */}
         <Stack flex={1} mih={0} gap="xs" style={{ overflow: "hidden", minWidth: 0 }}>
-          {rightTitle && (
-            <Text size="xs" fw={700} tt="uppercase" c="dimmed">
-              {rightTitle}
-            </Text>
+          {(rightTitle || rightHeaderAction) && (
+            <Group justify="space-between" align="center" wrap="nowrap">
+              {rightTitle ? (
+                <Text size="xs" fw={700} tt="uppercase" c="dimmed">
+                  {rightTitle}
+                </Text>
+              ) : (
+                <Box />
+              )}
+              {rightHeaderAction}
+            </Group>
           )}
           {rightContent}
         </Stack>

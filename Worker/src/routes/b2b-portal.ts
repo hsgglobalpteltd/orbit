@@ -19,7 +19,7 @@ import type { CatalogProductRecord } from "./catalog-products";
 import { hashPassword, verifyPassword } from "./auth";
 import { uploadPickerProofToR2 } from "./picker";
 import { loadDocumentsFromKv } from "./documents";
-import { generateRunningDocNumber, type OrderRecord } from "./orders";
+import { generateRunningDocNumber, type OrderRecord } from "./orders-trade";
 import type { SupplierContactRecord, SupplierRegistryRecord } from "./suppliers";
 
 export const b2bPortalRoutes = new Hono<AppEnv>();

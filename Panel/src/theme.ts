@@ -1,4 +1,4 @@
-import { createTheme, NavLink, Tooltip, type MantineColorsTuple } from "@mantine/core";
+import { Anchor, createTheme, NavLink, Tooltip, type MantineColorsTuple } from "@mantine/core";
 
 /**
  * Official HSG Global forest-green palette anchored on #1C2818.
@@ -45,6 +45,11 @@ export const theme = createTheme({
         fz: "xs",
         px: 8,
         py: 3,
+      },
+    }),
+    Anchor: Anchor.extend({
+      defaultProps: {
+        underline: "never",
       },
     }),
   },

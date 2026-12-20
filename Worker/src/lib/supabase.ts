@@ -20,6 +20,64 @@ export interface SupabasePagedResult<T> {
   total: number;
 }
 
+const MF_ONLY_ORDER_COLS = new Set([
+  "fulfillment_status",
+  "fulfillment_type",
+  "last_handled_by",
+  "pod_details",
+  "lat_lng",
+]);
+
+function normalizeOrderTableAndOptions(
+  tableName: string,
+  options: SupabaseQueryOptions
+): { table: string; opts: SupabaseQueryOptions } {
+  const table =
+    tableName === "orders"
+      ? "orders_delivery"
+      : tableName === "consignment_orders"
+        ? "orders_consignment"
+        : tableName;
+  if (table !== "orders_delivery") return { table, opts: options };
+
+  const opts: SupabaseQueryOptions = { ...options };
+  if (opts.select) {
+    const cleaned = opts.select
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s && !MF_ONLY_ORDER_COLS.has(s));
+    opts.select = cleaned.length > 0 ? cleaned.join(",") : "*";
+  }
+  if (opts.filters) {
+    const nextFilters: Record<string, string | number | boolean> = {};
+    for (const [k, v] of Object.entries(opts.filters)) {
+      if (!MF_ONLY_ORDER_COLS.has(k)) nextFilters[k] = v;
+    }
+    opts.filters = nextFilters;
+  }
+  if (Array.isArray(opts.rawParams)) {
+    opts.rawParams = opts.rawParams.filter((p) => {
+      const col = p.split("=")[0]?.trim() || "";
+      return !MF_ONLY_ORDER_COLS.has(col);
+    });
+  }
+  if (opts.body && typeof opts.body === "object") {
+    const stripObj = (o: Record<string, unknown>) => {
+      const copy: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(o)) {
+        if (!MF_ONLY_ORDER_COLS.has(k)) copy[k] = v;
+      }
+      return copy;
+    };
+    opts.body = Array.isArray(opts.body)
+      ? opts.body.map((item) =>
+          item && typeof item === "object" ? stripObj(item as Record<string, unknown>) : item
+        )
+      : stripObj(opts.body as Record<string, unknown>);
+  }
+  return { table, opts };
+}
+
 function buildSupabaseUrl(
   env: SupabaseEnv,
   tableName: string,
@@ -68,8 +126,9 @@ export async function supabaseQuery<T = unknown>(
   tableName: string,
   options: SupabaseQueryOptions = {}
 ): Promise<T | null> {
-  const method = options.method || "GET";
-  const url = buildSupabaseUrl(env, tableName, options);
+  const { table, opts } = normalizeOrderTableAndOptions(tableName, options);
+  const method = opts.method || "GET";
+  const url = buildSupabaseUrl(env, table, opts);
 
   const headers: Record<string, string> = {
     apikey: env.SUPABASE_SERVICE_ROLE_KEY,
@@ -84,19 +143,19 @@ export async function supabaseQuery<T = unknown>(
   const res = await fetch(url, {
     method,
     headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
   });
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Supabase ${method} ${tableName} failed (${res.status}): ${errText}`);
+    throw new Error(`Supabase ${method} ${table} failed (${res.status}): ${errText}`);
   }
 
   const text = await res.text();
   if (!text) return null;
 
   const data = JSON.parse(text);
-  if (options.single && Array.isArray(data)) {
+  if (opts.single && Array.isArray(data)) {
     return (data[0] ?? null) as T | null;
   }
   return data as T;
@@ -186,6 +245,130 @@ export async function cachedTableMirror<T>(
   return cachedKvValue<T>(env, `table:${tableName}`, 0, loader);
 }
 
+export const SYNC_MODULES = [
+  "orders_active",
+  "fulfillment",
+  "returns",
+  "consignment",
+  "invoices",
+  "catalog",
+  "buyers",
+  "suppliers",
+  "warehouse",
+  "tiktok",
+] as const;
+
+export type SyncModule = (typeof SYNC_MODULES)[number];
+
+const TABLE_TO_MODULES: Record<string, SyncModule[]> = {
+  orders_delivery: ["orders_active"],
+  orders_delivery_300: ["orders_active"],
+  orders: ["orders_active"],
+  b2c_outputs: ["orders_active"],
+  orders_fulfillment: ["fulfillment"],
+  orders_fulfillment_hydrated: ["fulfillment"],
+  driver_logs: ["fulfillment"],
+  orders_return: ["returns"],
+  return_orders: ["returns"],
+  orders_consignment: ["consignment"],
+  consignment_orders: ["consignment"],
+  consignment_ledger: ["consignment"],
+  consignment_scan_sales: ["consignment"],
+  consignment_sheets: ["consignment"],
+  invoices: ["invoices"],
+  credit_notes: ["invoices"],
+  accounting_docs: ["invoices"],
+  catalog_products: ["catalog"],
+  retail_products: ["catalog"],
+  buyer_listing_items: ["catalog"],
+  buyers: ["buyers"],
+  buyer_chains: ["buyers"],
+  buyer_registries: ["buyers"],
+  buyer_addresses: ["buyers"],
+  buyer_contacts: ["buyers"],
+  buyer_price_sheets: ["buyers"],
+  buyer_payment_terms: ["buyers"],
+  suppliers: ["suppliers"],
+  supplier_brands: ["suppliers"],
+  supplier_contacts: ["suppliers"],
+  supplier_listing_items: ["suppliers"],
+  warehouse_stock_ledger: ["warehouse"],
+  warehouse_transactions: ["warehouse"],
+  warehouse_grn: ["warehouse"],
+  warehouse_dispose_records: ["warehouse"],
+  warehouse_supplier_orders: ["warehouse"],
+  warehouse_supplier_documents: ["warehouse"],
+  warehouse_supplier_payments: ["warehouse"],
+  tiktok_orders: ["tiktok"],
+  tiktok_orders_recent: ["tiktok"],
+  tiktok_orders_output: ["tiktok"],
+  warehouse_tiktok_outputs: ["tiktok"],
+  tiktok_sales_compiled: ["tiktok"],
+};
+
+export function resolveModulesForTables(tableNames: string[]): SyncModule[] {
+  const set = new Set<SyncModule>();
+  for (const raw of tableNames) {
+    const clean = raw.replace(/^table:/, "").trim();
+    const mapped = TABLE_TO_MODULES[clean];
+    if (mapped) {
+      for (const m of mapped) set.add(m);
+    }
+  }
+  return Array.from(set);
+}
+
+export async function bumpSyncVersions(
+  env: SupabaseEnv & { CACHE_KV?: KVNamespace },
+  modules: SyncModule[]
+): Promise<void> {
+  if (modules.length === 0) return;
+  const nowStr = String(Date.now());
+  const nowNum = Number(nowStr);
+  await Promise.all(
+    modules.map(async (mod) => {
+      const key = `ver:${mod}`;
+      memoryCache.set(key, { expiresAt: nowNum + 10_000, value: nowNum });
+      if (env.CACHE_KV) {
+        try {
+          await env.CACHE_KV.put(key, nowStr);
+        } catch {
+          // Non-fatal
+        }
+      }
+    })
+  );
+}
+
+export async function readAllSyncVersions(
+  env: SupabaseEnv & { CACHE_KV?: KVNamespace }
+): Promise<Record<SyncModule, number>> {
+  const now = Date.now();
+  const result = {} as Record<SyncModule, number>;
+  await Promise.all(
+    SYNC_MODULES.map(async (mod) => {
+      const key = `ver:${mod}`;
+      const mem = memoryCache.get(key);
+      if (mem && mem.expiresAt > now) {
+        result[mod] = Number(mem.value) || 0;
+        return;
+      }
+      let ver = 0;
+      if (env.CACHE_KV) {
+        try {
+          const raw = await env.CACHE_KV.get(key);
+          ver = raw ? Number(raw) || 0 : 0;
+        } catch {
+          ver = 0;
+        }
+      }
+      memoryCache.set(key, { expiresAt: now + 10_000, value: ver });
+      result[mod] = ver;
+    })
+  );
+  return result;
+}
+
 export async function invalidateTableCache(
   env: SupabaseEnv & { CACHE_KV?: KVNamespace },
   ...tableNames: string[]
@@ -210,6 +393,10 @@ export async function invalidateKvKeys(
       }
     }
   }
+  const affectedModules = resolveModulesForTables(keys);
+  if (affectedModules.length > 0) {
+    await bumpSyncVersions(env, affectedModules);
+  }
 }
 
 /**
@@ -220,7 +407,8 @@ export async function supabasePagedQuery<T = unknown>(
   tableName: string,
   options: SupabaseQueryOptions = {}
 ): Promise<SupabasePagedResult<T>> {
-  const url = buildSupabaseUrl(env, tableName, options);
+  const { table, opts } = normalizeOrderTableAndOptions(tableName, options);
+  const url = buildSupabaseUrl(env, table, opts);
   const res = await fetch(url, {
     method: "GET",
     headers: {
@@ -232,7 +420,7 @@ export async function supabasePagedQuery<T = unknown>(
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Supabase GET ${tableName} failed (${res.status}): ${errText}`);
+    throw new Error(`Supabase GET ${table} failed (${res.status}): ${errText}`);
   }
 
   const range = res.headers.get("Content-Range") || "";

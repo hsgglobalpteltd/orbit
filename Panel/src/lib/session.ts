@@ -50,17 +50,18 @@ export const DEPARTMENT_OPTIONS = [
 
 export const PERMISSION_PAGES: Array<{ key: string; label: string; group: string }> = [
   { key: "/orders/manage", label: "Manage Fulfillment", group: "Orders" },
-  { key: "/orders/b2b", label: "B2B Orders", group: "Orders" },
-  { key: "/orders/non-sales", label: "Non-Sales Orders", group: "Orders" },
-  { key: "/orders/b2c", label: "B2C Orders", group: "Orders" },
-  { key: "/orders/tiktok", label: "Tiktok Orders", group: "Orders" },
+  { key: "/orders/trade", label: "Trade Orders", group: "Orders" },
   { key: "/orders/consignment", label: "Consignment Orders", group: "Orders" },
+  { key: "/orders/retail", label: "Retail Orders", group: "Orders" },
+  { key: "/orders/tiktok", label: "Tiktok Orders", group: "Orders" },
+  { key: "/orders/non-sales", label: "Non-Sales Orders", group: "Orders" },
   { key: "/operations/picker", label: "Operations — Picker", group: "Operations" },
   { key: "/operations/driver", label: "Operations — Driver", group: "Operations" },
   { key: "/operations/merchandiser", label: "Operations — Merchandiser", group: "Operations" },
   { key: "/operations/promoter", label: "Operations — Promoter", group: "Operations" },
   { key: "/trade/registry/buyers", label: "Company Registry", group: "Trade" },
   { key: "/trade/catalog-products", label: "Catalog Products", group: "Goods" },
+  { key: "/goods/retail-products", label: "Retail Products", group: "Goods" },
   { key: "/goods/tiktok-products", label: "Tiktok Products", group: "Goods" },
   { key: "/warehouse/inventory", label: "Inventory", group: "Warehouse" },
   { key: "/warehouse/manage-stock", label: "Manage Stock", group: "Warehouse" },
@@ -69,27 +70,33 @@ export const PERMISSION_PAGES: Array<{ key: string; label: string; group: string
   { key: "/trade/supplier-listing", label: "Supplier Listing", group: "Trade" },
   { key: "/trade/listing", label: "Buyer Listing", group: "Trade" },
   { key: "/documents", label: "Documents", group: "Documents" },
+  { key: "/documents/tax-invoices", label: "Tax Invoices", group: "Documents" },
+  { key: "/documents/credit-notes", label: "Credit Notes", group: "Documents" },
   { key: "/documents/letterhead", label: "Letterhead", group: "Documents" },
 ];
 
 export function getPagePermission(user: SessionUser | null, path: string): PermissionLevel {
   if (!user) return "none";
-  if (path === "/" || path === "/account") return "edit";
+  if (path === "/" || path === "/account" || path === "/setting/account") return "edit";
   const normalized = path.startsWith("/trade/registry")
     ? "/trade/registry/buyers"
     : path === "/documents/letterhead"
       ? "/documents/letterhead"
-      : path.startsWith("/documents")
+      : path === "/documents/tax-invoices"
+        ? "/documents/tax-invoices"
+        : path === "/documents/credit-notes"
+          ? "/documents/credit-notes"
+          : path.startsWith("/documents")
         ? "/documents"
         : path;
-  if (path === "/settings") {
+  if (path === "/settings" || path === "/setting/system") {
     return user.role === "Administrator" ||
       user.role === "Director" ||
       user.role === "Manager"
       ? "edit"
       : "none";
   }
-  if (path === "/settings/users") {
+  if (path === "/settings/users" || path === "/setting/users") {
     return user.role === "Administrator" ||
       user.role === "Director" ||
       user.role === "Manager" ||
@@ -108,9 +115,30 @@ export function getPagePermission(user: SessionUser | null, path: string): Permi
   return "none";
 }
 
-const SESSION_ID_KEY = "ib_p12_session_id";
-const AUTH_TOKEN_KEY = "ib_p12_auth_token";
-const AUTH_USER_KEY = "ib_p12_auth_user";
+const SESSION_ID_KEY = "orbit_session_id";
+const AUTH_TOKEN_KEY = "orbit_auth_token";
+const AUTH_USER_KEY = "orbit_auth_user";
+
+// One-time migration from legacy ib_p12_* keys
+if (typeof window !== "undefined") {
+  const legacySession = localStorage.getItem("ib_p12_session_id");
+  if (legacySession && !localStorage.getItem(SESSION_ID_KEY)) {
+    localStorage.setItem(SESSION_ID_KEY, legacySession);
+  }
+  localStorage.removeItem("ib_p12_session_id");
+
+  const legacyToken = localStorage.getItem("ib_p12_auth_token");
+  if (legacyToken && !localStorage.getItem(AUTH_TOKEN_KEY)) {
+    localStorage.setItem(AUTH_TOKEN_KEY, legacyToken);
+  }
+  localStorage.removeItem("ib_p12_auth_token");
+
+  const legacyUser = localStorage.getItem("ib_p12_auth_user");
+  if (legacyUser && !localStorage.getItem(AUTH_USER_KEY)) {
+    localStorage.setItem(AUTH_USER_KEY, legacyUser);
+  }
+  localStorage.removeItem("ib_p12_auth_user");
+}
 
 export function getOrCreateSessionId(): string {
   let sessionId = localStorage.getItem(SESSION_ID_KEY);
@@ -147,9 +175,12 @@ export function updateStoredUser(user: SessionUser): void {
   localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
 }
 
+import { clearOfflineDb } from "../../../shared/lib/offlineSync";
+
 export function clearAuthSession(): void {
   localStorage.removeItem(AUTH_TOKEN_KEY);
   localStorage.removeItem(AUTH_USER_KEY);
+  void clearOfflineDb("orbit_panel_db");
 }
 
 export function isAuthenticated(): boolean {

@@ -1,5 +1,6 @@
-import React from 'react';
-import { Center, Group, Paper, Stack, Text, UnstyledButton } from '@mantine/core';
+import React, { useState } from 'react';
+import { ActionIcon, Center, Flex, Group, Paper, Stack, Text, Tooltip } from '@mantine/core';
+import { IconCheck, IconCopy } from '@tabler/icons-react';
 
 export interface OrderCardProps {
   doNumber: string;
@@ -9,6 +10,8 @@ export interface OrderCardProps {
   mark?: string;
   rightMeta?: string;
   subMeta?: string;
+  fullAddress?: boolean;
+  copyAddressText?: string;
   statusLines?: React.ReactNode;
   variant?: 'full' | 'compact';
   onClick?: () => void;
@@ -24,12 +27,25 @@ export const OrderCard: React.FC<OrderCardProps> = ({
   mark,
   rightMeta,
   subMeta,
+  fullAddress,
+  copyAddressText,
   statusLines,
   variant = 'full',
   onClick,
   compactActions,
   footerActions,
 }) => {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const text = (copyAddressText || '').trim();
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    });
+  };
   if (variant === 'compact') {
     return (
       <Paper
@@ -61,10 +77,11 @@ export const OrderCard: React.FC<OrderCardProps> = ({
 
   return (
     <Paper withBorder radius="md" bg="white" style={{ overflow: 'hidden' }}>
-      <UnstyledButton
+      <Flex
         w="100%"
+        align="stretch"
         onClick={onClick}
-        style={{ display: 'flex', alignItems: 'stretch' }}
+        style={{ cursor: onClick ? 'pointer' : 'default' }}
       >
         {mark && (
           <Center
@@ -99,19 +116,46 @@ export const OrderCard: React.FC<OrderCardProps> = ({
             )}
           </Group>
 
-          <Text size="xs" fw={600} c="dark.7" truncate>
-            {chainName} - {locationName || '-'}
-          </Text>
+          <Group gap={4} align="flex-start" wrap="nowrap" miw={0}>
+            <Text
+              size="xs"
+              fw={600}
+              c="dark.7"
+              truncate={!fullAddress}
+              style={{ flex: 1, minWidth: 0, lineHeight: 1.35 }}
+            >
+              {chainName} - {locationName || '-'}
+            </Text>
+            {copyAddressText && (
+              <Tooltip label={copied ? 'Copied' : 'Copy address'} withArrow>
+                <ActionIcon
+                  size="xs"
+                  variant="subtle"
+                  color={copied ? 'teal' : 'gray'}
+                  aria-label="Copy delivery address"
+                  onClick={handleCopy}
+                  style={{ flexShrink: 0, marginTop: 1 }}
+                >
+                  {copied ? <IconCheck size={13} stroke={2} /> : <IconCopy size={13} stroke={1.7} />}
+                </ActionIcon>
+              </Tooltip>
+            )}
+          </Group>
 
           {subMeta && (
-            <Text size="11px" c="dimmed" truncate>
+            <Text
+              size="11px"
+              c="dimmed"
+              truncate={!fullAddress}
+              style={fullAddress ? { lineHeight: 1.35, whiteSpace: 'normal', wordBreak: 'break-word' } : undefined}
+            >
               {subMeta}
             </Text>
           )}
 
           {statusLines}
         </Stack>
-      </UnstyledButton>
+      </Flex>
 
       {footerActions && (
         <Group

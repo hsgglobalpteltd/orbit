@@ -103,7 +103,7 @@ export function WarehouseDisposeRecordPage() {
                     <Table.Th>Source</Table.Th>
                     <Table.Th>SKU</Table.Th>
                     <Table.Th>Product</Table.Th>
-                    <Table.Th ta="right">Qty (EA)</Table.Th>
+                    <Table.Th ta="right">Qty</Table.Th>
                     <Table.Th ta="right">Carton Equiv.</Table.Th>
                     <Table.Th>Reason</Table.Th>
                     <Table.Th>Remark</Table.Th>

@@ -1,32 +1,19 @@
-const PREFIX = "orbit_local_cache_v1:";
+/**
+ * Ephemeral in-memory cache only.
+ * Per AGENTS.md, business data must NEVER be stored in localStorage;
+ * use `Orbit/shared/lib/offlineSync.ts` (IndexedDB) for persistent client caching.
+ */
+const memoryStore = new Map<string, { data: unknown; updatedAt: number }>();
 
 export function readLocalCache<T>(key: string): T | null {
-  try {
-    const raw = localStorage.getItem(PREFIX + key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { data?: T };
-    return parsed && "data" in parsed ? (parsed.data as T) : null;
-  } catch {
-    return null;
-  }
+  const hit = memoryStore.get(key);
+  return hit ? (hit.data as T) : null;
 }
 
 export function writeLocalCache<T>(key: string, data: T): void {
-  try {
-    localStorage.setItem(
-      PREFIX + key,
-      JSON.stringify({ data, updatedAt: Date.now() })
-    );
-  } catch {
-    // Ignore quota or private mode storage errors
-  }
+  memoryStore.set(key, { data, updatedAt: Date.now() });
 }
 
-/**
- * Returns cached local data immediately if available while revalidating from
- * the Worker (KV cache) in the background. Calls `onBackgroundUpdate` when
- * fresh data arrives and differs from the cached snapshot.
- */
 export async function cacheFirstFetch<T>(
   key: string,
   fetcher: () => Promise<T>,
@@ -42,9 +29,7 @@ export async function cacheFirstFetch<T>(
           onBackgroundUpdate(fresh);
         }
       })
-      .catch(() => {
-        // Keep local cache on transient background network error
-      });
+      .catch(() => {});
     return cached;
   }
 

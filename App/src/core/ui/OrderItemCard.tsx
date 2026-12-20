@@ -124,8 +124,8 @@ export const OrderItemCard: React.FC<OrderItemCardProps> = ({
             <Text size="xs" c="dark.6" truncate>
               {productName}
             </Text>
-            {mode === 'picking' && remark && (
-              <Text size="11px" c="orange.8" truncate>
+            {remark && (
+              <Text size="11px" c="orange.8" style={{ whiteSpace: 'pre-line' }}>
                 Remark: {remark}
               </Text>
             )}

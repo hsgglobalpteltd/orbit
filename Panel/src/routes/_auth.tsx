@@ -15,6 +15,7 @@ import {
 import { NAV_SECTIONS } from "@/config/navigation";
 import { auth, signOut } from "@/lib/firebase";
 import { fetchOrderPendingCounts, logoutUser } from "@/lib/api";
+import { syncOfflineBootstrap } from "@/lib/offlineDb";
 import {
   clearAuthSession,
   getPagePermission,
@@ -31,12 +32,29 @@ export function AuthShellLayout() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { colorScheme, toggleColorScheme } = useMantineColorScheme();
   const [collapsed, setCollapsed] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine
+  );
   const appVersions = useOrbitAppVersions();
+
+  useEffect(() => {
+    void syncOfflineBootstrap(queryClient);
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [queryClient]);
 
   const pendingCountsQuery = useQuery({
     queryKey: ["orders", "pending-counts"],
     queryFn: fetchOrderPendingCounts,
-    staleTime: 5 * 60_000,
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    refetchOnWindowFocus: true,
   });
   const managePendingCount = pendingCountsQuery.data?.manage_pending || 0;
   const b2bPendingCount = pendingCountsQuery.data?.b2b_pending || 0;
@@ -71,7 +89,7 @@ export function AuthShellLayout() {
         badgeCount:
           link.to === "/orders/manage"
             ? managePendingCount
-            : link.to === "/orders/b2b"
+            : link.to === "/orders/trade"
               ? b2bPendingCount
               : link.to === "/orders/tiktok"
                 ? tiktokPendingCount
@@ -130,8 +148,13 @@ export function AuthShellLayout() {
       refreshing={isFetching > 0 || forceSpin}
       headerRightSlot={
         <>
+          {!isOnline && (
+            <Text size="xs" fw={600} c="orange">
+              Offline — Read-Only Mode
+            </Text>
+          )}
           {user && (
-            <UnstyledButton onClick={() => navigate({ to: "/account" })}>
+            <UnstyledButton onClick={() => navigate({ to: "/setting/account" })}>
               <Group gap="xs" wrap="nowrap">
                 {user.photo_url && (
                   <Avatar src={user.photo_url} size={24} radius="xl" />

@@ -42,6 +42,7 @@ export function TiktokProductsPage() {
 
   const [activeTab, setActiveTab] = useState<MappingTab>("all");
   const [selectedShop, setSelectedShop] = useState<string>("all");
+  const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [pageSizeStr, setPageSizeStr] = useState<string>("15");
@@ -60,9 +61,23 @@ export function TiktokProductsPage() {
     queryFn: fetchTiktokShops,
   });
 
+  const monthOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string }> = [];
+    const now = new Date();
+    for (let i = 0; i < 14; i++) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const val = `${yyyy}-${mm}`;
+      const label = d.toLocaleDateString("en-SG", { month: "short", year: "numeric" });
+      opts.push({ value: val, label: `${label} (${val})` });
+    }
+    return opts;
+  }, []);
+
   const mappingsQuery = useQuery({
-    queryKey: ["tiktok", "sku-mappings"],
-    queryFn: fetchTiktokSkuMappings,
+    queryKey: ["tiktok", "sku-mappings", selectedMonth || "all"],
+    queryFn: () => fetchTiktokSkuMappings(selectedMonth || undefined),
   });
 
   const catalogQuery = useQuery({
@@ -234,15 +249,33 @@ export function TiktokProductsPage() {
           </Text>
         </Box>
 
-        <Select
-          aria-label="Filter by TikTok Shop"
-          placeholder="All TikTok Shops"
-          data={shopOptions}
-          value={selectedShop}
-          onChange={(val) => setSelectedShop(val || "all")}
-          w={240}
-          size="xs"
-        />
+        <Group gap="xs" wrap="nowrap">
+          <Select
+            aria-label="Filter by Month"
+            placeholder="All Months (Recent)"
+            clearable
+            data={monthOptions}
+            value={selectedMonth}
+            onChange={(val) => {
+              setSelectedMonth(val);
+              setPage(1);
+            }}
+            w={200}
+            size="sm"
+          />
+          <Select
+            aria-label="Filter by TikTok Shop"
+            placeholder="All TikTok Shops"
+            data={shopOptions}
+            value={selectedShop}
+            onChange={(val) => {
+              setSelectedShop(val || "all");
+              setPage(1);
+            }}
+            w={220}
+            size="sm"
+          />
+        </Group>
       </Group>
 
       {/* Body */}

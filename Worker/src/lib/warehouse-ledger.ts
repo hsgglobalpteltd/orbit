@@ -199,6 +199,9 @@ export async function recordStockMovement(
   const now = input.transacted_at || Date.now();
 
   const current = await getStockSnapshot(env, warehouseId, sku, input.product_id || "");
+  if (input.doc_type !== "START_QTY" && (await isBeforeStockCutoff(env, input.transacted_at))) {
+    return { snapshot: current, ledgerId: "SKIPPED_PRE_CUTOFF" };
+  }
   const isNew = current.last_updated_at === 0;
 
   let nextAvailable = current.available_qty_ea;
@@ -431,13 +434,56 @@ export async function recalculateWarehouseSnapshot(
   }
 }
 
+export interface StockCutoffPending {
+  requested_date: string;
+  requested_by: string;
+  requested_by_id: string;
+  requested_at: number;
+}
+
+export interface StockCutoffLog {
+  action: string;
+  date: string;
+  by: string;
+  approved_by?: string;
+  at: number;
+}
+
+export interface LockSettingsPending {
+  lock_enabled: boolean;
+  lock_mode: "3_months" | "custom_date" | string;
+  lock_before_date: string;
+  requested_by: string;
+  requested_by_id: string;
+  requested_at: number;
+}
+
 export interface WarehouseLockSettings {
   id: string;
   lock_enabled: boolean;
   lock_mode: "3_months" | "custom_date" | string;
   lock_before_date: string;
+  lock_pending?: LockSettingsPending | null;
+  stock_cutoff_date?: string;
+  stock_cutoff_pending?: StockCutoffPending | null;
+  stock_cutoff_logs?: StockCutoffLog[];
   updated_by: string;
   updated_at: number;
+}
+
+export function getStockCutoffMs(settings: WarehouseLockSettings): number | null {
+  const dateStr = String(settings.stock_cutoff_date || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const ms = new Date(`${dateStr}T00:00:00.000+08:00`).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export async function isBeforeStockCutoff(env: SupabaseEnv, tsMs?: number): Promise<boolean> {
+  if (!tsMs || !Number.isFinite(tsMs) || tsMs <= 0) return false;
+  const settings = await getWarehouseLockSettings(env);
+  const cutoffMs = getStockCutoffMs(settings);
+  if (cutoffMs === null) return false;
+  return tsMs < cutoffMs;
 }
 
 export async function getWarehouseLockSettings(
@@ -510,6 +556,7 @@ export async function validateStockAvailability(
     requiredBySku: Map<string, number>;
     creditBackBySku?: Map<string, number>;
     actionLabel?: string;
+    transacted_at?: number;
   }
 ): Promise<
   | { ok: true }
@@ -519,6 +566,9 @@ export async function validateStockAvailability(
       insufficient: Array<{ sku: string; needed_ea: number; available_ea: number }>;
     }
 > {
+  if (await isBeforeStockCutoff(env, params.transacted_at)) {
+    return { ok: true };
+  }
   const bucket = params.bucket || "AVAILABLE";
   const insufficient: Array<{ sku: string; needed_ea: number; available_ea: number }> = [];
 

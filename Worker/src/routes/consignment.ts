@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { checkAndReserveStockForDo } from "../lib/stock-gate";
+import { sendToFulfillment } from "../lib/fulfillment-gate";
 import {
   cachedTableMirror,
   invalidateKvKeys,
@@ -405,7 +407,7 @@ consignmentRoutes.get("/supplier-context/:supplierId", async (c) => {
         order: "created_at.desc",
         limit: 1000,
       }).then((r) => r || []),
-      supabaseQuery<ConsignmentOrderRecord[]>(c.env, "consignment_orders", {
+      supabaseQuery<ConsignmentOrderRecord[]>(c.env, "orders_consignment", {
         filters: { supplier_id: supplierId },
         order: "created_at.desc",
         limit: 1000,
@@ -912,9 +914,9 @@ consignmentRoutes.get("/orders", async (c) => {
   const [all, chainRows, addrRows] = await Promise.all([
     cachedTableMirror<ConsignmentOrderRecord[]>(
       c.env,
-      "consignment_orders",
+      "orders_consignment",
       async () =>
-        (await supabaseQuery<ConsignmentOrderRecord[]>(c.env, "consignment_orders", {
+        (await supabaseQuery<ConsignmentOrderRecord[]>(c.env, "orders_consignment", {
           order: "created_at.desc",
           limit: 5000,
         })) || []
@@ -1001,7 +1003,7 @@ consignmentRoutes.post("/orders", async (c) => {
           single: true,
         })
       : Promise.resolve(null),
-    supabaseQuery<ConsignmentOrderRecord[]>(c.env, "consignment_orders", {
+    supabaseQuery<ConsignmentOrderRecord[]>(c.env, "orders_consignment", {
       select: "doc_number",
       limit: 5000,
     }).then((r) => r || []),
@@ -1033,7 +1035,7 @@ consignmentRoutes.post("/orders", async (c) => {
     unit_price: round2(Number(it.unit_price) || 0),
   }));
 
-  const created = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const created = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     method: "POST",
     body: {
       id: crypto.randomUUID(),
@@ -1070,7 +1072,7 @@ consignmentRoutes.post("/orders", async (c) => {
   });
 
   await Promise.all([
-    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateTableCache(c.env, "orders_consignment"),
     invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
   ]);
   return c.json({ order: created }, 201);
@@ -1080,7 +1082,7 @@ consignmentRoutes.patch("/orders/:id", async (c) => {
   const id = c.req.param("id");
   const session = await resolveSessionAccount(c.env, c.req.header("Authorization"));
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     filters: { id },
     single: true,
   });
@@ -1138,14 +1140,14 @@ consignmentRoutes.patch("/orders/:id", async (c) => {
     },
   ];
 
-  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     method: "PATCH",
     filters: { id },
     body: patch,
     single: true,
   });
   await Promise.all([
-    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateTableCache(c.env, "orders_consignment"),
     invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
   ]);
   return c.json({ order: updated });
@@ -1155,7 +1157,7 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
   const id = c.req.param("id");
   const session = await resolveSessionAccount(c.env, c.req.header("Authorization"));
   const actorName = session?.name || "Admin";
-  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     filters: { id },
     single: true,
   });
@@ -1168,11 +1170,29 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
   }
 
   const now = Date.now();
+  const isReturn = String(existing.order_type || "CO") === "COR";
   const doNumber = String(existing.ref_document?.do_number || `DO-${existing.doc_number}`);
+
+  if (!isReturn) {
+    const stockGate = await checkAndReserveStockForDo(c.env, {
+      channel: "trade-consignment",
+      doc_number: existing.doc_number,
+      do_number: doNumber,
+      create_date: Number(existing.order_date || now),
+      items: (Array.isArray(existing.items) ? existing.items : []) as Array<Record<string, unknown>>,
+      action_by: actorName,
+      reserve_on_hold: true,
+      action_label: `Consignment DO ${doNumber}`,
+    });
+    if (!stockGate.ok) {
+      return c.json({ error: stockGate.error, insufficient_items: stockGate.insufficient }, 400);
+    }
+  }
+
   const nextRef = {
     ...(existing.ref_document || {}),
     do_number: doNumber,
-    fulfillment_status: "Pending Fulfillment",
+    fulfillment_status: isReturn ? "Pending Collect" : "Ready to Pick",
     sent_to_mf_at: now,
     sent_to_mf_by: actorName,
   };
@@ -1186,7 +1206,7 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
     },
   ];
 
-  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     method: "PATCH",
     filters: { id },
     body: {
@@ -1198,8 +1218,35 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
     single: true,
   });
 
+  await sendToFulfillment(c.env, {
+    type: isReturn ? "Return" : "Deliver",
+    source_channel: "trade-consignment",
+    source_table: "orders_consignment",
+    source_id: id,
+    source_doc_number: existing.doc_number,
+    do_number: doNumber,
+    po_number: existing.doc_number,
+    create_date: Number(existing.order_date || now),
+    delivery_date: Number(existing.order_date || now),
+    buyer_name: String(existing.buyer_name || ""),
+    chain_name: String(existing.chain_name || ""),
+    location_name: String(existing.outlet_name || ""),
+    delivery_address: String(existing.delivery_address || ""),
+    postal_code: String(existing.postal_code || ""),
+    lat_lng: String((existing as unknown as Record<string, unknown>).lat_lng || ""),
+    buyer_details: {
+      buyer_name: existing.buyer_name || "",
+      chain_name: existing.chain_name || "",
+      location_name: existing.outlet_name || "",
+      delivery_address: existing.delivery_address || "",
+      postal_code: existing.postal_code || "",
+    },
+    items: (Array.isArray(existing.items) ? existing.items : []) as Array<Record<string, unknown>>,
+    action_by: actorName,
+  }).catch((err) => console.error("sendToFulfillment (trade-consignment) failed:", err));
+
   await Promise.all([
-    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateTableCache(c.env, "orders_consignment"),
     invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
   ]);
   return c.json({ order: updated });
@@ -1212,7 +1259,7 @@ consignmentRoutes.post("/orders/:id/generate-gdn", async (c) => {
   const source = String(body.source || "OP").toUpperCase() === "OT" ? "OT" : "OP";
   const actorName = String(body.actor_name || session?.name || (source === "OT" ? "Supplier" : "Admin"));
 
-  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     filters: { id },
     single: true,
   });
@@ -1277,7 +1324,7 @@ consignmentRoutes.post("/orders/:id/generate-gdn", async (c) => {
     },
   ];
 
-  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     method: "PATCH",
     filters: { id },
     body: {
@@ -1294,7 +1341,7 @@ consignmentRoutes.post("/orders/:id/generate-gdn", async (c) => {
   await applyConsignmentInventoryMovement(c.env, existing, actorName);
 
   await Promise.all([
-    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateTableCache(c.env, "orders_consignment"),
     invalidateTableCache(c.env, "consignment_inventory"),
     invalidateTableCache(c.env, "consignment_ledger"),
     invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
@@ -1312,7 +1359,7 @@ consignmentRoutes.post("/orders/:id/revoke-gdn", async (c) => {
   }
   const actorName = session?.name || "Admin";
 
-  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     filters: { id },
     single: true,
   });
@@ -1369,7 +1416,7 @@ consignmentRoutes.post("/orders/:id/revoke-gdn", async (c) => {
     },
   ];
 
-  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     method: "PATCH",
     filters: { id },
     body: {
@@ -1384,7 +1431,7 @@ consignmentRoutes.post("/orders/:id/revoke-gdn", async (c) => {
   });
 
   await Promise.all([
-    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateTableCache(c.env, "orders_consignment"),
     invalidateTableCache(c.env, "consignment_inventory"),
     invalidateTableCache(c.env, "consignment_ledger"),
     invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
@@ -1396,7 +1443,7 @@ consignmentRoutes.post("/orders/:id/confirm", async (c) => {
   const id = c.req.param("id");
   const session = await resolveSessionAccount(c.env, c.req.header("Authorization"));
   const actorName = session?.name || "Admin";
-  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     filters: { id },
     single: true,
   });
@@ -1412,7 +1459,7 @@ consignmentRoutes.post("/orders/:id/confirm", async (c) => {
     { action: `Confirmed (${nextStatus})`, actionBy: actorName, timestamp: now },
   ];
 
-  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     method: "PATCH",
     filters: { id },
     body: {
@@ -1448,7 +1495,7 @@ consignmentRoutes.post("/orders/:id/confirm", async (c) => {
   }
 
   await Promise.all([
-    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateTableCache(c.env, "orders_consignment"),
     invalidateTableCache(c.env, "consignment_inventory"),
     invalidateTableCache(c.env, "consignment_ledger"),
   ]);
@@ -1457,7 +1504,7 @@ consignmentRoutes.post("/orders/:id/confirm", async (c) => {
 
 consignmentRoutes.delete("/orders/:id", async (c) => {
   const id = c.req.param("id");
-  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "consignment_orders", {
+  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
     filters: { id },
     single: true,
   });
@@ -1465,12 +1512,12 @@ consignmentRoutes.delete("/orders/:id", async (c) => {
   if (existing.status !== "Pending") {
     return c.json({ error: "Only Pending orders can be deleted." }, 400);
   }
-  await supabaseQuery(c.env, "consignment_orders", {
+  await supabaseQuery(c.env, "orders_consignment", {
     method: "DELETE",
     filters: { id },
   });
   await Promise.all([
-    invalidateTableCache(c.env, "consignment_orders"),
+    invalidateTableCache(c.env, "orders_consignment"),
     invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
   ]);
   return c.json({ ok: true });

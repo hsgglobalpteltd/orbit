@@ -6,14 +6,18 @@ import { TablePaginationFooter } from "../../../../shared/components/DataTable";
 import { PdfModule } from "../../../../shared/components/PdfModule";
 import { DataTable } from "../../../../shared/components/DataTable";
 import { SplitActionButton } from "../../../../shared/components/SplitActionButton";
+import * as XLSX from "xlsx";
+import { Checkbox, FileInput, Progress } from "@mantine/core";
 import {
   IconChevronDown,
+  IconDownload,
   IconEdit,
   IconMapPin,
   IconPlus,
   IconPrinter,
   IconSearch,
   IconTrash,
+  IconUpload,
 } from "@tabler/icons-react";
 import {
   ActionIcon,
@@ -35,6 +39,7 @@ import {
   Table,
   Tabs,
   Text,
+  Textarea,
   TextInput,
   Tooltip,
   notifications,
@@ -43,10 +48,15 @@ import {
   createBuyer,
   createBuyerAddress,
   createBuyerChain,
+  createBuyerContact,
+  createSupplier,
+  createSupplierAddress,
+  createSupplierContact,
   deleteBuyer,
   deleteBuyerAddress,
   deleteBuyerChain,
   fetchBuyerChains,
+  fetchBuyerContacts,
   fetchBuyerLocations,
   fetchBuyerPriceSheets,
   fetchBuyers,
@@ -54,9 +64,16 @@ import {
   fetchPagedBuyerAddresses,
   fetchPagedBuyerListingItems,
   fetchPagedBuyers,
+  fetchPagedSupplierAddresses,
+  fetchSupplierContacts,
+  fetchSuppliers,
   updateBuyer,
   updateBuyerAddress,
   updateBuyerChain,
+  updateBuyerContact,
+  updateSupplier,
+  updateSupplierAddress,
+  updateSupplierContact,
   type BuyerAddressRecord,
   type BuyerChainRecord,
   type BuyerRecord,
@@ -82,6 +99,7 @@ type RegistryTab =
 const CHANNEL_OPTIONS = [
   "Retailer",
   "Small Retailer",
+  "Direct Consumer",
   "HoReCa",
   "Mosque",
   "3P Logistics",
@@ -91,6 +109,12 @@ const CHANNEL_OPTIONS = [
 
 const ADDR_HEADER_HEIGHT = 38;
 const ADDR_ROW_HEIGHT = 37;
+const VENDOR_ELIGIBLE_CHANNELS = new Set([
+  "Retailer",
+  "Small Retailer",
+  "3P Logistics",
+  "Export",
+]);
 
 async function copyTextToClipboard(text: string): Promise<void> {
   if (navigator.clipboard && window.isSecureContext) {
@@ -141,6 +165,7 @@ export function BuyerRegistryPage({
   const [search, setSearch] = useState("");
   const [debouncedSearch] = useDebouncedValue(search, 250);
   const [filterChainId, setFilterChainId] = useState<string | null>(null);
+  const [filterBuyerStatus, setFilterBuyerStatus] = useState<string>("Active");
   const [buyerPage, setBuyerPage] = useState(1);
   const [addrPage, setAddrPage] = useState(1);
   const [buyerPageSizeStr, setBuyerPageSizeStr] = useState<string>("15");
@@ -159,6 +184,11 @@ export function BuyerRegistryPage({
   const [paymentTermsDays, setPaymentTermsDays] = useState<number>(30);
   const [vendorCode, setVendorCode] = useState("");
   const [vendorCodeConsignment, setVendorCodeConsignment] = useState("");
+  const [taxCode, setTaxCode] = useState<string>("SR9");
+  const [buyerStatus, setBuyerStatus] = useState<string>("Active");
+  const [noChain, setNoChain] = useState(false);
+  const [defaultBillingAddressId, setDefaultBillingAddressId] = useState<string>("");
+  const [billingAddressInput, setBillingAddressInput] = useState<string>("");
   const [coName, setCoName] = useState("");
   const [coRegNum, setCoRegNum] = useState("");
   const [coTaxNum, setCoTaxNum] = useState("");
@@ -187,6 +217,458 @@ export function BuyerRegistryPage({
   const [carryStatus, setCarryStatus] = useState<"Carry" | "Not Carry">("Carry");
   const [contactPerson, setContactPerson] = useState("");
   const [contactPhone, setContactPhone] = useState("");
+
+  type WorkingFileKind =
+    | "buyer"
+    | "supplier"
+    | "buyer-address"
+    | "buyer-contact"
+    | "supplier-address"
+    | "supplier-contact";
+
+  const [downloadingExcel, setDownloadingExcel] = useState(false);
+  const [uploadMode, setUploadMode] = useState<WorkingFileKind | null>(null);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadRows, setUploadRows] = useState<Array<Record<string, unknown>>>([]);
+  const [uploadProgress, setUploadProgress] = useState<{
+    current: number;
+    total: number;
+    created: number;
+    updated: number;
+    failed: number;
+    lastError?: string;
+  } | null>(null);
+
+  const handleDownloadWorkingFile = async (kind: WorkingFileKind) => {
+    setDownloadingExcel(true);
+    try {
+      const dateStr = new Date().toISOString().slice(0, 10);
+      let rows: Array<Record<string, unknown>> = [];
+      let sheetName = "Sheet1";
+      let fileName = `Working_File_${dateStr}.xlsx`;
+
+      if (kind === "buyer") {
+        const res = await fetchBuyers();
+        rows = (res.buyers || []).map((b) => ({
+          id: b.id,
+          company_code: b.company_code || "",
+          buyer_name: b.buyer_name || "",
+          channel: b.channel || "Retailer",
+          payment_terms_days: Number(b.payment_terms_days || 0),
+          vendor_code: b.vendor_code || "",
+          vendor_code_consignment: b.vendor_code_consignment || "",
+          tax_code: b.tax_code || "SR9",
+          status: b.status || "Active",
+          no_chain: b.no_chain ? "TRUE" : "FALSE",
+          company_name: b.company_details?.company_name || "",
+          co_reg_num: b.company_details?.co_reg_num || "",
+          tax_num: b.company_details?.tax_num || "",
+          email: b.company_details?.email || "",
+          phone: b.company_details?.phone || "",
+        }));
+        sheetName = "Buyers";
+        fileName = `Buyers_Working_File_${dateStr}.xlsx`;
+      } else if (kind === "supplier") {
+        const res = await fetchSuppliers();
+        rows = (res.suppliers || []).map((s) => ({
+          id: s.id,
+          company_code: s.company_code || "",
+          supplier_name: s.supplier_name || "",
+          channel: s.channel || "Brand Principal",
+          on_consignment: s.on_consignment ? "TRUE" : "FALSE",
+          company_name: s.company_details?.company_name || "",
+          co_reg_num: s.company_details?.co_reg_num || "",
+          tax_num: s.company_details?.tax_num || "",
+          email: s.company_details?.email || s.email || "",
+          phone: s.company_details?.phone || s.phone || "",
+        }));
+        sheetName = "Suppliers";
+        fileName = `Suppliers_Working_File_${dateStr}.xlsx`;
+      } else if (kind === "buyer-address") {
+        const res = await fetchPagedBuyerAddresses({ limit: 10000 });
+        rows = (res.addresses || []).map((a) => ({
+          id: a.id,
+          buyer_id: a.buyer_id,
+          chain_id: a.chain_id || "",
+          location_type: a.location_type || "Outlet",
+          outlet_id: a.outlet_id || "",
+          location_name: a.location_name || "",
+          address_type: a.address_type || "delivery",
+          address: a.address || "",
+          postal_code: a.postal_code || "",
+          lat_lng: a.lat_lng || "",
+          address_status: a.address_status || "Open",
+          carry_status: a.carry_status || "Carry",
+          contact_person: a.contact_person || "",
+          contact_phone: a.contact_phone || "",
+        }));
+        sheetName = "BuyerAddresses";
+        fileName = `Buyer_Addresses_Working_File_${dateStr}.xlsx`;
+      } else if (kind === "buyer-contact") {
+        const res = await fetchBuyerContacts();
+        rows = (res.contacts || []).map((c) => ({
+          id: c.id,
+          buyer_id: c.buyer_id,
+          address_id: c.address_id || "",
+          contact_name: c.contact_name || "",
+          role: c.role || "",
+          phone: c.phone || "",
+          email: c.email || "",
+          description: c.description || "",
+        }));
+        sheetName = "BuyerContacts";
+        fileName = `Buyer_Contacts_Working_File_${dateStr}.xlsx`;
+      } else if (kind === "supplier-address") {
+        const res = await fetchPagedSupplierAddresses({ limit: 10000 });
+        rows = (res.addresses || []).map((a) => ({
+          id: a.id,
+          supplier_id: a.supplier_id,
+          brand_id: a.brand_id || "",
+          address_type: a.address_type || "Manufacture",
+          location_name: a.location_name || "",
+          address: a.address || "",
+          postal_code: a.postal_code || "",
+          country: a.country || "",
+          contact_person: a.contact_person || "",
+          phone: a.phone || "",
+        }));
+        sheetName = "SupplierAddresses";
+        fileName = `Supplier_Addresses_Working_File_${dateStr}.xlsx`;
+      } else {
+        const res = await fetchSupplierContacts();
+        rows = (res.contacts || []).map((c) => ({
+          id: c.id,
+          supplier_id: c.supplier_id,
+          address_id: c.address_id || "",
+          contact_name: c.contact_name || "",
+          role: c.role || "",
+          phone: c.phone || "",
+          email: c.email || "",
+          description: c.description || "",
+        }));
+        sheetName = "SupplierContacts";
+        fileName = `Supplier_Contacts_Working_File_${dateStr}.xlsx`;
+      }
+
+      const ws = XLSX.utils.json_to_sheet(rows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, sheetName);
+      XLSX.writeFile(wb, fileName);
+    } catch (err) {
+      notifications.show({
+        color: "red",
+        title: "Download Failed",
+        message: err instanceof Error ? err.message : "Failed to export Excel.",
+      });
+    } finally {
+      setDownloadingExcel(false);
+    }
+  };
+
+  const handleParseUploadFile = async (file: File | null) => {
+    setUploadFile(file);
+    if (!file) {
+      setUploadRows([]);
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      const wb = XLSX.read(buf, { type: "array" });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: "" });
+      const cleaned = rawRows.filter((r) =>
+        Object.values(r).some((v) => String(v ?? "").trim() !== "")
+      );
+      setUploadRows(cleaned);
+    } catch (err) {
+      notifications.show({
+        color: "red",
+        title: "Parse Failed",
+        message: err instanceof Error ? err.message : "Invalid Excel file.",
+      });
+      setUploadRows([]);
+    }
+  };
+
+  const uploadChangesMutation = useMutation({
+    mutationFn: async () => {
+      if (!uploadMode || uploadRows.length === 0) {
+        return { updated: 0, created: 0, failed: 0, lastError: "" };
+      }
+      const total = uploadRows.length;
+      let current = 0;
+      let updated = 0;
+      let created = 0;
+      let failed = 0;
+      let lastError = "";
+      setUploadProgress({ current: 0, total, created: 0, updated: 0, failed: 0 });
+
+      const runInChunks = async (
+        worker: (r: Record<string, unknown>) => Promise<"created" | "updated" | "skipped">
+      ) => {
+        const CHUNK_SIZE = 5;
+        for (let i = 0; i < uploadRows.length; i += CHUNK_SIZE) {
+          const slice = uploadRows.slice(i, i + CHUNK_SIZE);
+          await Promise.all(
+            slice.map(async (r) => {
+              try {
+                const outcome = await worker(r);
+                if (outcome === "created") created += 1;
+                else if (outcome === "updated") updated += 1;
+              } catch (err) {
+                failed += 1;
+                lastError = err instanceof Error ? err.message : String(err);
+              } finally {
+                current += 1;
+                setUploadProgress({
+                  current,
+                  total,
+                  created,
+                  updated,
+                  failed,
+                  lastError,
+                });
+              }
+            })
+          );
+        }
+      };
+
+      if (uploadMode === "buyer") {
+        const existing = (await fetchBuyers()).buyers || [];
+        const byId = new Map(existing.map((b) => [b.id, b]));
+        await runInChunks(async (r) => {
+          const rowId = String(r.id || "").trim();
+          const code = String(r.company_code || "").trim();
+          const buyerName = String(r.buyer_name || "").trim().toUpperCase();
+          if (!buyerName) return "skipped";
+          const match = rowId ? byId.get(rowId) : undefined;
+          const rowChannel = String(r.channel || match?.channel || "Retailer").trim();
+          const isVendor = VENDOR_ELIGIBLE_CHANNELS.has(rowChannel);
+          const rawNoChain = String(r.no_chain ?? "").trim().toUpperCase();
+          const rowNoChain =
+            rawNoChain === "TRUE" || rawNoChain === "1" || rawNoChain === "YES"
+              ? true
+              : rawNoChain === "FALSE" || rawNoChain === "0" || rawNoChain === "NO"
+                ? false
+                : Boolean(match?.no_chain);
+          const payload = {
+            company_code: code || match?.company_code || "",
+            buyer_name: buyerName,
+            channel: rowChannel,
+            payment_terms_days: Number(r.payment_terms_days ?? match?.payment_terms_days ?? 0) || 0,
+            vendor_code: isVendor ? String(r.vendor_code ?? match?.vendor_code ?? "").trim() : "",
+            vendor_code_consignment: isVendor
+              ? String(r.vendor_code_consignment ?? match?.vendor_code_consignment ?? "").trim()
+              : "",
+            tax_code: String(r.tax_code ?? match?.tax_code ?? "SR9").trim() === "SR9i" ? "SR9i" : "SR9",
+            status: String(r.status ?? match?.status ?? "Active").trim() || "Active",
+            no_chain: rowNoChain,
+            company_details: {
+              ...(match?.company_details || {}),
+              company_name: String(r.company_name ?? match?.company_details?.company_name ?? "").trim(),
+              co_reg_num: String(r.co_reg_num ?? match?.company_details?.co_reg_num ?? "").trim(),
+              tax_num: String(r.tax_num ?? match?.company_details?.tax_num ?? "").trim(),
+              email: String(r.email ?? match?.company_details?.email ?? "").trim(),
+              phone: String(r.phone ?? match?.company_details?.phone ?? "").trim(),
+            },
+          };
+          if (match) {
+            await updateBuyer(match.id, payload);
+            return "updated";
+          }
+          await createBuyer(payload);
+          return "created";
+        });
+      } else if (uploadMode === "supplier") {
+        const existing = (await fetchSuppliers()).suppliers || [];
+        const byId = new Map(existing.map((s) => [s.id, s]));
+        await runInChunks(async (r) => {
+          const rowId = String(r.id || "").trim();
+          const code = String(r.company_code || "").trim();
+          const supplierName = String(r.supplier_name || "").trim().toUpperCase();
+          if (!supplierName) return "skipped";
+          const match = rowId ? byId.get(rowId) : undefined;
+          const rawCons = String(r.on_consignment ?? "").trim().toUpperCase();
+          const onCons =
+            rawCons === "TRUE" || rawCons === "1" || rawCons === "YES"
+              ? true
+              : rawCons === "FALSE" || rawCons === "0" || rawCons === "NO"
+                ? false
+                : Boolean(match?.on_consignment);
+          const email = String(r.email ?? match?.company_details?.email ?? match?.email ?? "").trim();
+          const phone = String(r.phone ?? match?.company_details?.phone ?? match?.phone ?? "").trim();
+          const payload = {
+            company_code: code || match?.company_code || "",
+            supplier_name: supplierName,
+            channel: String(r.channel || match?.channel || "Brand Principal").trim(),
+            email,
+            phone,
+            on_consignment: onCons,
+            company_details: {
+              ...(match?.company_details || {}),
+              company_name: String(r.company_name ?? match?.company_details?.company_name ?? "").trim(),
+              co_reg_num: String(r.co_reg_num ?? match?.company_details?.co_reg_num ?? "").trim(),
+              tax_num: String(r.tax_num ?? match?.company_details?.tax_num ?? "").trim(),
+              email,
+              phone,
+              on_consignment: onCons,
+            },
+          };
+          if (match) {
+            await updateSupplier(match.id, payload);
+            return "updated";
+          }
+          await createSupplier(payload);
+          return "created";
+        });
+      } else if (uploadMode === "buyer-address") {
+        const existing = (await fetchPagedBuyerAddresses({ limit: 10000 })).addresses || [];
+        const byId = new Map(existing.map((a) => [a.id, a]));
+        await runInChunks(async (r) => {
+          const rowId = String(r.id || "").trim();
+          const match = rowId ? byId.get(rowId) : undefined;
+          const buyerId = String(r.buyer_id || match?.buyer_id || "").trim();
+          const addressStr = String(r.address || match?.address || "").trim();
+          if (!buyerId || !addressStr) return "skipped";
+          const locType =
+            String(r.location_type || match?.location_type || "Outlet").trim() === "DC"
+              ? ("DC" as const)
+              : ("Outlet" as const);
+          const addrTypeRaw = String(r.address_type || match?.address_type || "delivery").trim();
+          const addrType =
+            addrTypeRaw === "billing" || addrTypeRaw === "both" ? addrTypeRaw : "delivery";
+          const payload = {
+            buyer_id: buyerId,
+            chain_id: String(r.chain_id ?? match?.chain_id ?? "").trim() || undefined,
+            location_type: locType,
+            outlet_id: String(r.outlet_id ?? match?.outlet_id ?? "").trim(),
+            location_name: String(r.location_name ?? match?.location_name ?? "").trim(),
+            address_type: addrType as "delivery" | "billing" | "both",
+            address: addressStr,
+            postal_code: String(r.postal_code ?? match?.postal_code ?? "").trim(),
+            lat_lng: String(r.lat_lng ?? match?.lat_lng ?? "").trim(),
+            address_status: (String(
+              r.address_status ?? match?.address_status ?? "Open"
+            ).trim() || "Open") as "Open" | "Temporary Close" | "Permanent Closed",
+            carry_status: (String(r.carry_status ?? match?.carry_status ?? "Carry").trim() ===
+            "Not Carry"
+              ? "Not Carry"
+              : "Carry") as "Carry" | "Not Carry",
+            contact_person: String(r.contact_person ?? match?.contact_person ?? "").trim(),
+            contact_phone: String(r.contact_phone ?? match?.contact_phone ?? "").trim(),
+          };
+          if (match) {
+            await updateBuyerAddress(match.id, payload);
+            return "updated";
+          }
+          await createBuyerAddress(payload);
+          return "created";
+        });
+      } else if (uploadMode === "buyer-contact") {
+        const existing = (await fetchBuyerContacts()).contacts || [];
+        const byId = new Map(existing.map((c) => [c.id, c]));
+        await runInChunks(async (r) => {
+          const rowId = String(r.id || "").trim();
+          const match = rowId ? byId.get(rowId) : undefined;
+          const buyerId = String(r.buyer_id || match?.buyer_id || "").trim();
+          const contactName = String(r.contact_name || r.name || match?.contact_name || "").trim();
+          if (!buyerId || !contactName) return "skipped";
+          const payload = {
+            buyer_id: buyerId,
+            address_id: String(r.address_id ?? match?.address_id ?? "").trim() || null,
+            contact_name: contactName,
+            role: String(r.role ?? match?.role ?? "").trim(),
+            phone: String(r.phone ?? match?.phone ?? "").trim(),
+            email: String(r.email ?? match?.email ?? "").trim(),
+            description: String(r.description ?? r.remark ?? match?.description ?? "").trim(),
+          };
+          if (match) {
+            await updateBuyerContact(match.id, payload);
+            return "updated";
+          }
+          await createBuyerContact(payload);
+          return "created";
+        });
+      } else if (uploadMode === "supplier-address") {
+        const existing = (await fetchPagedSupplierAddresses({ limit: 10000 })).addresses || [];
+        const byId = new Map(existing.map((a) => [a.id, a]));
+        await runInChunks(async (r) => {
+          const rowId = String(r.id || "").trim();
+          const match = rowId ? byId.get(rowId) : undefined;
+          const supplierId = String(r.supplier_id || match?.supplier_id || "").trim();
+          const addressStr = String(r.address || match?.address || "").trim();
+          if (!supplierId || !addressStr) return "skipped";
+          const payload = {
+            supplier_id: supplierId,
+            brand_id: String(r.brand_id ?? match?.brand_id ?? "").trim() || undefined,
+            address_type: String(r.address_type ?? match?.address_type ?? "Manufacture").trim(),
+            location_name: String(r.location_name ?? match?.location_name ?? "").trim(),
+            address: addressStr,
+            postal_code: String(r.postal_code ?? match?.postal_code ?? "").trim(),
+            country: String(r.country ?? match?.country ?? "").trim(),
+            contact_person: String(r.contact_person ?? match?.contact_person ?? "").trim(),
+            phone: String(r.phone ?? match?.phone ?? "").trim(),
+          };
+          if (match) {
+            await updateSupplierAddress(match.id, payload);
+            return "updated";
+          }
+          await createSupplierAddress(payload);
+          return "created";
+        });
+      } else if (uploadMode === "supplier-contact") {
+        const existing = (await fetchSupplierContacts()).contacts || [];
+        const byId = new Map(existing.map((c) => [c.id, c]));
+        await runInChunks(async (r) => {
+          const rowId = String(r.id || "").trim();
+          const match = rowId ? byId.get(rowId) : undefined;
+          const supplierId = String(r.supplier_id || match?.supplier_id || "").trim();
+          const contactName = String(r.contact_name || r.name || match?.contact_name || "").trim();
+          if (!supplierId || !contactName) return "skipped";
+          const payload = {
+            supplier_id: supplierId,
+            address_id: String(r.address_id ?? match?.address_id ?? "").trim() || null,
+            contact_name: contactName,
+            role: String(r.role ?? match?.role ?? "").trim(),
+            phone: String(r.phone ?? match?.phone ?? "").trim(),
+            email: String(r.email ?? match?.email ?? "").trim(),
+            description: String(r.description ?? r.remark ?? match?.description ?? "").trim(),
+          };
+          if (match) {
+            await updateSupplierContact(match.id, payload);
+            return "updated";
+          }
+          await createSupplierContact(payload);
+          return "created";
+        });
+      }
+      return { updated, created, failed, lastError };
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["buyers"] });
+      queryClient.invalidateQueries({ queryKey: ["buyers-paged"] });
+      queryClient.invalidateQueries({ queryKey: ["buyer-addresses-paged"] });
+      queryClient.invalidateQueries({ queryKey: ["buyer-contacts"] });
+      queryClient.invalidateQueries({ queryKey: ["suppliers-all"] });
+      queryClient.invalidateQueries({ queryKey: ["suppliers-paged"] });
+      queryClient.invalidateQueries({ queryKey: ["supplier-addresses-paged"] });
+      queryClient.invalidateQueries({ queryKey: ["supplier-contacts"] });
+      setUploadProgress(null);
+      setUploadMode(null);
+      setUploadFile(null);
+      setUploadRows([]);
+      notifications.show({
+        color: res.failed > 0 ? "orange" : "green",
+        title: res.failed > 0 ? "Upload Finished with Warnings" : "Upload Complete",
+        message: `Updated ${res.updated}, created ${res.created}${res.failed > 0 ? `, failed ${res.failed} (${res.lastError})` : ""}.`,
+      });
+    },
+    onError: (err: Error) => {
+      setUploadProgress(null);
+      notifications.show({ color: "red", title: "Upload Failed", message: err.message });
+    },
+  });
 
   const handleGetLocationPin = async () => {
     if (!postalCode.trim() && !addressText.trim() && !locationName.trim()) {
@@ -405,10 +887,11 @@ export function BuyerRegistryPage({
   });
 
   const pagedBuyersQuery = useQuery({
-    queryKey: ["buyers-paged", debouncedSearch, buyerPage, buyerPageSize],
+    queryKey: ["buyers-paged", debouncedSearch, filterBuyerStatus, buyerPage, buyerPageSize],
     queryFn: () =>
       fetchPagedBuyers({
         search: debouncedSearch,
+        status: filterBuyerStatus,
         page: buyerPage,
         limit: buyerPageSize,
       }),
@@ -446,6 +929,31 @@ export function BuyerRegistryPage({
   const chains = chainsQuery.data?.chains || [];
   const addresses = addressesQuery.data?.addresses || [];
   const addrTotalPages = addressesQuery.data?.total_pages || 1;
+
+  const allBuyerAddressesForModalQuery = useQuery({
+    queryKey: ["buyers-addresses-billing-modal", buyerModal.editing?.id || "all"],
+    queryFn: () =>
+      fetchPagedBuyerAddresses({
+        buyerId: buyerModal.editing?.id || undefined,
+        addressType: "billing",
+        limit: 100,
+      }),
+    enabled: buyerModal.open,
+  });
+  const modalAddresses = allBuyerAddressesForModalQuery.data?.addresses || [];
+
+  useEffect(() => {
+    if (!buyerModal.open || !defaultBillingAddressId || billingAddressInput) return;
+    const matched = modalAddresses.find((a) => a.id === defaultBillingAddressId);
+    if (!matched) return;
+    const formatted = [
+      matched.address,
+      matched.postal_code ? `Singapore ${matched.postal_code}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    if (formatted) setBillingAddressInput(formatted);
+  }, [buyerModal.open, defaultBillingAddressId, modalAddresses, billingAddressInput]);
 
   useEffect(() => {
     if (buyerPage > buyerTotalPages) {
@@ -606,24 +1114,52 @@ export function BuyerRegistryPage({
         email: coEmail.trim(),
         phone: coPhone.trim(),
       };
+      const ch = channel || "";
+      const isVendor = VENDOR_ELIGIBLE_CHANNELS.has(ch);
+      const isSameAsExistingDefault =
+        Boolean(defaultBillingAddressId) &&
+        (() => {
+          const matched = modalAddresses.find((a) => a.id === defaultBillingAddressId);
+          if (!matched) return false;
+          const formatted = [
+            matched.address,
+            matched.postal_code ? `Singapore ${matched.postal_code}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+            .trim();
+          return billingAddressInput.trim() === formatted || billingAddressInput.trim() === matched.address.trim();
+        })();
+
       if (buyerModal.editing) {
         return updateBuyer(buyerModal.editing.id, {
           company_code: companyCode.trim(),
           buyer_name: buyerName.trim(),
-          channel: channel || "",
+          channel: ch,
           payment_terms_days: paymentTermsDays,
-          vendor_code: vendorCode.trim(),
-          vendor_code_consignment: vendorCodeConsignment.trim(),
+          vendor_code: isVendor ? vendorCode.trim() : "",
+          vendor_code_consignment: isVendor ? vendorCodeConsignment.trim() : "",
+          tax_code: taxCode,
+          status: buyerStatus,
+          no_chain: noChain,
+          default_billing_address_id: defaultBillingAddressId,
+          ...(billingAddressInput.trim() && !isSameAsExistingDefault
+            ? { billing_address: billingAddressInput.trim() }
+            : {}),
           company_details,
         });
       }
       return createBuyer({
         company_code: companyCode.trim(),
         buyer_name: buyerName.trim(),
-        channel: channel || "",
+        channel: ch,
         payment_terms_days: paymentTermsDays,
-        vendor_code: vendorCode.trim(),
-        vendor_code_consignment: vendorCodeConsignment.trim(),
+        vendor_code: isVendor ? vendorCode.trim() : "",
+        vendor_code_consignment: isVendor ? vendorCodeConsignment.trim() : "",
+        tax_code: taxCode,
+        status: buyerStatus,
+        no_chain: noChain,
+        ...(billingAddressInput.trim() ? { billing_address: billingAddressInput.trim() } : {}),
         company_details,
       });
     },
@@ -787,6 +1323,11 @@ export function BuyerRegistryPage({
     setEditingChainId(null);
     setVendorCode("");
     setVendorCodeConsignment("");
+    setTaxCode("SR9");
+    setBuyerStatus("Active");
+    setNoChain(false);
+    setDefaultBillingAddressId("");
+    setBillingAddressInput("");
     setBuyerModal({ open: true, editing: null });
   };
 
@@ -797,6 +1338,23 @@ export function BuyerRegistryPage({
     setPaymentTermsDays(Number(b.payment_terms_days ?? 30));
     setVendorCode(b.vendor_code || "");
     setVendorCodeConsignment(b.vendor_code_consignment || "");
+    setTaxCode(b.tax_code === "SR9i" ? "SR9i" : "SR9");
+    setBuyerStatus(b.status || "Active");
+    setNoChain(Boolean(b.no_chain));
+    setDefaultBillingAddressId(b.default_billing_address_id || "");
+    const existingDefaultAddr = b.default_billing_address_id
+      ? modalAddresses.find((a) => a.id === b.default_billing_address_id)
+      : undefined;
+    setBillingAddressInput(
+      existingDefaultAddr
+        ? [
+            existingDefaultAddr.address,
+            existingDefaultAddr.postal_code ? `Singapore ${existingDefaultAddr.postal_code}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : ""
+    );
     setCoName(b.company_details?.company_name || "");
     setCoRegNum(b.company_details?.co_reg_num || "");
     setCoTaxNum(b.company_details?.tax_num || "");
@@ -914,6 +1472,17 @@ export function BuyerRegistryPage({
         )}
 
         <Group gap="xs">
+          {activeTab === "buyers" && (
+            <Select
+              w={130}
+              data={["All", "Active", "Dormant", "Retired"]}
+              value={filterBuyerStatus}
+              onChange={(val) => {
+                setFilterBuyerStatus(val || "Active");
+                setBuyerPage(1);
+              }}
+            />
+          )}
           {activeTab === "address" && (
             <Select
               placeholder="All Chains"
@@ -955,45 +1524,155 @@ export function BuyerRegistryPage({
           />
 
           {activeTab === "buyers" ? (
-            <Button size="sm" leftSection={<IconPlus size={14} />} onClick={openNewBuyer}>
-              Add Buyer
-            </Button>
-          ) : activeTab === "address" ? (
-            <Button size="sm" leftSection={<IconPlus size={14} />} onClick={openNewAddress}>
-              Add Address
-            </Button>
-          ) : activeTab === "contacts" ? (
-            <Button
+            <SplitActionButton
               size="sm"
+              label="Add Buyer"
               leftSection={<IconPlus size={14} />}
+              loading={downloadingExcel}
+              onClick={openNewBuyer}
+            >
+              <Menu.Item
+                leftSection={<IconDownload size={14} />}
+                onClick={() => void handleDownloadWorkingFile("buyer")}
+              >
+                Download Working File
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconUpload size={14} />}
+                onClick={() => {
+                  setUploadFile(null);
+                  setUploadRows([]);
+                  setUploadMode("buyer");
+                }}
+              >
+                Upload Change
+              </Menu.Item>
+            </SplitActionButton>
+          ) : activeTab === "address" ? (
+            <SplitActionButton
+              size="sm"
+              label="Add Address"
+              leftSection={<IconPlus size={14} />}
+              loading={downloadingExcel}
+              onClick={openNewAddress}
+            >
+              <Menu.Item
+                leftSection={<IconDownload size={14} />}
+                onClick={() => void handleDownloadWorkingFile("buyer-address")}
+              >
+                Download Working File
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconUpload size={14} />}
+                onClick={() => {
+                  setUploadFile(null);
+                  setUploadRows([]);
+                  setUploadMode("buyer-address");
+                }}
+              >
+                Upload Change
+              </Menu.Item>
+            </SplitActionButton>
+          ) : activeTab === "contacts" ? (
+            <SplitActionButton
+              size="sm"
+              label="Add Contact"
+              leftSection={<IconPlus size={14} />}
+              loading={downloadingExcel}
               onClick={() => setContactAddSignal((n) => n + 1)}
             >
-              Add Contact
-            </Button>
+              <Menu.Item
+                leftSection={<IconDownload size={14} />}
+                onClick={() => void handleDownloadWorkingFile("buyer-contact")}
+              >
+                Download Working File
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconUpload size={14} />}
+                onClick={() => {
+                  setUploadFile(null);
+                  setUploadRows([]);
+                  setUploadMode("buyer-contact");
+                }}
+              >
+                Upload Change
+              </Menu.Item>
+            </SplitActionButton>
           ) : activeTab === "suppliers" ? (
-            <Button
+            <SplitActionButton
               size="sm"
+              label="Add Supplier"
               leftSection={<IconPlus size={14} />}
+              loading={downloadingExcel}
               onClick={() => setSupplierAddSignal((n) => n + 1)}
             >
-              Add Supplier
-            </Button>
+              <Menu.Item
+                leftSection={<IconDownload size={14} />}
+                onClick={() => void handleDownloadWorkingFile("supplier")}
+              >
+                Download Working File
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconUpload size={14} />}
+                onClick={() => {
+                  setUploadFile(null);
+                  setUploadRows([]);
+                  setUploadMode("supplier");
+                }}
+              >
+                Upload Change
+              </Menu.Item>
+            </SplitActionButton>
           ) : activeTab === "supplier-contacts" ? (
-            <Button
+            <SplitActionButton
               size="sm"
+              label="Add Contact"
               leftSection={<IconPlus size={14} />}
+              loading={downloadingExcel}
               onClick={() => setSupplierAddSignal((n) => n + 1)}
             >
-              Add Contact
-            </Button>
+              <Menu.Item
+                leftSection={<IconDownload size={14} />}
+                onClick={() => void handleDownloadWorkingFile("supplier-contact")}
+              >
+                Download Working File
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconUpload size={14} />}
+                onClick={() => {
+                  setUploadFile(null);
+                  setUploadRows([]);
+                  setUploadMode("supplier-contact");
+                }}
+              >
+                Upload Change
+              </Menu.Item>
+            </SplitActionButton>
           ) : (
-            <Button
+            <SplitActionButton
               size="sm"
+              label="Add Address"
               leftSection={<IconPlus size={14} />}
+              loading={downloadingExcel}
               onClick={() => setSupplierAddSignal((n) => n + 1)}
             >
-              Add Address
-            </Button>
+              <Menu.Item
+                leftSection={<IconDownload size={14} />}
+                onClick={() => void handleDownloadWorkingFile("supplier-address")}
+              >
+                Download Working File
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconUpload size={14} />}
+                onClick={() => {
+                  setUploadFile(null);
+                  setUploadRows([]);
+                  setUploadMode("supplier-address");
+                }}
+              >
+                Upload Change
+              </Menu.Item>
+            </SplitActionButton>
           )}
         </Group>
       </Group>
@@ -1046,7 +1725,7 @@ export function BuyerRegistryPage({
                 </Text>
               </Center>
             ) : (
-              <Box flex={1} style={{ overflow: "hidden" }}>
+              <ScrollArea flex={1} mih={0}>
                 <Table
                   striped
                   highlightOnHover
@@ -1068,7 +1747,11 @@ export function BuyerRegistryPage({
                           </Text>
                         </Table.Td>
                         <Table.Td>
-                          {buyerChains.length > 0 ? (
+                          {b.no_chain ? (
+                            <Text size="xs" c="dimmed">
+                              Single (No Chain)
+                            </Text>
+                          ) : buyerChains.length > 0 ? (
                             <Text size="xs">
                               {buyerChains
                                 .map((c) => `${c.chain_name} (${c.qty_outlet ?? 0})`)
@@ -1111,7 +1794,7 @@ export function BuyerRegistryPage({
                   })}
                   </Table.Tbody>
                 </Table>
-              </Box>
+              </ScrollArea>
             )}
 
             <TablePaginationFooter
@@ -1163,7 +1846,7 @@ export function BuyerRegistryPage({
                 </Text>
               </Center>
             ) : (
-              <Box flex={1} style={{ overflow: "hidden" }}>
+              <ScrollArea flex={1} mih={0}>
                 <Table
                   striped
                   highlightOnHover
@@ -1253,7 +1936,7 @@ export function BuyerRegistryPage({
                   ))}
                   </Table.Tbody>
                 </Table>
-              </Box>
+              </ScrollArea>
             )}
 
             <TablePaginationFooter
@@ -1314,19 +1997,42 @@ export function BuyerRegistryPage({
           </Group>
 
           <Group grow>
-            <TextInput
-              label="Vendor Code"
-              placeholder="Standard B2B vendor code"
-              value={vendorCode}
-              onChange={(e) => setVendorCode(e.currentTarget.value)}
+            <Select
+              label="Tax Code"
+              data={["SR9", "SR9i"]}
+              value={taxCode}
+              onChange={(v) => setTaxCode(v || "SR9")}
             />
-            <TextInput
-              label="Vendor Code Consignment"
-              placeholder="Required to enable Buyer in Consignment"
-              value={vendorCodeConsignment}
-              onChange={(e) => setVendorCodeConsignment(e.currentTarget.value)}
+            <Select
+              label="Status"
+              data={["Active", "Dormant", "Retired"]}
+              value={buyerStatus}
+              onChange={(v) => setBuyerStatus(v || "Active")}
             />
           </Group>
+
+          <Checkbox
+            label="No Chain (Single Entity — skip chains for this buyer)"
+            checked={noChain}
+            onChange={(e) => setNoChain(e.currentTarget.checked)}
+          />
+
+          {VENDOR_ELIGIBLE_CHANNELS.has(channel || "") && (
+            <Group grow>
+              <TextInput
+                label="Vendor Code"
+                placeholder="Standard Trade vendor code"
+                value={vendorCode}
+                onChange={(e) => setVendorCode(e.currentTarget.value)}
+              />
+              <TextInput
+                label="Vendor Code Consignment"
+                placeholder="Required to enable Buyer in Consignment"
+                value={vendorCodeConsignment}
+                onChange={(e) => setVendorCodeConsignment(e.currentTarget.value)}
+              />
+            </Group>
+          )}
 
           <Divider label="Company Details" labelPosition="left" />
           <TextInput
@@ -1362,7 +2068,68 @@ export function BuyerRegistryPage({
             />
           </Group>
 
-          {buyerModal.editing && (
+          {(() => {
+            const editingId = buyerModal.editing?.id || "";
+            const billingOnlyAddrs = modalAddresses.filter((a) => {
+              const t = String(a.address_type || "").toLowerCase();
+              const isBilling = t === "billing" || t === "both";
+              if (!isBilling) return false;
+              return editingId ? a.buyer_id === editingId : true;
+            });
+            const savedAddrOptions = billingOnlyAddrs.map((a) => ({
+              value: a.id,
+              label: `${a.location_name || "Billing"} — ${a.address}${a.postal_code ? ` (${a.postal_code})` : ""}`,
+            }));
+            return (
+              <Stack gap={6}>
+                <Group justify="space-between" align="flex-end" wrap="wrap" gap="xs">
+                  <Text size="sm" fw={500}>
+                    Billing Address
+                  </Text>
+                  <Select
+                    size="xs"
+                    w={320}
+                    placeholder="Select Billing Address..."
+                    searchable
+                    clearable
+                    data={savedAddrOptions}
+                    value={defaultBillingAddressId || null}
+                    onChange={(v) => {
+                      const picked = v ? modalAddresses.find((a) => a.id === v) : undefined;
+                      if (!picked) {
+                        setDefaultBillingAddressId("");
+                        setBillingAddressInput("");
+                        return;
+                      }
+                      const formatted = [
+                        picked.address,
+                        picked.postal_code ? `Singapore ${picked.postal_code}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join("\n");
+                      setBillingAddressInput(formatted);
+                      if (editingId && picked.buyer_id === editingId) {
+                        setDefaultBillingAddressId(picked.id);
+                      } else {
+                        setDefaultBillingAddressId("");
+                      }
+                    }}
+                  />
+                </Group>
+                <Textarea
+                  placeholder="No Billing Address selected"
+                  disabled
+                  minRows={3}
+                  autosize
+                  maxRows={5}
+                  value={billingAddressInput}
+                  onChange={(e) => setBillingAddressInput(e.currentTarget.value)}
+                />
+              </Stack>
+            );
+          })()}
+
+          {buyerModal.editing && !noChain && (
             <>
               <Divider />
               <Stack gap="xs">
@@ -1503,19 +2270,25 @@ export function BuyerRegistryPage({
               value={addrBuyerId}
               onChange={(val) => {
                 setAddrBuyerId(val);
-                const firstChain = val ? (chainsByBuyer.get(val) || [])[0]?.id || null : null;
+                const selectedBuyer = val ? buyerMap.get(val) : undefined;
+                const firstChain =
+                  val && !selectedBuyer?.no_chain
+                    ? (chainsByBuyer.get(val) || [])[0]?.id || null
+                    : null;
                 setAddrChainId(firstChain);
               }}
             />
-            <Select
-              label="Chain"
-              placeholder="Select chain..."
-              searchable
-              required
+            {!(addrBuyerId && buyerMap.get(addrBuyerId)?.no_chain) && (
+              <Select
+                label="Chain"
+                placeholder="Select chain..."
+                searchable
+                required
               data={addrChainOptions}
               value={addrChainId}
               onChange={setAddrChainId}
-            />
+              />
+            )}
           </Group>
 
           <Group grow>
@@ -1639,7 +2412,14 @@ export function BuyerRegistryPage({
             </Button>
             <Button
               loading={saveAddrMutation.isPending}
-              disabled={!addrBuyerId || !addrChainId || !locationName.trim() || !addressText.trim()}
+              disabled={
+                !addrBuyerId ||
+                (!buyerMap.get(addrBuyerId)?.no_chain &&
+                  addressType !== "billing" &&
+                  !addrChainId) ||
+                !locationName.trim() ||
+                !addressText.trim()
+              }
               onClick={() => saveAddrMutation.mutate()}
             >
               Save
@@ -1857,6 +2637,127 @@ export function BuyerRegistryPage({
         title={addressPdfViewer?.title || "Address Directory PDF"}
         pdfUrl={addressPdfViewer?.url}
       />
+
+      {/* Upload Change (Bulk Excel) Modal */}
+      <Modal
+        opened={Boolean(uploadMode)}
+        onClose={() => setUploadMode(null)}
+        title={`Upload Change (${
+          uploadMode === "supplier"
+            ? "Suppliers"
+            : uploadMode === "buyer-address"
+              ? "Buyer Addresses"
+              : uploadMode === "buyer-contact"
+                ? "Buyer Contacts"
+                : uploadMode === "supplier-address"
+                  ? "Supplier Addresses"
+                  : uploadMode === "supplier-contact"
+                    ? "Supplier Contacts"
+                    : "Buyers"
+        })`}
+        size="lg"
+        centered
+      >
+        <Stack gap="sm">
+          <Text size="xs" c="dimmed">
+            Upload the edited Excel file from &quot;Download Working File&quot;. Rows with an existing{" "}
+            <strong>id</strong> are updated; new rows without <strong>id</strong> are created.
+          </Text>
+          <FileInput
+            label="Excel File (.xlsx / .xls / .csv)"
+            placeholder="Select edited Excel file..."
+            accept=".xlsx,.xls,.csv"
+            value={uploadFile}
+            onChange={(f) => void handleParseUploadFile(f)}
+          />
+          {uploadRows.length > 0 && (
+            <>
+              <Text size="xs" fw={600}>
+                Ready to process {uploadRows.length} row(s)
+              </Text>
+              <ScrollArea h={220}>
+                <Table striped verticalSpacing="xs">
+                  <Table.Thead bg="var(--mantine-color-body)">
+                    <Table.Tr>
+                      <Table.Th w={140}>ID / Code</Table.Th>
+                      <Table.Th>Name / Location</Table.Th>
+                      <Table.Th w={150}>Type / Info</Table.Th>
+                    </Table.Tr>
+                  </Table.Thead>
+                  <Table.Tbody>
+                    {uploadRows.slice(0, 50).map((r, i) => (
+                      <Table.Tr key={i}>
+                        <Table.Td>
+                          <Text size="xs" ff="monospace">
+                            {String(r.company_code || r.outlet_id || r.id || "-")}
+                          </Text>
+                        </Table.Td>
+                        <Table.Td>
+                          <Text size="xs">
+                            {String(
+                              r.supplier_name ||
+                                r.buyer_name ||
+                                r.location_name ||
+                                r.name ||
+                                r.address ||
+                                "-"
+                            )}
+                          </Text>
+                        </Table.Td>
+                        <Table.Td>
+                          <Text size="xs">
+                            {String(r.channel || r.address_type || r.role || r.email || "-")}
+                          </Text>
+                        </Table.Td>
+                      </Table.Tr>
+                    ))}
+                  </Table.Tbody>
+                </Table>
+              </ScrollArea>
+            </>
+          )}
+          {uploadProgress && (
+            <Stack gap={6}>
+              <Group justify="space-between">
+                <Text size="xs" fw={600}>
+                  Processing {uploadProgress.current} / {uploadProgress.total}
+                </Text>
+                <Text size="xs" c="dimmed">
+                  Created: {uploadProgress.created} · Updated: {uploadProgress.updated}
+                  {uploadProgress.failed > 0 ? ` · Failed: ${uploadProgress.failed}` : ""}
+                </Text>
+              </Group>
+              <Progress
+                value={
+                  uploadProgress.total > 0
+                    ? Math.round((uploadProgress.current / uploadProgress.total) * 100)
+                    : 0
+                }
+                animated
+                size="md"
+              />
+            </Stack>
+          )}
+          <Group justify="flex-end" mt="xs">
+            <Button
+              variant="default"
+              size="xs"
+              disabled={uploadChangesMutation.isPending}
+              onClick={() => setUploadMode(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="xs"
+              loading={uploadChangesMutation.isPending}
+              disabled={uploadRows.length === 0 || uploadChangesMutation.isPending}
+              onClick={() => uploadChangesMutation.mutate()}
+            >
+              Apply Changes ({uploadRows.length})
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
     </Stack>
     </Paper>
   );

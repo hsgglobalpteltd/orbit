@@ -2,7 +2,8 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { AppEnv } from "./routes/users";
 import { authRoutes, resolveSessionAccount } from "./routes/auth";
-import { ordersRoutes } from "./routes/orders";
+import { ordersRoutes } from "./routes/orders-trade";
+import { ordersFulfillmentRoutes } from "./routes/orders-fulfillment";
 import { returnOrdersRoutes } from "./routes/return-orders";
 import { pickerRoutes } from "./routes/picker";
 import { driverRoutes } from "./routes/driver";
@@ -17,7 +18,19 @@ import { documentsRoutes } from "./routes/documents";
 import { tiktokRoutes, syncTiktokFromIb } from "./routes/tiktok";
 import { warehouseRoutes } from "./routes/warehouse";
 import { consignmentRoutes } from "./routes/consignment";
-import { cachedTableMirror, invalidateTableCache, supabaseQuery } from "./lib/supabase";
+import { publicApiRoutes, publicKeyAdminRoutes } from "./routes/public-api";
+import { accountingDocsRoutes } from "./routes/accounting-docs";
+import { retailRoutes } from "./routes/orders-retail";
+import { creditNotesRoutes, invoicesRoutes } from "./routes/invoices";
+import {
+  cachedTableMirror,
+  invalidateTableCache,
+  readAllSyncVersions,
+  supabaseQuery,
+  SYNC_MODULES,
+  type SyncModule,
+} from "./lib/supabase";
+import { hydrateFulfillmentRows, type SlimFulfillmentRow } from "./lib/fulfillment-gate";
 
 const app = new Hono<AppEnv>();
 
@@ -36,11 +49,51 @@ app.use(
       "Authorization",
       "X-Session-ID",
       "X-Client-App",
+      "X-Idempotency-Key",
       "Cache-Control",
       "Pragma",
     ],
   })
 );
+
+// Idempotency-Key deduplication for offline queue retries (Picker/Driver basement mode)
+app.use("/api/*", async (c, next) => {
+  const method = c.req.method.toUpperCase();
+  const idemKey = c.req.header("X-Idempotency-Key")?.trim();
+  if (!idemKey || method === "GET" || method === "OPTIONS" || method === "HEAD") {
+    await next();
+    return;
+  }
+  const kvKey = `idem:${idemKey}`;
+  if (c.env.CACHE_KV) {
+    try {
+      const cached = await c.env.CACHE_KV.get<{ status: number; body: unknown }>(kvKey, "json");
+      if (cached && typeof cached.status === "number") {
+        c.header("X-Idempotency-Replayed", "true");
+        return c.json(cached.body ?? { ok: true }, cached.status as 200);
+      }
+    } catch {
+      // Proceed on transient KV error
+    }
+  }
+  await next();
+  if (c.res.ok && c.env.CACHE_KV) {
+    try {
+      const cloned = c.res.clone();
+      const ct = cloned.headers.get("Content-Type") || "";
+      if (ct.includes("application/json")) {
+        const body = await cloned.json();
+        await c.env.CACHE_KV.put(
+          kvKey,
+          JSON.stringify({ status: c.res.status, body }),
+          { expirationTtl: 86400 }
+        );
+      }
+    } catch {
+      // Non-fatal if response body isn't JSON or KV write fails
+    }
+  }
+});
 
 app.get("/api/health", (c) => c.json({ status: "ok", service: "orbit" }));
 
@@ -188,7 +241,17 @@ app.get("/api/app-auth/accounts", async (c) => {
   return c.json(active);
 });
 app.route("/api/auth", authRoutes);
-app.route("/api/orders", ordersRoutes);
+// Unified Orders & Fulfillment Namespace
+app.route("/api/orders/fulfillment", ordersFulfillmentRoutes);
+app.route("/api/orders/trade", ordersRoutes);
+app.route("/api/orders/trade-consignment", consignmentRoutes);
+app.route("/api/orders/retail", retailRoutes);
+app.route("/api/orders/retail-tiktok", tiktokRoutes);
+app.route("/api/orders/non-sales", ordersNonSalesRoutes);
+// Unified Invoices & Credit Notes
+app.route("/api/invoices", invoicesRoutes);
+app.route("/api/credit-notes", creditNotesRoutes);
+// Core supporting routes
 app.route("/api/return-orders", returnOrdersRoutes);
 app.route("/api/picker", pickerRoutes);
 app.route("/api/driver", driverRoutes);
@@ -197,12 +260,310 @@ app.route("/api/suppliers", suppliersRoutes);
 app.route("/api/buyer-listing", buyerListingRoutes);
 app.route("/api/catalog-products", catalogProductsRoutes);
 app.route("/api/supplier-listing", supplierListingRoutes);
-app.route("/api/orders-non-sales", ordersNonSalesRoutes);
 app.route("/api/b2b-portal", b2bPortalRoutes);
 app.route("/api/documents", documentsRoutes);
-app.route("/api/tiktok", tiktokRoutes);
 app.route("/api/warehouse", warehouseRoutes);
-app.route("/api/consignment", consignmentRoutes);
+app.route("/api/public-keys", publicKeyAdminRoutes);
+app.route("/api/public", publicApiRoutes);
+app.route("/api/accounting-docs", accountingDocsRoutes);
+
+// GET /api/sync/versions — Reads ONLY ver:* keys from CACHE_KV (0 Supabase queries)
+app.get("/api/sync/versions", async (c) => {
+  const versions = await readAllSyncVersions(c.env);
+  return c.json({
+    versions,
+    server_time: Date.now(),
+  });
+});
+
+// GET /api/sync/kv-delta?modules=catalog,buyers — Serves active CACHE_KV mirrors (is_archived=false)
+app.get("/api/sync/kv-delta", async (c) => {
+  const rawModules = String(c.req.query("modules") || "")
+    .split(",")
+    .map((m) => m.trim())
+    .filter((m): m is SyncModule => (SYNC_MODULES as readonly string[]).includes(m));
+
+  const requested = rawModules.length > 0 ? Array.from(new Set(rawModules)) : (["catalog"] as SyncModule[]);
+  const needsAuth = requested.some((m) => m !== "catalog");
+  if (needsAuth) {
+    const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+    if (!account) return c.json({ error: "Unauthorized." }, 401);
+  }
+
+  const modulesData: Record<string, Record<string, unknown[]>> = {};
+
+  await Promise.all(
+    requested.map(async (mod) => {
+      if (mod === "orders_active") {
+        const ordersDelivery = await cachedTableMirror<unknown[]>(
+          c.env,
+          "orders_delivery_300",
+          async () =>
+            (await supabaseQuery<unknown[]>(c.env, "orders_delivery", {
+              filters: { is_archived: "eq.false" },
+              order: "create_date.desc",
+              limit: 300,
+            })) || []
+        );
+        modulesData[mod] = { orders_delivery: ordersDelivery };
+      } else if (mod === "fulfillment") {
+        const fulfillment = await cachedTableMirror<unknown[]>(
+          c.env,
+          "orders_fulfillment_hydrated",
+          async () => {
+            const slimRows =
+              (await supabaseQuery<SlimFulfillmentRow[]>(c.env, "orders_fulfillment", {
+                filters: { is_archived: "eq.false" },
+                order: "created_at.desc",
+                limit: 300,
+              })) || [];
+            const list = await hydrateFulfillmentRows(c.env, slimRows);
+            list.sort((a, b) => (a.delivery_date || 0) - (b.delivery_date || 0));
+            return list;
+          }
+        );
+        modulesData[mod] = { orders_fulfillment: fulfillment };
+      } else if (mod === "returns") {
+        const returns = await cachedTableMirror<unknown[]>(c.env, "orders_return", async () =>
+          (await supabaseQuery<unknown[]>(c.env, "orders_return", {
+            filters: { is_archived: "eq.false" },
+            order: "create_date.desc",
+            limit: 300,
+          })) || []
+        );
+        modulesData[mod] = { orders_return: returns };
+      } else if (mod === "consignment") {
+        const consignment = await cachedTableMirror<unknown[]>(
+          c.env,
+          "orders_consignment",
+          async () =>
+            (await supabaseQuery<unknown[]>(c.env, "orders_consignment", {
+              filters: { is_archived: "eq.false" },
+              order: "created_at.desc",
+              limit: 300,
+            })) || []
+        );
+        modulesData[mod] = { orders_consignment: consignment };
+      } else if (mod === "invoices") {
+        const [invoices, creditNotes] = await Promise.all([
+          cachedTableMirror<unknown[]>(c.env, "invoices", async () =>
+            (await supabaseQuery<unknown[]>(c.env, "invoices", {
+              filters: { is_archived: "eq.false" },
+              order: "created_at.desc",
+              limit: 300,
+            })) || []
+          ),
+          cachedTableMirror<unknown[]>(c.env, "credit_notes", async () =>
+            (await supabaseQuery<unknown[]>(c.env, "credit_notes", {
+              filters: { is_archived: "eq.false" },
+              order: "created_at.desc",
+              limit: 300,
+            })) || []
+          ),
+        ]);
+        modulesData[mod] = { invoices, credit_notes: creditNotes };
+      } else if (mod === "catalog") {
+        const catalogProducts = await cachedTableMirror<unknown[]>(
+          c.env,
+          "catalog_products",
+          async () =>
+            (await supabaseQuery<unknown[]>(c.env, "catalog_products", {
+              order: "sku.asc",
+              limit: 1000,
+            })) || []
+        );
+        modulesData[mod] = { catalog_products: catalogProducts };
+      } else if (mod === "buyers") {
+        const [buyerRegistries, buyerAddresses] = await Promise.all([
+          cachedTableMirror<unknown[]>(c.env, "buyer_registries", async () =>
+            (await supabaseQuery<unknown[]>(c.env, "buyer_registries", {
+              order: "buyer_name.asc",
+              limit: 500,
+            })) || []
+          ),
+          cachedTableMirror<unknown[]>(c.env, "buyer_addresses", async () =>
+            (await supabaseQuery<unknown[]>(c.env, "buyer_addresses", {
+              limit: 1000,
+            })) || []
+          ),
+        ]);
+        modulesData[mod] = {
+          buyer_registries: buyerRegistries,
+          buyer_addresses: buyerAddresses,
+        };
+      } else if (mod === "suppliers") {
+        const suppliers = await cachedTableMirror<unknown[]>(c.env, "suppliers", async () =>
+          (await supabaseQuery<unknown[]>(c.env, "suppliers", {
+            order: "name.asc",
+            limit: 500,
+          })) || []
+        );
+        modulesData[mod] = { suppliers };
+      } else if (mod === "warehouse") {
+        const ledger = await cachedTableMirror<unknown[]>(
+          c.env,
+          "warehouse_stock_ledger",
+          async () =>
+            (await supabaseQuery<unknown[]>(c.env, "warehouse_stock_ledger", {
+              filters: { is_archived: "eq.false" },
+              limit: 500,
+            })) || []
+        );
+        modulesData[mod] = { warehouse_stock_ledger: ledger };
+      } else if (mod === "tiktok") {
+        const tiktok = await cachedTableMirror<unknown[]>(c.env, "tiktok_orders", async () =>
+          (await supabaseQuery<unknown[]>(c.env, "tiktok_orders", {
+            filters: { is_archived: "eq.false" },
+            order: "updated_at.desc",
+            limit: 300,
+          })) || []
+        );
+        modulesData[mod] = { tiktok_orders: tiktok };
+      }
+    })
+  );
+
+  const versions = await readAllSyncVersions(c.env);
+  return c.json({
+    synced_at: Date.now(),
+    versions,
+    modules: modulesData,
+  });
+});
+
+// GET /api/sync/archived?table=...&before=... — Reads is_archived=true rows from Supabase
+const ARCHIVABLE_TABLES: Record<string, string> = {
+  orders_delivery: "updated_at",
+  orders_fulfillment: "updated_at",
+  orders_return: "updated_at",
+  orders_consignment: "updated_at",
+  invoices: "updated_at",
+  credit_notes: "updated_at",
+  tiktok_orders: "updated_at",
+  tiktok_orders_output: "updated_at",
+  warehouse_tiktok_outputs: "updated_at",
+  b2c_outputs: "updated_at",
+  driver_logs: "updated_at",
+  warehouse_transactions: "updated_at",
+  warehouse_supplier_orders: "updated_at",
+  warehouse_supplier_payments: "created_at",
+  consignment_ledger: "created_at",
+  consignment_scan_sales: "updated_at",
+};
+
+app.get("/api/sync/archived", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+
+  const table = String(c.req.query("table") || "").trim();
+  const tsCol = ARCHIVABLE_TABLES[table];
+  if (!tsCol) {
+    return c.json({ error: "Invalid or non-archivable table." }, 400);
+  }
+
+  const before = Number(c.req.query("before") || 0);
+  const limit = Math.min(500, Math.max(1, Number(c.req.query("limit") || 100) || 100));
+  const filters: Record<string, string> = { is_archived: "eq.true" };
+  if (Number.isFinite(before) && before > 0) {
+    filters[tsCol] = `lt.${Math.floor(before)}`;
+  }
+
+  const rows =
+    (await supabaseQuery<unknown[]>(c.env, table, {
+      filters,
+      order: `${tsCol}.desc`,
+      limit,
+    })) || [];
+
+  return c.json({
+    table,
+    count: rows.length,
+    rows,
+  });
+});
+
+// GET /api/sync/bootstrap — Single-call indexed snapshot for Orbit Panel IndexedDB Offline Read-Only Cache
+app.get("/api/sync/bootstrap", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+
+  const [
+    ordersDelivery,
+    ordersFulfillment,
+    ordersReturn,
+    ordersConsignment,
+    invoices,
+    creditNotes,
+    buyerRegistries,
+    buyerAddresses,
+    catalogProducts,
+  ] = await Promise.all([
+    cachedTableMirror<unknown[]>(c.env, "orders_delivery_300", async () =>
+      (await supabaseQuery<unknown[]>(c.env, "orders_delivery", {
+        filters: { is_archived: "eq.false" },
+        order: "create_date.desc",
+        limit: 300,
+      })) || []
+    ),
+    supabaseQuery<unknown[]>(c.env, "orders_fulfillment", {
+      filters: { is_archived: "eq.false" },
+      order: "created_at.desc",
+      limit: 300,
+    }).then((r) => r || []),
+    supabaseQuery<unknown[]>(c.env, "orders_return", {
+      filters: { is_archived: "eq.false" },
+      order: "create_date.desc",
+      limit: 300,
+    }).then((r) => r || []),
+    supabaseQuery<unknown[]>(c.env, "orders_consignment", {
+      filters: { is_archived: "eq.false" },
+      order: "created_at.desc",
+      limit: 300,
+    }).then((r) => r || []),
+    supabaseQuery<unknown[]>(c.env, "invoices", {
+      filters: { is_archived: "eq.false" },
+      order: "created_at.desc",
+      limit: 300,
+    }).then((r) => r || []),
+    supabaseQuery<unknown[]>(c.env, "credit_notes", {
+      filters: { is_archived: "eq.false" },
+      order: "created_at.desc",
+      limit: 300,
+    }).then((r) => r || []),
+    cachedTableMirror<unknown[]>(c.env, "buyer_registries", async () =>
+      (await supabaseQuery<unknown[]>(c.env, "buyer_registries", {
+        order: "buyer_name.asc",
+        limit: 500,
+      })) || []
+    ),
+    cachedTableMirror<unknown[]>(c.env, "buyer_addresses", async () =>
+      (await supabaseQuery<unknown[]>(c.env, "buyer_addresses", {
+        limit: 1000,
+      })) || []
+    ),
+    cachedTableMirror<unknown[]>(c.env, "catalog_products", async () =>
+      (await supabaseQuery<unknown[]>(c.env, "catalog_products", {
+        order: "sku.asc",
+        limit: 1000,
+      })) || []
+    ),
+  ]);
+
+  return c.json({
+    synced_at: Date.now(),
+    tables: {
+      orders_delivery: ordersDelivery,
+      orders_fulfillment: ordersFulfillment,
+      orders_return: ordersReturn,
+      orders_consignment: ordersConsignment,
+      invoices,
+      credit_notes: creditNotes,
+      buyer_registries: buyerRegistries,
+      buyer_addresses: buyerAddresses,
+      catalog_products: catalogProducts,
+    },
+  });
+});
 
 export default {
   fetch: app.fetch,

@@ -1258,7 +1258,7 @@ export function WarehouseManageStockPage() {
       <Modal
         opened={startQtyOpen}
         onClose={() => setStartQtyOpen(false)}
-        title="Set Start Quantity (EA)"
+        title="Set Start Quantity"
         size="md"
       >
         <Stack gap="sm">
@@ -1277,7 +1277,7 @@ export function WarehouseManageStockPage() {
             searchable
           />
           <NumberInput
-            label="Start Quantity (EA)"
+            label="Start Quantity"
             min={0}
             value={startQtyEa}
             onChange={(v) => setStartQtyEa(Number(v) || 0)}
@@ -1394,9 +1394,9 @@ export function WarehouseManageStockPage() {
                   <Table.Tr>
                     <Table.Th>SKU</Table.Th>
                     <Table.Th>Product</Table.Th>
-                    <Table.Th ta="right">Ordered (EA)</Table.Th>
-                    <Table.Th ta="right">Received (EA)</Table.Th>
-                    <Table.Th ta="right">Extra (EA)</Table.Th>
+                    <Table.Th ta="right">Ordered</Table.Th>
+                    <Table.Th ta="right">Received</Table.Th>
+                    <Table.Th ta="right">Extra</Table.Th>
                     <Table.Th ta="right">Price / EA</Table.Th>
                   </Table.Tr>
                 </Table.Thead>
@@ -1691,7 +1691,7 @@ export function WarehouseManageStockPage() {
                 <Table.Tr>
                   <Table.Th>SKU</Table.Th>
                   <Table.Th>Product Name</Table.Th>
-                  <Table.Th ta="right">Qty (EA)</Table.Th>
+                  <Table.Th ta="right">Qty</Table.Th>
                   <Table.Th ta="right">Carton Equiv.</Table.Th>
                 </Table.Tr>
               </Table.Thead>
@@ -1747,7 +1747,7 @@ export function WarehouseManageStockPage() {
                     style={{ flex: 1 }}
                   />
                   <NumberInput
-                    label={idx === 0 ? "Qty (EA)" : undefined}
+                    label={idx === 0 ? "Qty" : undefined}
                     min={0}
                     w={120}
                     value={row.qty_ea}
@@ -1884,7 +1884,7 @@ export function WarehouseManageStockPage() {
                 <Table.Th>Date</Table.Th>
                 <Table.Th>Type</Table.Th>
                 <Table.Th ta="right">Items</Table.Th>
-                <Table.Th ta="right">Total (EA)</Table.Th>
+                <Table.Th ta="right">Total</Table.Th>
                 <Table.Th ta="right">SMV PDF</Table.Th>
               </Table.Tr>
             </Table.Thead>

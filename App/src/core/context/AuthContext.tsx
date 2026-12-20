@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import type { Employee } from '../types/auth';
 import { authLogin, authMe, authQuickTap, fetchEmployees, type AuthAccountResponse } from '../api/client';
+import { clearOaOfflineDb, flushOaOutbox, getOaOutboxCount } from '../lib/offlineQueue';
 
 const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000; // 30 Days
 
@@ -192,15 +193,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = () => {
-    localStorage.removeItem('ib_auth_user');
-    localStorage.removeItem('ib_auth_token');
-    localStorage.removeItem('ib_session_expiry');
-    localStorage.removeItem('auth_picker_name');
-    localStorage.removeItem('auth_driver_name');
-    localStorage.removeItem('auth_timestamp');
-    localStorage.removeItem('active_job_id');
-    localStorage.removeItem('active_job_driver_logs');
-    setCurrentUser(null);
+    void (async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        await flushOaOutbox().catch(() => {});
+      }
+      const pending = await getOaOutboxCount();
+      if (pending > 0 && typeof window !== 'undefined') {
+        const proceed = window.confirm(
+          `You have ${pending} offline action(s) waiting to sync. Signing out will discard them. Continue?`
+        );
+        if (!proceed) return;
+      }
+      localStorage.removeItem('ib_auth_user');
+      localStorage.removeItem('ib_auth_token');
+      localStorage.removeItem('ib_session_expiry');
+      localStorage.removeItem('auth_picker_name');
+      localStorage.removeItem('auth_driver_name');
+      localStorage.removeItem('auth_timestamp');
+      localStorage.removeItem('active_job_id');
+      localStorage.removeItem('active_job_driver_logs');
+      localStorage.removeItem('ib_employees');
+      await clearOaOfflineDb();
+      setCurrentUser(null);
+    })();
   };
 
   const refreshAuth = async () => {

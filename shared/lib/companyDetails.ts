@@ -16,7 +16,7 @@ export const DEFAULT_COMPANY_DETAILS: CompanyDetails = {
 };
 
 let cachedCompanyDetails: { value: CompanyDetails; fetchedAt: number } | null = null;
-const CACHE_TTL_MS = 30_000;
+const CACHE_TTL_MS = 10 * 60_000;
 
 export function invalidateSharedCompanyDetailsCache(): void {
   cachedCompanyDetails = null;

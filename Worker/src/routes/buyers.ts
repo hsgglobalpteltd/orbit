@@ -8,7 +8,7 @@ import {
   supabaseQuery,
   type SupabaseEnv,
 } from "../lib/supabase";
-import { propagateLatLngToPendingOrders } from "./orders";
+import { propagateLatLngToPendingOrders } from "./orders-trade";
 import type { AppEnv } from "./users";
 
 function parseCompanyDetails(raw: unknown) {
@@ -94,9 +94,19 @@ export interface BuyerRegistryRecord {
   payment_terms_days?: number;
   vendor_code?: string;
   vendor_code_consignment?: string;
+  tax_code?: string;
+  status?: string;
+  no_chain?: boolean;
   created_at: number;
   updated_at: number;
 }
+
+const VENDOR_ELIGIBLE_CHANNELS = new Set([
+  "Retailer",
+  "Small Retailer",
+  "3P Logistics",
+  "Export",
+]);
 
 export interface BuyerChainRecord {
   id: string;
@@ -269,6 +279,7 @@ buyersRoutes.get("/", async (c) => {
   const pageParam = c.req.query("page");
   const limitParam = c.req.query("limit");
   const search = (c.req.query("search") || "").trim();
+  const statusParam = (c.req.query("status") || "").trim();
 
   if (pageParam || limitParam) {
     const page = Math.max(1, parseInt(pageParam || "1", 10) || 1);
@@ -276,6 +287,9 @@ buyersRoutes.get("/", async (c) => {
     const offset = (page - 1) * limit;
 
     const rawParams: string[] = [];
+    if (statusParam && statusParam !== "All") {
+      rawParams.push(`status=eq.${encodeURIComponent(statusParam)}`);
+    }
     if (search) {
       const safe = search.replace(/[,()*]/g, " ").trim();
       if (safe) {
@@ -347,6 +361,39 @@ buyersRoutes.post("/", async (c) => {
   }
 
   const now = Date.now();
+  const isVendorEligible = VENDOR_ELIGIBLE_CHANNELS.has(channel);
+  const taxCode = String(body.tax_code || "SR9").trim() === "SR9i" ? "SR9i" : "SR9";
+  const buyerStatus = String(body.status || "Active").trim() || "Active";
+  const noChain = Boolean(body.no_chain);
+  const billingAddress =
+    typeof body.billing_address === "string" ? body.billing_address.trim() : "";
+  let defaultBillingAddressId = "";
+
+  if (billingAddress) {
+    const addrId = `ADR-${id}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    await supabaseQuery(c.env, "buyer_addresses", {
+      method: "POST",
+      body: {
+        id: addrId,
+        buyer_id: id,
+        chain_id: "",
+        location_type: "HQ",
+        outlet_id: "",
+        location_name: "Billing Address",
+        address_type: "Billing",
+        address: billingAddress,
+        postal_code: "",
+        contact_person: "",
+        contact_phone: "",
+        is_active: true,
+        address_status: "Active",
+        created_at: now,
+        updated_at: now,
+      },
+    });
+    defaultBillingAddressId = addrId;
+  }
+
   const created = await supabaseQuery<BuyerRegistryRecord>(c.env, "buyer_registries", {
     method: "POST",
     body: {
@@ -356,30 +403,42 @@ buyersRoutes.post("/", async (c) => {
       channel,
       payment_terms_days: paymentTermsDays,
       company_details: companyDetails,
-      vendor_code: typeof body.vendor_code === "string" ? body.vendor_code.trim() : "",
+      vendor_code: isVendorEligible && typeof body.vendor_code === "string" ? body.vendor_code.trim() : "",
       vendor_code_consignment:
-        typeof body.vendor_code_consignment === "string"
+        isVendorEligible && typeof body.vendor_code_consignment === "string"
           ? body.vendor_code_consignment.trim()
           : "",
+      tax_code: taxCode,
+      status: buyerStatus,
+      no_chain: noChain,
+      default_billing_address_id: defaultBillingAddressId,
       created_at: now,
       updated_at: now,
     },
     single: true,
   });
 
-  // Auto-create default chain matching buyer_name
-  await supabaseQuery<BuyerChainRecord>(c.env, "buyer_chains", {
-    method: "POST",
-    body: {
-      id: `CHN-${id}`,
-      buyer_id: id,
-      chain_name: buyerName,
-      created_at: now,
-      updated_at: now,
-    },
-  });
+  if (!noChain) {
+    // Auto-create default chain matching buyer_name
+    await supabaseQuery<BuyerChainRecord>(c.env, "buyer_chains", {
+      method: "POST",
+      body: {
+        id: `CHN-${id}`,
+        buyer_id: id,
+        chain_name: buyerName,
+        created_at: now,
+        updated_at: now,
+      },
+    });
+  }
 
-  await invalidateKvKeys(c.env, ["table:buyers", "buyer_chains_all_v1", "driver_lookup_v1"]);
+  await invalidateKvKeys(c.env, [
+    "table:buyers",
+    "table:buyer_registries",
+    "table:buyer_addresses",
+    "buyer_chains_all_v1",
+    "driver_lookup_v1",
+  ]);
   return c.json({ buyer: created }, 201);
 });
 
@@ -402,9 +461,23 @@ buyersRoutes.patch("/:id", async (c) => {
     updated_at: Date.now(),
   };
   if (companyCode) patchBody.company_code = companyCode;
-  if (typeof body.vendor_code === "string") patchBody.vendor_code = body.vendor_code.trim();
-  if (typeof body.vendor_code_consignment === "string") {
-    patchBody.vendor_code_consignment = body.vendor_code_consignment.trim();
+  if (!VENDOR_ELIGIBLE_CHANNELS.has(channel)) {
+    patchBody.vendor_code = "";
+    patchBody.vendor_code_consignment = "";
+  } else {
+    if (typeof body.vendor_code === "string") patchBody.vendor_code = body.vendor_code.trim();
+    if (typeof body.vendor_code_consignment === "string") {
+      patchBody.vendor_code_consignment = body.vendor_code_consignment.trim();
+    }
+  }
+  if (typeof body.tax_code === "string") {
+    patchBody.tax_code = body.tax_code.trim() === "SR9i" ? "SR9i" : "SR9";
+  }
+  if (typeof body.status === "string" && body.status.trim()) {
+    patchBody.status = body.status.trim();
+  }
+  if (body.no_chain !== undefined) {
+    patchBody.no_chain = Boolean(body.no_chain);
   }
   if (body.company_details !== undefined) {
     patchBody.company_details = parseCompanyDetails(body.company_details);
@@ -414,6 +487,37 @@ buyersRoutes.patch("/:id", async (c) => {
     if (Number.isFinite(rawTerms) && rawTerms >= 0) {
       patchBody.payment_terms_days = Math.round(rawTerms);
     }
+  }
+  if (typeof body.default_billing_address_id === "string") {
+    patchBody.default_billing_address_id = body.default_billing_address_id.trim();
+  }
+  const newBillingAddress =
+    typeof body.billing_address === "string" ? body.billing_address.trim() : "";
+  if (newBillingAddress) {
+    const now = Date.now();
+    const addrId = `ADR-${id}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    await supabaseQuery(c.env, "buyer_addresses", {
+      method: "POST",
+      body: {
+        id: addrId,
+        buyer_id: id,
+        chain_id: "",
+        location_type: "HQ",
+        outlet_id: "",
+        location_name: "Billing Address",
+        address_type: "Billing",
+        address: newBillingAddress,
+        postal_code: "",
+        contact_person: "",
+        contact_phone: "",
+        is_active: true,
+        address_status: "Active",
+        created_at: now,
+        updated_at: now,
+      },
+    });
+    patchBody.default_billing_address_id = addrId;
+    await invalidateKvKeys(c.env, ["table:buyer_addresses"]);
   }
 
   const updated = await supabaseQuery<BuyerRegistryRecord>(c.env, "buyer_registries", {
@@ -438,7 +542,13 @@ buyersRoutes.delete("/:id", async (c) => {
     method: "DELETE",
     filters: { id },
   });
-  await invalidateKvKeys(c.env, ["table:buyers", "buyer_chains_all_v1", "driver_lookup_v1"]);
+  await invalidateKvKeys(c.env, [
+    "table:buyers",
+    "table:buyer_registries",
+    "table:buyer_addresses",
+    "buyer_chains_all_v1",
+    "driver_lookup_v1",
+  ]);
   return c.json({ success: true });
 });
 
@@ -478,6 +588,7 @@ buyersRoutes.get("/chains", async (c) => {
 buyersRoutes.get("/addresses", async (c) => {
   const buyerId = c.req.query("buyer_id");
   const chainId = c.req.query("chain_id");
+  const addressType = (c.req.query("address_type") || "").trim().toLowerCase();
   const search = (c.req.query("search") || "").trim();
   const page = Math.max(1, parseInt(c.req.query("page") || "1", 10) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(c.req.query("limit") || "10", 10) || 10));
@@ -488,6 +599,11 @@ buyersRoutes.get("/addresses", async (c) => {
   if (chainId) filters.chain_id = chainId;
 
   const rawParams: string[] = [];
+  if (addressType === "billing") {
+    rawParams.push("address_type=in.(billing,both)");
+  } else if (addressType) {
+    filters.address_type = addressType;
+  }
   if (search) {
     const safe = search.replace(/[,()*]/g, " ").trim();
     const lower = safe.toLowerCase();
@@ -710,11 +826,19 @@ buyersRoutes.post("/addresses", async (c) => {
   const contactPhone = typeof body.contact_phone === "string" ? body.contact_phone.trim() : "";
 
   const isBilling = addressType === "billing";
-  if (!buyerId || (!isBilling && !chainId) || !locationName || !address) {
+  const buyerRow = buyerId
+    ? await supabaseQuery<{ id: string; no_chain?: boolean }>(c.env, "buyer_registries", {
+        filters: { id: buyerId },
+        select: "id,no_chain",
+        single: true,
+      })
+    : null;
+  const skipChain = isBilling || Boolean(buyerRow?.no_chain);
+  if (!buyerId || (!skipChain && !chainId) || !locationName || !address) {
     return c.json(
       {
-        error: isBilling
-          ? "Buyer, Location Name, and Billing Address are required."
+        error: skipChain
+          ? "Buyer, Location Name, and Address are required."
           : "Buyer, Chain, Location Name, and Address are required.",
       },
       400
@@ -775,8 +899,32 @@ buyersRoutes.patch("/addresses/:id", async (c) => {
   const contactPerson = typeof body.contact_person === "string" ? body.contact_person.trim() : "";
   const contactPhone = typeof body.contact_phone === "string" ? body.contact_phone.trim() : "";
 
-  if (!chainId || !locationName || !address) {
-    return c.json({ error: "Chain, Location Name, and Address are required." }, 400);
+  const isBilling = addressType === "billing";
+  let skipChain = isBilling;
+  if (!skipChain) {
+    const existingAddr = await supabaseQuery<{ buyer_id?: string }>(c.env, "buyer_addresses", {
+      filters: { id },
+      select: "buyer_id",
+      single: true,
+    });
+    if (existingAddr?.buyer_id) {
+      const buyerRow = await supabaseQuery<{ no_chain?: boolean }>(c.env, "buyer_registries", {
+        filters: { id: existingAddr.buyer_id },
+        select: "no_chain",
+        single: true,
+      });
+      skipChain = Boolean(buyerRow?.no_chain);
+    }
+  }
+  if ((!skipChain && !chainId) || !locationName || !address) {
+    return c.json(
+      {
+        error: skipChain
+          ? "Location Name and Address are required."
+          : "Chain, Location Name, and Address are required.",
+      },
+      400
+    );
   }
 
   const updated = await supabaseQuery<BuyerAddressRecord>(c.env, "buyer_addresses", {

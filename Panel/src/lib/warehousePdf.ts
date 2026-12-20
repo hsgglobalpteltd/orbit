@@ -93,7 +93,7 @@ async function generateSmvPdfDoc(
   autoTable(doc, {
     startY: tx.remark ? 66 : 61,
     margin: { left: margin, right: margin, bottom: 26 },
-    head: [["#", "SKU", "Product Name", "Qty (EA)", "Carton Equiv."]],
+    head: [["#", "SKU", "Product Name", "Qty", "Carton Equiv."]],
     body: rows,
     styles: { font: "courier", fontSize: 8, cellPadding: 2.2 },
     headStyles: { fillColor: [28, 43, 27], font: "courier", fontStyle: "bold" },

@@ -1,5 +1,5 @@
 import type { Employee } from '../types/auth';
-import { cacheFirstFetch } from '../../../../shared/lib/local-cache';
+import { getIdbTableRows, writeIdbTableRows } from '../../../../shared/lib/offlineSync';
 
 export const WORKER_URL = 'https://orbit.hsgglobalpteltd.workers.dev';
 
@@ -60,18 +60,32 @@ export async function fetchEmployees(
   onBackgroundUpdate?: (fresh: Employee[]) => void
 ): Promise<Employee[]> {
   try {
-    return await cacheFirstFetch<Employee[]>(
-      'app_employees',
-      async () => {
-        const res = await fetch(`${WORKER_URL}/api/app-auth/accounts?t=${Date.now()}`);
-        if (!res.ok) {
-          throw new Error(`Failed to fetch employees: HTTP ${res.status}`);
-        }
-        const data = await res.json();
-        return Array.isArray(data) ? data : [];
-      },
-      onBackgroundUpdate
-    );
+    const cached = await getIdbTableRows<Employee>('orbit_app_db', 'app_employees');
+    if (cached.length > 0) {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        fetch(`${WORKER_URL}/api/app-auth/accounts?t=${Date.now()}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((fresh) => {
+            if (Array.isArray(fresh)) {
+              void writeIdbTableRows('orbit_app_db', 'app_employees', fresh);
+              if (onBackgroundUpdate && JSON.stringify(fresh) !== JSON.stringify(cached)) {
+                onBackgroundUpdate(fresh as Employee[]);
+              }
+            }
+          })
+          .catch(() => {});
+      }
+      return cached;
+    }
+
+    const res = await fetch(`${WORKER_URL}/api/app-auth/accounts?t=${Date.now()}`);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch employees: HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const list = Array.isArray(data) ? (data as Employee[]) : [];
+    await writeIdbTableRows('orbit_app_db', 'app_employees', list);
+    return list;
   } catch (err) {
     console.warn("Could not fetch centralized employees:", err);
     return [];

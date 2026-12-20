@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CollectFulfillmentPanel } from "./FulfillmentReturnsPage";
+import { FulfillmentMapPanel } from "./FulfillmentMapPanel";
 import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useDebouncedValue } from "@mantine/hooks";
 import { TablePaginationFooter } from "../../../../shared/components/DataTable";
+import { ExpandableSearchInput } from "../../../../shared/components/ExpandableSearchInput";
 import { PdfModule } from "../../../../shared/components/PdfModule";
 import { TableSplitButton } from "../../../../shared/components/TableSplitButton";
 import {
@@ -48,13 +50,11 @@ import {
 } from "@/ui";
 import {
   fetchBuyerLocations,
-  fetchBuyerPriceSheets,
   fetchBuyers,
   fetchNonSalesDos,
   fetchOrderLogs,
   fetchOrders,
   fetchOrdersSetting,
-  fetchPagedBuyerListingItems,
   updateNonSalesDo,
   updateOrderFulfillment,
   type OrderNonSalesRecord,
@@ -63,9 +63,11 @@ import {
 import {
   formatDateDMY,
   generateB2BPdfBlobUrl,
+  generateB2CDoAndOrPdfBlobUrl,
   generateCustomPrintPackPdfBlobUrl,
   generateMergedDoAndInvPdfBlobUrl,
   generateNonSalesPdfBlobUrl,
+  generateOriginalPoPdfBlobUrl,
   syncNonSalesDoSnapshot,
   syncOrderDoSnapshot,
   type B2BDocType,
@@ -102,13 +104,9 @@ const DELIVER_METHODS: DeliverMethodType[] = [
 const DISPATCH_ALPHA = "ABCDEFGHIJKLMNOPQSTUVWXYZ"; // Skips 'R' (reserved for Return Orders)
 
 function indexToAlphaMark(index: number): string {
-  let n = index;
-  let result = "";
-  while (n >= 0) {
-    result = DISPATCH_ALPHA[n % 25] + result;
-    n = Math.floor(n / 25) - 1;
-  }
-  return result;
+  const safe = Math.max(0, index);
+  const repeat = Math.floor(safe / DISPATCH_ALPHA.length) + 1;
+  return DISPATCH_ALPHA[safe % DISPATCH_ALPHA.length].repeat(repeat);
 }
 
 function alphaMarkToIndex(mark: string): number {
@@ -141,7 +139,7 @@ export function ManageFulfillmentPage() {
   const [pageSizeStr, setPageSizeStr] = useState<string>("15");
   const pageSize = Number(pageSizeStr) || 15;
 
-  const [mfMode, setMfMode] = useState<"dispatch" | "collect">("dispatch");
+  const [mfMode, setMfMode] = useState<"dispatch" | "collect" | "map">("dispatch");
   const [activeTab, setActiveTab] = useState<FulfillmentTab>("Pending");
   const [search, setSearch] = useState("");
   const [debouncedSearch] = useDebouncedValue(search, 250);
@@ -149,7 +147,8 @@ export function ManageFulfillmentPage() {
 
   const [viewer, setViewer] = useState<{
     title: string;
-    blobUrl: string;
+    blobUrl: string | null;
+    loading?: boolean;
   } | null>(null);
   const [logsOrder, setLogsOrder] = useState<OrderRecord | null>(null);
   const logsModalQuery = useQuery({
@@ -229,7 +228,7 @@ export function ManageFulfillmentPage() {
           return { orders: [], total: 0, page: 1, limit: 1, total_pages: 1 };
         }
         const res = await fetchOrders({
-          channel: "B2B",
+          channel: "B2B,B2C" as "B2B",
           fulfillment_tab: "Pending",
           page: markTargetIndex + 1,
           limit: 1,
@@ -242,7 +241,7 @@ export function ManageFulfillmentPage() {
         };
       }
       return fetchOrders({
-        channel: "B2B",
+        channel: "B2B,B2C" as "B2B",
         fulfillment_tab: activeTab,
         search: debouncedSearch,
         page,
@@ -398,6 +397,7 @@ export function ManageFulfillmentPage() {
               ...(vars.fulfillment_status ? { fulfillment_status: vars.fulfillment_status } : {}),
               ...(vars.fulfillment_type ? { fulfillment_type: vars.fulfillment_type } : {}),
               ...(vars.last_handled_by !== undefined ? { last_handled_by: vars.last_handled_by } : {}),
+              ...(vars.lat_lng !== undefined ? { lat_lng: vars.lat_lng } : {}),
               ...(vars.buyer_details
                 ? { buyer_details: { ...(o.buyer_details || {}), ...vars.buyer_details } }
                 : {}),
@@ -456,6 +456,9 @@ export function ManageFulfillmentPage() {
       queryClient.invalidateQueries({ queryKey: ["orders", "fulfillment"] });
       queryClient.invalidateQueries({ queryKey: ["orders", "B2B"] });
       queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
+      if (vars.sync_to_buyer_registry) {
+        queryClient.invalidateQueries({ queryKey: ["buyer-locations"] });
+      }
       notifications.show({
         color: "green",
         title: "Fulfillment Updated",
@@ -494,117 +497,18 @@ export function ManageFulfillmentPage() {
     };
   }, [viewer]);
 
-  const enrichOrderForPdf = async (order: OrderRecord): Promise<OrderRecord> => {
-    let enrichedOrder = order;
+  const snapshotOrderForPdf = (order: OrderRecord): OrderRecord => {
     const preResolvedChain = resolvedChainByDoc[order.doc_number];
-    if (preResolvedChain && !enrichedOrder.buyer_details?.chain_name?.trim()) {
-      enrichedOrder = {
-        ...enrichedOrder,
+    if (preResolvedChain && !order.buyer_details?.chain_name?.trim()) {
+      return {
+        ...order,
         buyer_details: {
-          ...(enrichedOrder.buyer_details || {}),
+          ...(order.buyer_details || {}),
           chain_name: preResolvedChain,
         },
       };
     }
-
-    if (!enrichedOrder.buyer_details?.chain_name?.trim()) {
-      let buyerId = enrichedOrder.buyer_details?.buyer_id;
-      if (!buyerId) {
-        const buyersRes = await fetchBuyers();
-        const buyersList = buyersRes.buyers || [];
-        const bName = (enrichedOrder.buyer_details?.buyer_name || "").trim().toLowerCase();
-        const matchedBuyer = bName
-          ? buyersList.find((b) => b.buyer_name.trim().toLowerCase() === bName)
-          : undefined;
-        if (matchedBuyer) {
-          buyerId = matchedBuyer.id;
-        }
-      }
-      let resolvedChain = "";
-      if (buyerId) {
-        const locRes = await fetchBuyerLocations(buyerId);
-        const normPostal = (v: unknown) => String(v || "").replace(/\D/g, "");
-        const normText = (v: unknown) =>
-          String(v || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-        const addressId = String(enrichedOrder.buyer_details?.address_id || "").trim();
-        const targetPostal = normPostal(enrichedOrder.buyer_details?.postal_code);
-        const targetLoc = normText(enrichedOrder.buyer_details?.location_name);
-        const matchedAddr =
-          (addressId ? (locRes.addresses || []).find((a) => a.id === addressId) : undefined) ||
-          (targetPostal.length >= 5
-            ? (locRes.addresses || []).find((a) => normPostal(a.postal_code) === targetPostal)
-            : undefined) ||
-          (targetLoc.length >= 3
-            ? (locRes.addresses || []).find((a) => {
-                const n = normText(a.location_name);
-                return n && (n.includes(targetLoc) || targetLoc.includes(n));
-              })
-            : undefined);
-        if (matchedAddr?.chain_id) {
-          const ch = (locRes.chains || []).find((c) => c.id === matchedAddr.chain_id);
-          if (ch?.chain_name) resolvedChain = ch.chain_name;
-        }
-      }
-      enrichedOrder = {
-        ...enrichedOrder,
-        buyer_details: {
-          ...(enrichedOrder.buyer_details || {}),
-          ...(buyerId ? { buyer_id: buyerId } : {}),
-          ...(resolvedChain ? { chain_name: resolvedChain } : {}),
-        },
-      };
-    }
-
-    const activeDoItems = enrichedOrder.order_items?.do_items || [];
-    const activePoItems = enrichedOrder.order_items?.po_items || [];
-    const needsPackEnrich =
-      activeDoItems.some((it) => Boolean(it.sku?.trim()) && (!it.packing || it.packing <= 1)) ||
-      activePoItems.some((it) => Boolean(it.sku?.trim()) && (!it.packing || it.packing <= 1));
-    const buyerIdForPack = enrichedOrder.buyer_details?.buyer_id;
-    if (needsPackEnrich && buyerIdForPack) {
-      try {
-        const sheetsRes = await fetchBuyerPriceSheets();
-        const buyerSheets = (sheetsRes.sheets || []).filter(
-          (sh) => sh.buyer_id === buyerIdForPack
-        );
-        const packBySku = new Map<string, number>();
-        for (const sh of buyerSheets) {
-          const listRes = await fetchPagedBuyerListingItems({
-            sheetId: sh.id,
-            page: 1,
-            limit: 1000,
-          });
-          for (const item of listRes.items || []) {
-            const m = String(item.pack_size ?? "").match(/(\d+(?:\.\d+)?)/);
-            const pack = m ? Number(m[1]) : 0;
-            if (!Number.isFinite(pack) || pack <= 0) continue;
-            const pSku = String(item.product_sku || "").trim().toUpperCase();
-            if (pSku && !packBySku.has(pSku)) packBySku.set(pSku, pack);
-            const bSku = String(item.buyer_sku || "").trim().toUpperCase();
-            if (bSku && !packBySku.has(bSku)) packBySku.set(bSku, pack);
-          }
-        }
-        const applyPack = <T extends { sku: string; packing?: number }>(list: T[]) =>
-          list.map((it) => {
-            const skuKey = String(it.sku || "").trim().toUpperCase();
-            if (!skuKey) return { ...it, packing: Number(it.packing || 0) };
-            const resolved = packBySku.get(skuKey);
-            return resolved ? { ...it, packing: resolved } : it;
-          });
-        enrichedOrder = {
-          ...enrichedOrder,
-          order_items: {
-            ...enrichedOrder.order_items,
-            do_items: applyPack(activeDoItems),
-            po_items: applyPack(activePoItems),
-          },
-        };
-      } catch {
-        // Keep existing packing if buyer listing lookup fails
-      }
-    }
-
-    return enrichedOrder;
+    return order;
   };
 
   const openSingleDocument = async (order: OrderRecord, docType: B2BDocType) => {
@@ -617,6 +521,7 @@ export function ManageFulfillmentPage() {
         order.doc_number.startsWith("NSO") ||
         order.doc_number.startsWith("SOV-DO-")
       ) {
+        setViewer({ title: `${docType} — ${order.doc_number}`, blobUrl: null, loading: true });
         const res = await fetchNonSalesDos({ search: order.doc_number });
         const found =
           (res.items || []).find((r) => r.do_number === order.doc_number) || res.items?.[0];
@@ -626,16 +531,45 @@ export function ManageFulfillmentPage() {
         setViewer({
           title: `${nsType} — ${found.do_number}`,
           blobUrl,
+          loading: false,
         });
         return;
       }
-      const enrichedOrder = await enrichOrderForPdf(order);
-      const blobUrl = await generateB2BPdfBlobUrl(enrichedOrder, docType);
+      if (docType === "PO") {
+        if (order.ref_document?.po_file_url) {
+          setViewer({
+            title: `Original PO — ${order.po_number}`,
+            blobUrl: order.ref_document.po_file_url,
+            loading: false,
+          });
+          return;
+        }
+        const snapUrls = Array.isArray(order.ref_document?.po_snapshot_urls)
+          ? order.ref_document.po_snapshot_urls
+          : [];
+        if (snapUrls.length > 0) {
+          setViewer({ title: `Original PO — ${order.po_number}`, blobUrl: null, loading: true });
+          const origUrl = await generateOriginalPoPdfBlobUrl(snapUrls);
+          if (origUrl) {
+            setViewer({
+              title: `Original PO — ${order.po_number}`,
+              blobUrl: origUrl,
+              loading: false,
+            });
+            return;
+          }
+        }
+      }
+      setViewer({ title: `${docType} — ${order.po_number}`, blobUrl: null, loading: true });
+      const snapshotOrder = snapshotOrderForPdf(order);
+      const blobUrl = await generateB2BPdfBlobUrl(snapshotOrder, docType);
       setViewer({
         title: `${docType} — ${order.po_number}`,
         blobUrl,
+        loading: false,
       });
     } catch (err) {
+      setViewer(null);
       notifications.show({
         color: "red",
         title: "Document Error",
@@ -662,6 +596,7 @@ export function ManageFulfillmentPage() {
         order.doc_number.startsWith("NSO") ||
         order.doc_number.startsWith("SOV-DO-")
       ) {
+        setViewer({ title: `Delivery Order — ${order.doc_number}`, blobUrl: null, loading: true });
         const res = await fetchNonSalesDos({ search: order.doc_number });
         const found =
           (res.items || []).find((r) => r.do_number === order.doc_number) || res.items?.[0];
@@ -670,21 +605,41 @@ export function ManageFulfillmentPage() {
         setViewer({
           title: `Delivery Order — ${found.do_number}`,
           blobUrl,
+          loading: false,
         });
         return;
       }
-      const enrichedOrder = await enrichOrderForPdf(order);
+      setViewer({
+        title:
+          order.channel === "B2C"
+            ? `DO & OR — ${order.doc_number}`
+            : `Print Document — ${order.po_number}`,
+        blobUrl: null,
+        loading: true,
+      });
+      const snapshotOrder = snapshotOrderForPdf(order);
+      if (order.channel === "B2C") {
+        const blobUrl = await generateB2CDoAndOrPdfBlobUrl(snapshotOrder, mark);
+        setViewer({
+          title: `DO & OR — ${order.doc_number}`,
+          blobUrl,
+          loading: false,
+        });
+        return;
+      }
       const printCfg = ordersSettingQuery.data?.setting?.b2b_print_config;
       const blobUrl = printCfg?.enabled
-        ? await generateCustomPrintPackPdfBlobUrl([{ order: enrichedOrder, mark }], printCfg)
-        : enrichedOrder.ref_document?.po_snapshot_urls?.length
-          ? await generateCustomPrintPackPdfBlobUrl([{ order: enrichedOrder, mark }], null)
-          : await generateMergedDoAndInvPdfBlobUrl(enrichedOrder);
+        ? await generateCustomPrintPackPdfBlobUrl([{ order: snapshotOrder, mark }], printCfg)
+        : snapshotOrder.ref_document?.po_snapshot_urls?.length
+          ? await generateCustomPrintPackPdfBlobUrl([{ order: snapshotOrder, mark }], null)
+          : await generateMergedDoAndInvPdfBlobUrl(snapshotOrder);
       setViewer({
         title: `Print Document — ${order.po_number}`,
         blobUrl,
+        loading: false,
       });
     } catch (err) {
+      setViewer(null);
       notifications.show({
         color: "red",
         title: "Document Error",
@@ -699,9 +654,10 @@ export function ManageFulfillmentPage() {
       .map((order, idx) => ({
         order,
         mark:
-          markTargetIndex !== null && markTargetIndex >= 0
+          order.mark_group?.trim() ||
+          (markTargetIndex !== null && markTargetIndex >= 0
             ? indexToAlphaMark(markTargetIndex)
-            : indexToAlphaMark((page - 1) * pageSize + idx),
+            : indexToAlphaMark((page - 1) * pageSize + idx)),
       }))
       .filter(
         ({ order }) =>
@@ -713,8 +669,8 @@ export function ManageFulfillmentPage() {
     if (selectedEntries.length === 0) {
       notifications.show({
         color: "yellow",
-        title: "No B2B Orders Selected",
-        message: "Select at least one B2B order to batch print.",
+        title: "No Trade Orders Selected",
+        message: "Select at least one Trade order to batch print.",
       });
       return;
     }
@@ -723,18 +679,16 @@ export function ManageFulfillmentPage() {
       if (viewer?.blobUrl) {
         URL.revokeObjectURL(viewer.blobUrl);
       }
-      const enrichedEntries: Array<{ order: OrderRecord; mark?: string }> = [];
-      for (const entry of selectedEntries) {
-        enrichedEntries.push({
-          order: await enrichOrderForPdf(entry.order),
-          mark: entry.mark,
-        });
-      }
+      const snapshotEntries = selectedEntries.map((entry) => ({
+        order: snapshotOrderForPdf(entry.order),
+        mark: entry.mark,
+      }));
       const printCfg = ordersSettingQuery.data?.setting?.b2b_print_config;
-      const blobUrl = await generateCustomPrintPackPdfBlobUrl(enrichedEntries, printCfg);
+      const blobUrl = await generateCustomPrintPackPdfBlobUrl(snapshotEntries, printCfg);
       setViewer({
-        title: `Batch Print (${enrichedEntries.length} Orders)`,
+        title: `Batch Print (${snapshotEntries.length} Orders)`,
         blobUrl,
+        loading: false,
       });
     } catch (err) {
       notifications.show({
@@ -870,6 +824,28 @@ export function ManageFulfillmentPage() {
             };
           });
         setReaddressSavedOptions(opts);
+        if (!order.lat_lng && !isSelfPickupAddr) {
+          const normPostal = (v: unknown) => String(v || "").replace(/\D/g, "");
+          const normText = (v: unknown) => String(v || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+          const targetAddrId = String(order.buyer_details?.address_id || "").trim();
+          const targetPostal = normPostal(order.buyer_details?.postal_code);
+          const targetLoc = normText(order.buyer_details?.location_name);
+          const matchedOpt =
+            (targetAddrId ? opts.find((o) => o.value === targetAddrId && o.lat_lng) : undefined) ||
+            (targetPostal.length >= 5
+              ? opts.find((o) => normPostal(o.postal_code) === targetPostal && o.lat_lng)
+              : undefined) ||
+            (targetLoc.length >= 3
+              ? opts.find((o) => {
+                  const n = normText(o.location_name);
+                  return Boolean(o.lat_lng && n && (n.includes(targetLoc) || targetLoc.includes(n)));
+                })
+              : undefined);
+          if (matchedOpt?.lat_lng) {
+            setReaddressLatLng(matchedOpt.lat_lng);
+            if (!targetAddrId) setReaddressAddressId(matchedOpt.value);
+          }
+        }
       }
     } catch {
       // Allow manual entry if buyer address lookup fails
@@ -1036,17 +1012,22 @@ export function ManageFulfillmentPage() {
 
         <Tabs
           value={mfMode}
-          onChange={(val) => setMfMode(val === "collect" ? "collect" : "dispatch")}
+          onChange={(val) =>
+            setMfMode(val === "collect" ? "collect" : val === "map" ? "map" : "dispatch")
+          }
         >
           <Tabs.List>
             <Tabs.Tab value="dispatch">Dispatch</Tabs.Tab>
             <Tabs.Tab value="collect">Collect</Tabs.Tab>
+            <Tabs.Tab value="map">Map</Tabs.Tab>
           </Tabs.List>
         </Tabs>
       </Group>
 
       {mfMode === "collect" ? (
         <CollectFulfillmentPanel />
+      ) : mfMode === "map" ? (
+        <FulfillmentMapPanel onSelectOrder={(order) => setLogsOrder(order)} />
       ) : (
       <>
       <Stack gap="md" p="md" flex={1} mih={0} style={{ overflow: "hidden" }}>
@@ -1075,12 +1056,9 @@ export function ManageFulfillmentPage() {
                 Print Selected ({selectedDocNumbers.length})
               </Button>
             )}
-            <TextInput
-              placeholder="Search"
-              leftSection={<IconSearch size={16} stroke={1.6} />}
+            <ExpandableSearchInput
               value={search}
               onChange={(e) => setSearch(e.currentTarget.value)}
-              w={260}
             />
           </Group>
         </Group>
@@ -1169,9 +1147,10 @@ export function ManageFulfillmentPage() {
                 ) : (
                   orders.map((order, idx) => {
                     const mark =
-                      markTargetIndex !== null && markTargetIndex >= 0
+                      order.mark_group?.trim() ||
+                      (markTargetIndex !== null && markTargetIndex >= 0
                         ? indexToAlphaMark(markTargetIndex)
-                        : indexToAlphaMark((page - 1) * pageSize + idx);
+                        : indexToAlphaMark((page - 1) * pageSize + idx));
                     const stage = (order.fulfillment_status || "Ready to Pick") as FulfillmentStage;
                     const orderType = (order.fulfillment_type || "Normal") as FulfillmentOrderType;
                     const isDelivered = stage === "Delivered";
@@ -1356,9 +1335,23 @@ export function ManageFulfillmentPage() {
                               )}
                             </Table.Td>
                             <Table.Td>
-                              <Text size="xs" fw={600}>
-                                {stage}
-                              </Text>
+                              <Stack gap={2}>
+                                <Text size="xs" fw={600}>
+                                  {stage}
+                                </Text>
+                                {stage === "Out for Delivery" &&
+                                  order.pod_details?.driver_phase === "heading" && (
+                                    <Text size="xs" c="blue">
+                                      Driver heading here
+                                    </Text>
+                                  )}
+                                {stage === "Out for Delivery" &&
+                                  order.pod_details?.driver_phase === "arrived" && (
+                                    <Text size="xs" c="teal">
+                                      Driver arrived
+                                    </Text>
+                                  )}
+                              </Stack>
                             </Table.Td>
                             <Table.Td>
                               <Text size="xs" truncate>
@@ -1368,7 +1361,6 @@ export function ManageFulfillmentPage() {
                             <Table.Td>
                               <TableSplitButton
                                 label="Print Document"
-                                leftSection={<IconPrinter size={13} stroke={1.6} />}
                                 onClick={() => openMergedDocument(order, mark)}
                               >
                                 <Menu.Item
@@ -2000,6 +1992,8 @@ export function ManageFulfillmentPage() {
           </Stack>
         )}
       </Modal>
+      </>
+      )}
 
       {/* Activity Logs Modal */}
       <Modal
@@ -2010,44 +2004,82 @@ export function ManageFulfillmentPage() {
         centered
       >
         {logsOrder && (
-          <ScrollArea mah={420}>
-            <Stack gap="sm">
-              {logsModalQuery.isLoading && activeMfLogsList.length === 0 ? (
-                <Center py="md">
-                  <Loader size="sm" />
-                </Center>
-              ) : (
-                activeMfLogsList
-                  .slice()
-                  .reverse()
-                  .map((entry, idx) => (
-                  <Box
-                    key={`${entry.timestamp}-${idx}`}
-                    pb="xs"
-                    style={{
-                      borderBottom: "1px solid var(--mantine-color-default-border)",
-                    }}
-                  >
-                    <Group justify="space-between" gap="xs">
-                      <Text size="sm" fw={600}>
-                        {entry.action}
-                      </Text>
+          <Stack gap="sm">
+            <Group gap="xs" wrap="wrap">
+              <Button
+                size="xs"
+                variant="default"
+                onClick={() => void openSingleDocument(logsOrder, "PO")}
+              >
+                PO
+              </Button>
+              {logsOrder.ref_document?.do_number && (
+                <Button
+                  size="xs"
+                  variant="default"
+                  onClick={() => void openSingleDocument(logsOrder, "DO")}
+                >
+                  DO
+                </Button>
+              )}
+              {logsOrder.ref_document?.gdn_number && (
+                <Button
+                  size="xs"
+                  variant="default"
+                  onClick={() => void openSingleDocument(logsOrder, "GDN")}
+                >
+                  GDN
+                </Button>
+              )}
+              {logsOrder.ref_document?.inv_number && (
+                <Button
+                  size="xs"
+                  variant="default"
+                  onClick={() => void openSingleDocument(logsOrder, "INV")}
+                >
+                  INV
+                </Button>
+              )}
+            </Group>
+            <ScrollArea mah={420}>
+              <Stack gap="sm">
+                {logsModalQuery.isLoading && activeMfLogsList.length === 0 ? (
+                  <Center py="md">
+                    <Loader size="sm" />
+                  </Center>
+                ) : (
+                  activeMfLogsList
+                    .slice()
+                    .reverse()
+                    .map((entry, idx) => (
+                    <Box
+                      key={`${entry.timestamp}-${idx}`}
+                      pb="xs"
+                      style={{
+                        borderBottom: "1px solid var(--mantine-color-default-border)",
+                      }}
+                    >
+                      <Group justify="space-between" gap="xs">
+                        <Text size="sm" fw={600}>
+                          {entry.action}
+                        </Text>
+                        <Text size="xs" c="dimmed">
+                          {formatDateTimeDMY(entry.timestamp)}
+                        </Text>
+                      </Group>
                       <Text size="xs" c="dimmed">
-                        {formatDateTimeDMY(entry.timestamp)}
+                        By {entry.actionBy}
                       </Text>
-                    </Group>
-                    <Text size="xs" c="dimmed">
-                      By {entry.actionBy}
-                    </Text>
-                    {entry.remark && (
-                      <Text size="xs" mt={4}>
-                        {entry.remark}
-                      </Text>
-                    )}
-                  </Box>
-                )))}
-            </Stack>
-          </ScrollArea>
+                      {entry.remark && (
+                        <Text size="xs" mt={4}>
+                          {entry.remark}
+                        </Text>
+                      )}
+                    </Box>
+                  )))}
+              </Stack>
+            </ScrollArea>
+          </Stack>
         )}
       </Modal>
 
@@ -2057,6 +2089,7 @@ export function ManageFulfillmentPage() {
         onClose={closeViewer}
         title={viewer?.title || "Document Preview"}
         blobUrl={viewer?.blobUrl}
+        loading={Boolean(viewer?.loading)}
         iframeTitle={viewer?.title}
       />
 
@@ -2255,8 +2288,6 @@ export function ManageFulfillmentPage() {
           </Stack>
         )}
       </Modal>
-      </>
-      )}
     </Paper>
   );
 }

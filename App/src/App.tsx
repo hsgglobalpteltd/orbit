@@ -11,6 +11,7 @@ import {
 import { PinAuthOverlay } from './portal/PinAuthOverlay';
 import { AppsGrid } from './portal/AppsGrid';
 import { APP_REGISTRY, type AppRegistryItem } from './core/types/auth';
+import { flushOaOutbox, syncOaFulfillmentVersions } from './core/lib/offlineQueue';
 
 const App2Picker = lazy(() =>
   import('./apps/app2-Picker').then((m) => ({ default: m.App2Picker }))
@@ -76,6 +77,39 @@ export const App: React.FC = () => {
 
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  useEffect(() => {
+    if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+      void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    }
+    void flushOaOutbox();
+    void syncOaFulfillmentVersions(false);
+
+    const onOnline = () => {
+      void flushOaOutbox();
+      void syncOaFulfillmentVersions(true);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void flushOaOutbox();
+        void syncOaFulfillmentVersions(false);
+      }
+    };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void flushOaOutbox();
+        void syncOaFulfillmentVersions(false);
+      }
+    }, 60_000);
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(timer);
+    };
   }, []);
 
   const effectiveApp = isAuthenticated ? activeApp : null;

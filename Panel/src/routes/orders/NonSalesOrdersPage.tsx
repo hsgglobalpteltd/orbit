@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { TablePaginationFooter } from "../../../../shared/components/DataTable";
+import { ExpandableSearchInput } from "../../../../shared/components/ExpandableSearchInput";
 import { PdfModule } from "../../../../shared/components/PdfModule";
+import {
+  UnifiedOrderFormModal,
+  type UnifiedBuyerOption,
+  type UnifiedOrderFormValue,
+  type UnifiedProductOption,
+} from "../../../../shared/components/UnifiedOrderFormModal";
 import {
   IconBan,
   IconChevronDown,
@@ -40,6 +47,7 @@ import {
   cancelNonSalesDo,
   createNonSalesDo,
   deleteNonSalesDo,
+  fetchAllBuyerLocations,
   fetchBuyers,
   fetchCatalogProductList,
   fetchNonSalesDos,
@@ -147,6 +155,107 @@ export function NonSalesOrdersPage() {
     queryKey: ["buyers", "for-non-sales"],
     queryFn: () => fetchBuyers(),
   });
+
+  const allBuyerLocationsQuery = useQuery({
+    queryKey: ["buyer-locations", "all-unified-nso"],
+    queryFn: () => fetchAllBuyerLocations(),
+    enabled: modalOpen,
+    staleTime: 5 * 60_000,
+  });
+
+  const unifiedBuyers = useMemo<UnifiedBuyerOption[]>(() => {
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+    return (buyersQuery.data?.buyers || [])
+      .filter((b) => String(b.status || "").trim().toLowerCase() === "active")
+      .map((b) => ({
+        id: b.id,
+        buyer_name: b.buyer_name,
+        payment_terms_days: Number(b.payment_terms_days || 0),
+        chains: allChains
+          .filter((c) => c.buyer_id === b.id)
+          .map((c) => ({ id: c.id, chain_name: c.chain_name })),
+        addresses: allAddresses
+          .filter((a) => a.buyer_id === b.id)
+          .map((a) => ({
+            id: a.id,
+            address_type: a.address_type,
+            chain_id: a.chain_id,
+            location_name: a.location_name,
+            full_address: a.address,
+            postal_code: a.postal_code,
+            is_default: b.default_billing_address_id === a.id,
+          })),
+      }));
+  }, [buyersQuery.data, allBuyerLocationsQuery.data]);
+
+  const unifiedCatalogProducts = useMemo<UnifiedProductOption[]>(() => {
+    return (catalogQuery.data?.products || []).map((p) => {
+      const m = String(p.pack_size || "").match(/(\d+)/);
+      const packNum = m ? Math.max(1, Number(m[1])) : 1;
+      return {
+        sku: p.sku,
+        product_name: p.product_name,
+        packing: packNum,
+        uom: p.uom || "EA",
+      };
+    });
+  }, [catalogQuery.data]);
+
+  const nsoInitialValue = useMemo<Partial<UnifiedOrderFormValue>>(() => {
+    if (!editing) {
+      return {
+        account_key: "__CUSTOM__",
+        chargeable: "NC",
+        payment_terms: "Cash Sales",
+        delivery_date: new Date().toISOString().slice(0, 10),
+        items: [],
+      };
+    }
+    return {
+      account_key: "__CUSTOM__",
+      recipient_name: editing.recipient_name || "",
+      contact_phone: editing.recipient_phone || "",
+      delivery_address:
+        editing.delivery_address === "Self-Pickup"
+          ? "NO. 9 EUNOS AVE 8A, #02-00, STIE BUILDING, SG 409461"
+          : editing.delivery_address || "",
+      postal_code:
+        editing.delivery_address === "Self-Pickup"
+          ? "409461"
+          : editing.postal_code || "",
+      delivery_date: editing.created_at
+        ? new Date(editing.created_at).toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10),
+      chargeable: editing.is_chargeable ? "C" : "NC",
+      bill_to: editing.bill_to || editing.recipient_name || "",
+      billing_address: "",
+      payment_terms: "Cash Sales",
+      items: (editing.items || []).map((it) => {
+        const sku = String(it.sku || "").trim();
+        const rec = it as unknown as Record<string, unknown>;
+        const remarksArr = Array.isArray(rec.remarks)
+          ? (rec.remarks as unknown[]).map((r) => String(r || "").trim()).filter(Boolean).slice(0, 5)
+          : String(rec.remark || "")
+              .split("\n")
+              .map((r) => r.trim())
+              .filter(Boolean)
+              .slice(0, 5);
+        return {
+          sku,
+          sku_mode: sku ? "catalog" : "custom",
+          product_name: it.product_name || "",
+          qty: Number(it.qty || 1) || 1,
+          packing: sku ? Math.max(1, Math.floor(Number(rec.packing || 1))) : null,
+          unit_price: Number(it.unit_price || 0) || 0,
+          tax_type:
+            rec.tax_type === "ZR" ? "ZR" : rec.tax_type === "SR9i" ? "SR9i" : "SR9",
+          remarks: remarksArr,
+          remark: remarksArr.join("\n"),
+        };
+      }),
+    };
+  }, [editing]);
 
   const suppliersQuery = useQuery({
     queryKey: ["suppliers", "for-non-sales"],
@@ -352,32 +461,43 @@ export function NonSalesOrdersPage() {
   };
 
   const saveMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (val: UnifiedOrderFormValue) => {
       const resolvedPurpose =
         purposeSelect === "Custom" ? customPurpose.trim() || "Others" : purposeSelect;
-      const validItems = items.filter((it) => (it.sku || it.product_name) && Number(it.qty) > 0);
-      const isSelfPickup = deliveryMethod === "Self-Pickup";
-      if (!recipientName.trim()) throw new Error("Recipient name is required.");
-      if (!isSelfPickup && !deliveryAddress.trim()) {
+      const validItems = val.items
+        .filter((it) => (it.sku || it.product_name) && Number(it.qty) > 0)
+        .map((it) => ({
+          sku: it.sku,
+          product_name: it.product_name,
+          qty: it.qty,
+          uom: "EA",
+          packing: it.packing ?? undefined,
+          unit_price: it.unit_price,
+          total_price: Math.round(it.qty * it.unit_price * 100) / 100,
+          tax_type: it.tax_type,
+          remark: it.remark || undefined,
+          remarks: it.remarks.length > 0 ? it.remarks : undefined,
+        }));
+      if (!val.recipient_name.trim()) throw new Error("Recipient name is required.");
+      if (!val.delivery_address.trim()) {
         throw new Error("Delivery address is required.");
       }
       if (validItems.length === 0) throw new Error("Add at least one product item.");
 
-      const isChargeable = chargeMode === "chargeable";
       const payload = {
         purpose: resolvedPurpose,
-        sov_number: sovNumber.trim(),
-        recipient_name: recipientName.trim(),
-        recipient_phone: recipientPhone.trim(),
-        delivery_address: isSelfPickup ? "Self-Pickup" : deliveryAddress.trim(),
-        postal_code: isSelfPickup ? "" : postalCode.trim(),
-        delivery_instruction: isSelfPickup ? "" : deliveryInstruction.trim(),
-        remark: remark.trim(),
-        items: validItems,
-        is_chargeable: isChargeable,
-        charge_split_mode: chargeSplitMode,
-        bill_to: isChargeable ? billTo.trim() : "",
-        bill_particulars: isChargeable ? billParticulars : [],
+        sov_number: editing?.sov_number || "",
+        recipient_name: val.recipient_name.trim(),
+        recipient_phone: val.contact_phone.trim(),
+        delivery_address: val.delivery_address.trim(),
+        postal_code: val.postal_code.trim(),
+        delivery_instruction: editing?.delivery_instruction || "",
+        remark: editing?.remark || "",
+        items: validItems as NonSalesDoItem[],
+        is_chargeable: editing ? Boolean(editing.is_chargeable) : false,
+        charge_split_mode: (editing?.charge_split_mode || "single") as "single" | "split",
+        bill_to: editing?.bill_to || "",
+        bill_particulars: Array.isArray(editing?.bill_particulars) ? editing.bill_particulars : [],
       };
 
       const res = editing
@@ -610,17 +730,13 @@ export function NonSalesOrdersPage() {
         </Tabs>
 
         <Group gap="xs" wrap="nowrap">
-          <TextInput
-            placeholder="Search"
-            leftSection={<IconSearch size={14} stroke={1.5} />}
-            value={search}
-            onChange={(e) => setSearch(e.currentTarget.value)}
-            w={260}
-            size="sm"
-          />
-          <Button size="sm" leftSection={<IconPlus size={15} stroke={1.6} />} onClick={openNew}>
+          <Button size="xs" h={36} leftSection={<IconPlus size={14} stroke={1.6} />} onClick={openNew}>
             Create Non-Sales Order
           </Button>
+          <ExpandableSearchInput
+            value={search}
+            onChange={(e) => setSearch(e.currentTarget.value)}
+          />
         </Group>
       </Group>
 
@@ -635,8 +751,8 @@ export function NonSalesOrdersPage() {
           borderRadius: "var(--mantine-radius-default)",
         }}
       >
-        <Table style={{ tableLayout: "fixed", width: "100%" }}>
-          <Table.Thead>
+        <Table verticalSpacing="xs" style={{ tableLayout: "fixed", width: "100%" }}>
+          <Table.Thead bg="var(--mantine-color-body)">
             <Table.Tr>
               <Table.Th w={190}>Non-Sales DO</Table.Th>
               <Table.Th w={115}>Date</Table.Th>
@@ -661,7 +777,7 @@ export function NonSalesOrdersPage() {
           </Center>
         ) : (
           <ScrollArea flex={1}>
-            <Table striped highlightOnHover style={{ tableLayout: "fixed", width: "100%" }}>
+            <Table striped highlightOnHover verticalSpacing="xs" style={{ tableLayout: "fixed", width: "100%" }}>
               <Table.Tbody>
                 {paginatedRows.map((row) => (
                   <Table.Tr key={row.id}>
@@ -792,7 +908,6 @@ export function NonSalesOrdersPage() {
                               <>
                                 {(row.status === "Ready to Pick" || !row.status) && (
                                   <Menu.Item
-                                    leftSection={<IconEdit size={14} />}
                                     onClick={() => openEdit(row)}
                                   >
                                     Edit Order
@@ -801,7 +916,6 @@ export function NonSalesOrdersPage() {
                                 {row.status !== "Cancelled" && (
                                   <Menu.Item
                                     color="orange"
-                                    leftSection={<IconBan size={14} />}
                                     onClick={() => cancelMutation.mutate(row.id)}
                                   >
                                     Cancel Order
@@ -812,7 +926,6 @@ export function NonSalesOrdersPage() {
                                     <Menu.Divider />
                                     <Menu.Item
                                       color="red"
-                                      leftSection={<IconTrash size={14} />}
                                       onClick={() => deleteMutation.mutate(row.id)}
                                     >
                                       Delete Order
@@ -843,647 +956,41 @@ export function NonSalesOrdersPage() {
         />
       </Box>
 
-      {/* Create / Edit Modal (2-Column Invoice-Style Form) */}
-      <Modal
+      {/* Unified Create / Edit Non-Sales Order Modal */}
+      <UnifiedOrderFormModal
         opened={modalOpen}
-        onClose={() => setModalOpen(false)}
-        title={editing ? `Edit Non-Sales Order — ${editing.do_number}` : "New Non-Sales Order"}
-        size="92%"
-        centered
-        styles={{
-          content: { overflow: "hidden" },
-          body: {
-            height: "78vh",
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          },
+        onClose={() => {
+          if (!saveMutation.isPending) setModalOpen(false);
         }}
-      >
-        <Flex flex={1} mih={0} gap="md" style={{ overflow: "hidden" }}>
-          {/* Column 1 (Left): Delivery Details, SOV & Split Bill */}
-          <ScrollArea w={440} style={{ flexShrink: 0 }} type="auto">
-            <Stack gap="sm" pr="md">
-              <Text size="xs" fw={700} tt="uppercase" c="dimmed">
-                Delivery Details
-              </Text>
-
-              <SimpleGrid cols={purposeSelect === "Custom" ? 2 : 1} spacing="xs">
-                <Select
-                  label="Purpose / Category"
-                  data={PURPOSE_PRESETS}
-                  value={purposeSelect}
-                  onChange={(v) => setPurposeSelect(v || "Sample")}
-                />
-                {purposeSelect === "Custom" && (
-                  <TextInput
-                    label="Custom Purpose"
-                    placeholder="e.g. Trade Show"
-                    value={customPurpose}
-                    onChange={(e) => setCustomPurpose(e.currentTarget.value)}
-                  />
-                )}
-              </SimpleGrid>
-
-              <SimpleGrid cols={2} spacing="xs">
-                <TextInput
-                  label="Recipient Name"
-                  required
-                  value={recipientName}
-                  onChange={(e) => setRecipientName(e.currentTarget.value)}
-                />
-                <TextInput
-                  label="Recipient Phone"
-                  value={recipientPhone}
-                  onChange={(e) => setRecipientPhone(e.currentTarget.value)}
-                />
-              </SimpleGrid>
-
-              <Stack gap={4}>
-                <Text size="xs" fw={600}>
-                  Delivery Method
-                </Text>
-                <SegmentedControl
-                  size="xs"
-                  value={deliveryMethod}
-                  onChange={(v) =>
-                    setDeliveryMethod(v as "Company Delivery" | "Self-Pickup")
-                  }
-                  data={[
-                    { label: "Company Delivery", value: "Company Delivery" },
-                    { label: "Self-Pickup", value: "Self-Pickup" },
-                  ]}
-                />
-              </Stack>
-
-              {deliveryMethod === "Company Delivery" && (
-                <>
-                  <Textarea
-                    label="Delivery Address"
-                    placeholder="Full street address, building, unit number"
-                    required
-                    rows={3}
-                    value={deliveryAddress}
-                    onChange={(e) => setDeliveryAddress(e.currentTarget.value)}
-                  />
-
-                  <TextInput
-                    label="Postal Code"
-                    placeholder="e.g. 409461"
-                    value={postalCode}
-                    onChange={(e) => setPostalCode(e.currentTarget.value)}
-                  />
-
-                  <Textarea
-                    label="Delivery Instruction"
-                    placeholder="Instructions for driver (e.g. Call on arrival)"
-                    rows={2}
-                    value={deliveryInstruction}
-                    onChange={(e) => setDeliveryInstruction(e.currentTarget.value)}
-                  />
-                </>
-              )}
-
+        title={editing ? `Edit Non-Sales Order — ${editing.do_number}` : "New Non-Sales Order"}
+        submitLabel={editing ? "Save Order" : "Create Order"}
+        submitLoading={saveMutation.isPending}
+        hideBilling
+        headerNotice={
+          <Stack gap="xs">
+            <Select
+              label="Purpose / Category"
+              size="xs"
+              data={PURPOSE_PRESETS}
+              value={purposeSelect}
+              onChange={(v) => setPurposeSelect(v || "Sample")}
+            />
+            {purposeSelect === "Custom" && (
               <TextInput
-                label="Remark"
-                placeholder="Notes / approval remark"
-                value={remark}
-                onChange={(e) => setRemark(e.currentTarget.value)}
+                label="Custom Purpose"
+                size="xs"
+                placeholder="Enter purpose..."
+                value={customPurpose}
+                onChange={(e) => setCustomPurpose(e.currentTarget.value)}
               />
-
-              <Divider />
-
-              <Group justify="space-between" align="center">
-                <Text size="xs" fw={700} tt="uppercase" c="dimmed">
-                  Billing
-                </Text>
-                <Text size="sm" fw={700}>
-                  Total: ${totalItemsAmount.toFixed(2)}
-                </Text>
-              </Group>
-
-              <Group gap="sm" wrap="wrap">
-                <SegmentedControl
-                  size="xs"
-                  value={chargeMode}
-                  onChange={(v) => setChargeMode(v as "non_chargeable" | "chargeable")}
-                  data={[
-                    { label: "Non-Chargeable", value: "non_chargeable" },
-                    { label: "Chargeable", value: "chargeable" },
-                  ]}
-                />
-
-                {chargeMode === "chargeable" && (
-                  <SegmentedControl
-                    size="xs"
-                    value={chargeSplitMode}
-                    onChange={(v) => setChargeSplitMode(v as "single" | "split")}
-                    data={[
-                      { label: "Single Party (100%)", value: "single" },
-                      { label: "Split Bill", value: "split" },
-                    ]}
-                  />
-                )}
-              </Group>
-
-              {chargeMode === "chargeable" && (
-                <Stack gap="xs">
-                  <TextInput
-                    label="Bill To"
-                    placeholder="Primary billed entity or summary"
-                    value={billTo}
-                    onChange={(e) => setBillTo(e.currentTarget.value)}
-                  />
-
-                  <Group justify="space-between" align="center">
-                    <Text size="xs" fw={600}>
-                      Split Bill (Allocated: ${allocatedSplitAmount.toFixed(2)})
-                    </Text>
-                    <Menu position="bottom-end" withinPortal>
-                      <Menu.Target>
-                        <Button
-                          size="compact-xs"
-                          variant="default"
-                          leftSection={<IconPlus size={12} />}
-                          rightSection={<IconChevronDown size={12} />}
-                        >
-                          Add Party
-                        </Button>
-                      </Menu.Target>
-                      <Menu.Dropdown>
-                        <Menu.Item
-                          onClick={() => {
-                            setChargeSplitMode("split");
-                            setBillParticulars((prev) => [
-                              ...prev,
-                              emptyParticular("3rd Party", 0),
-                            ]);
-                          }}
-                        >
-                          3rd Party
-                        </Menu.Item>
-                        <Menu.Item
-                          onClick={() => {
-                            setChargeSplitMode("split");
-                            setBillParticulars((prev) => [
-                              ...prev,
-                              {
-                                ...emptyParticular("Recipient", 0),
-                                party_name: recipientName.trim() || "Recipient",
-                              },
-                            ]);
-                          }}
-                        >
-                          Recipient
-                        </Menu.Item>
-                      </Menu.Dropdown>
-                    </Menu>
-                  </Group>
-
-                  {billParticulars.map((bp, idx) => {
-                    const isHsg = bp.party_type === "HSG Global" || bp.party_type === "Company";
-                    const isRecipient = bp.party_type === "Recipient";
-                    const showCode = Boolean(showCodeByIdx[idx]);
-
-                    const updateShareOrAmount = (nextPct: number | null, nextAmt: number | null) => {
-                      setBillParticulars((prev) => {
-                        const nextList = prev.map((row, i) =>
-                          i === idx ? { ...row, share_pct: nextPct, amount: nextAmt } : row
-                        );
-                        // Auto-rebalance HSG Global row if user edits another party's share/amount
-                        if (!isHsg) {
-                          const hsgIdx = nextList.findIndex(
-                            (r) => r.party_type === "HSG Global" || r.party_type === "Company"
-                          );
-                          if (hsgIdx !== -1) {
-                            const othersPct = nextList.reduce(
-                              (s, r, i) => (i === hsgIdx ? s : s + Number(r.share_pct || 0)),
-                              0
-                            );
-                            const remPct = Math.max(0, Math.round((100 - othersPct) * 100) / 100);
-                            const remAmt =
-                              totalItemsAmount > 0
-                                ? Math.round(((totalItemsAmount * remPct) / 100) * 100) / 100
-                                : 0;
-                            nextList[hsgIdx] = {
-                              ...nextList[hsgIdx],
-                              share_pct: remPct,
-                              amount: remAmt,
-                            };
-                          }
-                        }
-                        return nextList;
-                      });
-                    };
-
-                    return (
-                      <Stack
-                        key={idx}
-                        gap={6}
-                        p="xs"
-                        style={{ border: "1px solid var(--mantine-color-gray-3)", borderRadius: 6 }}
-                      >
-                        <Group justify="space-between" align="center">
-                          <Text size="xs" fw={700}>
-                            {isHsg
-                              ? "HSG Global"
-                              : isRecipient
-                                ? `Recipient: ${recipientName.trim() || "-"}`
-                                : "3rd Party"}
-                          </Text>
-                          {!isHsg && (
-                            <ActionIcon
-                              color="red"
-                              variant="subtle"
-                              size="xs"
-                              onClick={() =>
-                                setBillParticulars((prev) => prev.filter((_, i) => i !== idx))
-                              }
-                            >
-                              <IconTrash size={13} />
-                            </ActionIcon>
-                          )}
-                        </Group>
-
-                        {!isHsg && !isRecipient && (
-                          <Stack gap={4}>
-                            <Group justify="space-between" align="center">
-                              <Text size="xs" c="dimmed">
-                                {showCode ? "Lookup by Company Code" : "Company Name / Custom 3rd Party"}
-                              </Text>
-                              <Anchor
-                                size="xs"
-                                component="button"
-                                type="button"
-                                onClick={() =>
-                                  setShowCodeByIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
-                                }
-                              >
-                                {showCode ? "Search by Name" : "Input Company Code"}
-                              </Anchor>
-                            </Group>
-
-                            {showCode ? (
-                              <Group gap="xs" grow>
-                                <TextInput
-                                  size="xs"
-                                  placeholder="Type company code (e.g. SUP-001)"
-                                  value={bp.company_code}
-                                  onChange={(e) => {
-                                    const codeVal = e.currentTarget.value;
-                                    const matched = companyOptions.find(
-                                      (c) =>
-                                        c.code.trim().toLowerCase() ===
-                                        codeVal.trim().toLowerCase()
-                                    );
-                                    setBillParticulars((prev) =>
-                                      prev.map((row, i) =>
-                                        i === idx
-                                          ? matched
-                                            ? {
-                                                ...row,
-                                                party_source: matched.source,
-                                                company_code: matched.code,
-                                                party_name: matched.name,
-                                              }
-                                            : {
-                                                ...row,
-                                                party_source: "custom",
-                                                company_code: codeVal,
-                                              }
-                                          : row
-                                      )
-                                    );
-                                  }}
-                                />
-                                <TextInput
-                                  size="xs"
-                                  placeholder="Matched company name"
-                                  value={bp.party_name}
-                                  readOnly
-                                />
-                              </Group>
-                            ) : (
-                              <Group gap="xs" grow>
-                                <Select
-                                  size="xs"
-                                  placeholder="Search"
-                                  searchable
-                                  clearable
-                                  data={companyOptions}
-                                  value={
-                                    bp.party_source !== "custom" && bp.company_code && bp.party_name
-                                      ? `${bp.party_source}::${bp.company_code}::${bp.party_name}`
-                                      : null
-                                  }
-                                  onChange={(val) => {
-                                    const found = companyOptions.find((c) => c.value === val);
-                                    setBillParticulars((prev) =>
-                                      prev.map((row, i) =>
-                                        i === idx
-                                          ? found
-                                            ? {
-                                                ...row,
-                                                party_source: found.source,
-                                                company_code: found.code,
-                                                party_name: found.name,
-                                              }
-                                            : {
-                                                ...row,
-                                                party_source: "custom",
-                                                company_code: "",
-                                                party_name: "",
-                                              }
-                                          : row
-                                      )
-                                    );
-                                  }}
-                                />
-                                <TextInput
-                                  size="xs"
-                                  placeholder="Or custom type name"
-                                  value={bp.party_name}
-                                  onChange={(e) => {
-                                    const name = e.currentTarget.value;
-                                    setBillParticulars((prev) =>
-                                      prev.map((row, i) =>
-                                        i === idx
-                                          ? {
-                                              ...row,
-                                              party_source: "custom",
-                                              company_code: "",
-                                              party_name: name,
-                                            }
-                                          : row
-                                      )
-                                    );
-                                  }}
-                                />
-                              </Group>
-                            )}
-
-                            <TextInput
-                              size="xs"
-                              placeholder="Particulars (e.g. Sample Stock Cost)"
-                              value={bp.particulars}
-                              onChange={(e) => {
-                                const particulars = e.currentTarget.value;
-                                setBillParticulars((prev) =>
-                                  prev.map((row, i) => (i === idx ? { ...row, particulars } : row))
-                                );
-                              }}
-                            />
-                          </Stack>
-                        )}
-
-                        <Group gap="xs" align="flex-end">
-                          <NumberInput
-                            size="xs"
-                            label="Share %"
-                            min={0}
-                            max={100}
-                            w={80}
-                            value={bp.share_pct ?? ""}
-                            onChange={(v) => {
-                              const pct = v === "" ? null : Number(v);
-                              const calcAmt =
-                                pct !== null && totalItemsAmount > 0
-                                  ? Math.round(((totalItemsAmount * pct) / 100) * 100) / 100
-                                  : pct === 0
-                                    ? 0
-                                    : null;
-                              updateShareOrAmount(pct, calcAmt !== null ? calcAmt : bp.amount);
-                            }}
-                          />
-                          <NumberInput
-                            size="xs"
-                            label="Amount ($)"
-                            min={0}
-                            decimalScale={2}
-                            w={105}
-                            value={bp.amount ?? ""}
-                            onChange={(v) => {
-                              const amt = v === "" ? null : Number(v);
-                              const calcPct =
-                                amt !== null && totalItemsAmount > 0
-                                  ? Math.round((amt / totalItemsAmount) * 10000) / 100
-                                  : amt === 0
-                                    ? 0
-                                    : null;
-                              updateShareOrAmount(calcPct !== null ? calcPct : bp.share_pct, amt);
-                            }}
-                          />
-                          {!isHsg && (
-                            <TextInput
-                              size="xs"
-                              label="Inv / Debit Ref #"
-                              placeholder="Manual Ref #"
-                              style={{ flex: 1 }}
-                              value={bp.ref_number}
-                              onChange={(e) => {
-                                const ref_number = e.currentTarget.value;
-                                setBillParticulars((prev) =>
-                                  prev.map((row, i) => (i === idx ? { ...row, ref_number } : row))
-                                );
-                              }}
-                            />
-                          )}
-                        </Group>
-                      </Stack>
-                    );
-                  })}
-                </Stack>
-              )}
-            </Stack>
-          </ScrollArea>
-
-          {/* Column 2 (Right): Invoice-Style Order Line Items with Unit Price & Amount */}
-          <Box
-            flex={1}
-            miw={0}
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
-            }}
-          >
-            <Group justify="space-between" mb="xs">
-              <Text size="xs" fw={700} tt="uppercase" c="dimmed">
-                Order Line Items ({items.length})
-              </Text>
-              <Button
-                size="compact-xs"
-                variant="default"
-                leftSection={<IconPlus size={12} />}
-                onClick={() =>
-                  setItems((prev) => [
-                    ...prev,
-                    { sku: "", product_name: "", qty: 1, uom: "EA", unit_price: 0, total_price: 0 },
-                  ])
-                }
-              >
-                Add Item
-              </Button>
-            </Group>
-
-            <ScrollArea
-              flex={1}
-              mih={0}
-              style={{
-                border: "1px solid var(--mantine-color-default-border)",
-                borderRadius: "var(--mantine-radius-default)",
-              }}
-            >
-              <Table highlightOnHover>
-                <Table.Thead>
-                  <Table.Tr>
-                    <Table.Th w={155}>SKU</Table.Th>
-                    <Table.Th>Description</Table.Th>
-                    <Table.Th w={85}>Qty (EA)</Table.Th>
-                    <Table.Th w={105}>Unit Price</Table.Th>
-                    <Table.Th w={105} ta="right">
-                      Amount
-                    </Table.Th>
-                    <Table.Th w={40} />
-                  </Table.Tr>
-                </Table.Thead>
-                <Table.Tbody>
-                  {items.map((it, idx) => {
-                    const lineAmt = (Number(it.qty) || 0) * (Number(it.unit_price) || 0);
-                    return (
-                      <Table.Tr key={idx}>
-                        <Table.Td>
-                          <Select
-                            size="xs"
-                            placeholder="SKU"
-                            searchable
-                            clearable
-                            maxDropdownHeight={260}
-                            comboboxProps={{ withinPortal: true, zIndex: 1000 }}
-                            data={productOptions.map((o) => ({ value: o.value, label: o.value }))}
-                            value={it.sku || null}
-                            onChange={(sku) => {
-                              const matched = productOptions.find((o) => o.value === sku)?.product;
-                              setItems((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx
-                                    ? {
-                                        ...row,
-                                        sku: matched?.sku || sku || "",
-                                        product_name: matched?.product_name || row.product_name,
-                                        uom: "EA",
-                                        pack_size: matched?.pack_size || "",
-                                        image_url: matched?.image_url || "",
-                                      }
-                                    : row
-                                )
-                              );
-                            }}
-                          />
-                        </Table.Td>
-                        <Table.Td>
-                          <TextInput
-                            size="xs"
-                            placeholder="Description"
-                            value={it.product_name}
-                            onChange={(e) => {
-                              const product_name = e.currentTarget.value;
-                              setItems((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx ? { ...row, product_name, uom: "EA" } : row
-                                )
-                              );
-                            }}
-                          />
-                        </Table.Td>
-                        <Table.Td>
-                          <NumberInput
-                            size="xs"
-                            min={0}
-                            hideControls
-                            value={it.qty}
-                            onChange={(val) => {
-                              const q = Number(val) || 0;
-                              setItems((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx
-                                    ? {
-                                        ...row,
-                                        qty: q,
-                                        uom: "EA",
-                                        total_price: Math.round(q * (Number(row.unit_price) || 0) * 100) / 100,
-                                      }
-                                    : row
-                                )
-                              );
-                            }}
-                          />
-                        </Table.Td>
-                        <Table.Td>
-                          <NumberInput
-                            size="xs"
-                            min={0}
-                            decimalScale={4}
-                            hideControls
-                            value={it.unit_price ?? 0}
-                            onChange={(val) => {
-                              const up = Number(val) || 0;
-                              setItems((prev) =>
-                                prev.map((row, i) =>
-                                  i === idx
-                                    ? {
-                                        ...row,
-                                        unit_price: up,
-                                        total_price: Math.round((Number(row.qty) || 0) * up * 100) / 100,
-                                      }
-                                    : row
-                                )
-                              );
-                            }}
-                          />
-                        </Table.Td>
-                        <Table.Td ta="right">
-                          <Text size="xs" fw={600}>
-                            ${lineAmt.toFixed(2)}
-                          </Text>
-                        </Table.Td>
-                        <Table.Td>
-                          <ActionIcon
-                            color="red"
-                            variant="subtle"
-                            size="sm"
-                            onClick={() => setItems((prev) => prev.filter((_, i) => i !== idx))}
-                            disabled={items.length <= 1}
-                          >
-                            <IconTrash size={14} />
-                          </ActionIcon>
-                        </Table.Td>
-                      </Table.Tr>
-                    );
-                  })}
-                </Table.Tbody>
-              </Table>
-            </ScrollArea>
-
-            <Group justify="flex-end" mt="xs" px="xs">
-              <Text size="sm" fw={700}>
-                Total Amount: ${totalItemsAmount.toFixed(2)}
-              </Text>
-            </Group>
-          </Box>
-        </Flex>
-
-        <Divider my="sm" />
-
-        <Group justify="flex-end">
-          <Button variant="default" onClick={() => setModalOpen(false)}>
-            Cancel
-          </Button>
-          <Button loading={saveMutation.isPending} onClick={() => saveMutation.mutate()}>
-            {editing ? "Save Order" : "Create Order"}
-          </Button>
-        </Group>
-      </Modal>
+            )}
+          </Stack>
+        }
+        initialValue={nsoInitialValue}
+        buyers={unifiedBuyers}
+        catalogProducts={unifiedCatalogProducts}
+        onSubmit={(val) => saveMutation.mutate(val)}
+      />
 
       {/* Generate SOV Modal (Separate 2-Column Modal based on GDN + Stock In) */}
       <Modal
@@ -1907,7 +1414,7 @@ export function NonSalesOrdersPage() {
                         <Table.Th w={85} ta="center">
                           Delivered
                         </Table.Th>
-                        <Table.Th w={95}>Stock In (EA)</Table.Th>
+                        <Table.Th w={95}>Stock In</Table.Th>
                         <Table.Th w={85} ta="center">
                           Net Out
                         </Table.Th>

@@ -2,22 +2,35 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   IconCheck,
-  IconEye,
+  IconCurrencyDollar,
   IconFileInvoice,
+  IconPackage,
   IconPlus,
   IconRefresh,
+  IconSpeakerphone,
+  IconTrendingDown,
+  IconTrendingUp,
+  IconTruck,
   IconTruckDelivery,
+  IconUsers,
 } from "@tabler/icons-react";
 import { PageContainer } from "../../../../shared/components/PageContainer";
 import { DataTable } from "../../../../shared/components/DataTable";
+import { PdfModule } from "../../../../shared/components/PdfModule";
 import { TableSplitButton } from "../../../../shared/components/TableSplitButton";
-import { fetchTiktokShops } from "@/lib/api";
+import {
+  buildTiktokOutputInvoicePdfBlobUrl,
+  buildTiktokOutputPdfBlobUrl,
+} from "../../../../shared/lib/pdfGenerator";
+import { fetchCatalogProducts, fetchTiktokShops } from "@/lib/api";
 import {
   confirmTiktokOutput,
   fetchTiktokOutputs,
   formatEpochDate,
   previewTiktokOutput,
+  refetchTiktokOutput,
   saveTiktokOutput,
+  saveTiktokOutputAds,
   uploadTiktokOutputInvoice,
   type TiktokOutputPreview,
   type TiktokOutputRecord,
@@ -42,20 +55,38 @@ import {
   notifications,
 } from "@/ui";
 
+function getSgDateParts(): { year: number; month: number; day: number } {
+  const iso = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Singapore",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+  const [y, m, d] = iso.split("-").map(Number);
+  return { year: y, month: m, day: d };
+}
+
 function buildMonthOptions(existingMonthsForShop: Set<string>) {
   const options: Array<{ value: string; label: string; disabled?: boolean }> = [];
-  const now = new Date();
+  const { year: sgYear, month: sgMonth, day: sgDay } = getSgDateParts();
   for (let i = 0; i < 14; i++) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const d = new Date(sgYear, sgMonth - 1 - i, 1);
     const yyyy = d.getFullYear();
     const mm = String(d.getMonth() + 1).padStart(2, "0");
     const val = `${yyyy}-${mm}`;
     const labelBase = d.toLocaleDateString("en-SG", { month: "short", year: "numeric" });
     const exists = existingMonthsForShop.has(val);
+    const isCurrentMonth = i === 0;
+    const isPrevMonthLocked = i === 1 && sgDay <= 7;
+    const disabled = isCurrentMonth || isPrevMonthLocked || exists;
+    let suffix = "";
+    if (isCurrentMonth) suffix = " — Current Month";
+    else if (isPrevMonthLocked) suffix = " — Available after 7th";
+    else if (exists) suffix = " — Already Created";
     options.push({
       value: val,
-      label: exists ? `${labelBase} (${val}) — Already Created` : `${labelBase} (${val})`,
-      disabled: exists,
+      label: `${labelBase} (${val})${suffix}`,
+      disabled,
     });
   }
   return options;
@@ -63,7 +94,7 @@ function buildMonthOptions(existingMonthsForShop: Set<string>) {
 
 export function TiktokOutputContent() {
   const queryClient = useQueryClient();
-  const [filterMonth, setFilterMonth] = useState<string>("");
+  const [filterShop, setFilterShop] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState("15");
 
@@ -81,9 +112,23 @@ export function TiktokOutputContent() {
   const [invTarget, setInvTarget] = useState<TiktokOutputRecord | null>(null);
   const [invoiceNumber, setInvoiceNumber] = useState("");
   const [invoiceAmount, setInvoiceAmount] = useState<number>(0);
-  const [invoiceFile, setInvoiceFile] = useState<File | null>(null);
-  const [paymentStatus, setPaymentStatus] = useState<"Unpaid" | "Paid">("Unpaid");
-  const [paymentRef, setPaymentRef] = useState("");
+  const [existingProofFiles, setExistingProofFiles] = useState<
+    Array<{ name: string; url: string; uploaded_at?: number }>
+  >([]);
+  const [pendingProofFiles, setPendingProofFiles] = useState<File[]>([]);
+
+  // Ads Record Modal
+  const [adsTarget, setAdsTarget] = useState<TiktokOutputRecord | null>(null);
+  const [adsRows, setAdsRows] = useState<
+    Array<{
+      id: string;
+      date: string;
+      amount: number;
+      image_url: string;
+      image_name: string;
+      file: File | null;
+    }>
+  >([]);
 
   // Ref Document / Items Viewers
   const [viewDoc, setViewDoc] = useState<{
@@ -91,14 +136,65 @@ export function TiktokOutputContent() {
     record: TiktokOutputRecord;
   } | null>(null);
   const [viewItemsRecord, setViewItemsRecord] = useState<TiktokOutputRecord | null>(null);
+  const [toPdfModal, setToPdfModal] = useState<{
+    open: boolean;
+    title: string;
+    url: string | null;
+    loading: boolean;
+  }>({ open: false, title: "", url: null, loading: false });
+
+  const openToPdf = async (r: TiktokOutputRecord) => {
+    setToPdfModal({
+      open: true,
+      title: `TikTok Output — ${r.shop_name} (${r.output_month})`,
+      url: null,
+      loading: true,
+    });
+    try {
+      const catData = await queryClient.ensureQueryData({
+        queryKey: ["catalog-products", "all"],
+        queryFn: fetchCatalogProducts,
+      });
+      const packSizeBySku: Record<string, number> = {};
+      for (const p of catData?.products || []) {
+        const skuUpper = String(p.sku || "").trim().toUpperCase();
+        const ps = Number(p.pack_size) || 0;
+        if (skuUpper && ps > 0) packSizeBySku[skuUpper] = ps;
+      }
+      const url = await buildTiktokOutputPdfBlobUrl(r, packSizeBySku);
+      setToPdfModal((p) => ({ ...p, url, loading: false }));
+    } catch (err) {
+      setToPdfModal({ open: false, title: "", url: null, loading: false });
+      notifications.show({
+        color: "red",
+        title: "PDF Failed",
+        message: err instanceof Error ? err.message : "Could not generate TikTok Output PDF.",
+      });
+    }
+  };
+
+  const openInvPdf = async (r: TiktokOutputRecord) => {
+    setToPdfModal({
+      open: true,
+      title: `Tax Invoice (${r.invoice_number || "INV"}) — ${r.shop_name} (${r.output_month})`,
+      url: null,
+      loading: true,
+    });
+    try {
+      const url = await buildTiktokOutputInvoicePdfBlobUrl(r);
+      setToPdfModal((p) => ({ ...p, url, loading: false }));
+    } catch (err) {
+      setToPdfModal({ open: false, title: "", url: null, loading: false });
+      notifications.show({
+        color: "red",
+        title: "PDF Failed",
+        message: err instanceof Error ? err.message : "Could not generate Invoice PDF.",
+      });
+    }
+  };
 
   const outputsQuery = useQuery({
-    queryKey: ["tiktok-outputs", filterMonth],
-    queryFn: () => fetchTiktokOutputs(filterMonth || undefined),
-  });
-
-  const allOutputsQuery = useQuery({
-    queryKey: ["tiktok-outputs", "all"],
+    queryKey: ["tiktok-outputs"],
     queryFn: () => fetchTiktokOutputs(),
   });
 
@@ -113,20 +209,62 @@ export function TiktokOutputContent() {
   const existingMonthsForSelectedShop = useMemo(() => {
     const set = new Set<string>();
     if (!selectedShopObj) return set;
-    for (const r of allOutputsQuery.data?.records || []) {
+    for (const r of outputsQuery.data?.records || []) {
       if (r.shop_name === selectedShopObj.name) {
         set.add(r.output_month);
       }
     }
     return set;
-  }, [allOutputsQuery.data, selectedShopObj]);
+  }, [outputsQuery.data, selectedShopObj]);
 
   const monthOptions = useMemo(
     () => buildMonthOptions(existingMonthsForSelectedShop),
     [existingMonthsForSelectedShop]
   );
 
-  const records = outputsQuery.data?.records || [];
+  const allRecords = outputsQuery.data?.records || [];
+
+  const shopFilterOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const s of shops) {
+      if (s.name?.trim()) names.add(s.name.trim());
+    }
+    for (const r of allRecords) {
+      if (r.shop_name?.trim()) names.add(r.shop_name.trim());
+    }
+    return Array.from(names)
+      .sort((a, b) => a.localeCompare(b))
+      .map((name) => ({ value: name, label: name }));
+  }, [shops, allRecords]);
+
+  const records = useMemo(() => {
+    const filtered = filterShop
+      ? allRecords.filter((r) => r.shop_name === filterShop)
+      : allRecords;
+    return [...filtered].sort((a, b) => {
+      const monthCmp = (b.output_month || "").localeCompare(a.output_month || "");
+      if (monthCmp !== 0) return monthCmp;
+      return (a.shop_name || "").localeCompare(b.shop_name || "");
+    });
+  }, [allRecords, filterShop]);
+
+  const prevSalesById = useMemo(() => {
+    const byShop = new Map<string, TiktokOutputRecord[]>();
+    for (const r of allRecords) {
+      const arr = byShop.get(r.shop_name) || [];
+      arr.push(r);
+      byShop.set(r.shop_name, arr);
+    }
+    const map = new Map<string, number>();
+    for (const arr of byShop.values()) {
+      arr.sort((a, b) => (a.output_month || "").localeCompare(b.output_month || ""));
+      for (let i = 1; i < arr.length; i++) {
+        map.set(arr[i].id, Number(arr[i - 1].customer_paid_amount) || 0);
+      }
+    }
+    return map;
+  }, [allRecords]);
+
   const limitNum = Number(pageSize) || 15;
   const totalPages = Math.max(1, Math.ceil(records.length / limitNum));
   const pagedRecords = useMemo(
@@ -158,7 +296,10 @@ export function TiktokOutputContent() {
       if (!previewData) throw new Error("Please click Fetch Data first.");
       return saveTiktokOutput({
         month: previewData.month,
+        shop_id: previewData.shop_id,
         shop_name: previewData.shop_name,
+        customer_count: previewData.customer_count,
+        customer_paid_amount: previewData.customer_paid_amount,
         order_count: previewData.order_count,
         total_qty: previewData.total_qty,
         total_amount: previewData.total_amount,
@@ -204,21 +345,21 @@ export function TiktokOutputContent() {
     mutationFn: async () => {
       if (!invTarget) throw new Error("No output record selected.");
       if (!invoiceNumber.trim()) throw new Error("Invoice Number is required.");
-      let fileBase64: string | undefined;
-      if (invoiceFile) {
-        fileBase64 = await new Promise<string>((resolve, reject) => {
+      const proofFilesPayload: Array<{ name: string; base64: string }> = [];
+      for (const file of pendingProofFiles) {
+        const b64 = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result || ""));
-          reader.onerror = () => reject(new Error("Failed to read file."));
-          reader.readAsDataURL(invoiceFile);
+          reader.onerror = () => reject(new Error(`Failed to read ${file.name}.`));
+          reader.readAsDataURL(file);
         });
+        proofFilesPayload.push({ name: file.name, base64: b64 });
       }
       return uploadTiktokOutputInvoice(invTarget.id, {
         invoice_number: invoiceNumber.trim(),
         invoice_amount: Number(invoiceAmount) || 0,
-        file_base64: fileBase64,
-        payment_status: paymentStatus,
-        payment_ref: paymentRef.trim(),
+        proof_files: proofFilesPayload,
+        existing_proof_urls: existingProofFiles,
       });
     },
     onSuccess: () => {
@@ -235,35 +376,86 @@ export function TiktokOutputContent() {
     },
   });
 
+  const refetchMut = useMutation({
+    mutationFn: (id: string) => refetchTiktokOutput(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["tiktok-outputs"] });
+      notifications.show({
+        color: "green",
+        title: "Re-Fetched",
+        message: "TikTok Output totals recalculated from orders.",
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({ color: "red", title: "Re-Fetch Failed", message: err.message });
+    },
+  });
+
+  const saveAdsMut = useMutation({
+    mutationFn: async () => {
+      if (!adsTarget) throw new Error("No output record selected.");
+      const payload: Array<{
+        id?: string;
+        date: string;
+        amount: number;
+        image_url?: string;
+        image_name?: string;
+        image_base64?: string;
+      }> = [];
+      for (const row of adsRows) {
+        let imageBase64: string | undefined;
+        let imageName = row.image_name;
+        if (row.file) {
+          imageName = row.file.name;
+          imageBase64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () => reject(new Error(`Failed to read ${row.file?.name || "file"}.`));
+            reader.readAsDataURL(row.file!);
+          });
+        }
+        payload.push({
+          id: row.id,
+          date: row.date,
+          amount: Number(row.amount) || 0,
+          image_url: row.image_url,
+          image_name: imageName,
+          image_base64: imageBase64,
+        });
+      }
+      return saveTiktokOutputAds(adsTarget.id, payload);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["tiktok-outputs"] });
+      setAdsTarget(null);
+      notifications.show({
+        color: "green",
+        title: "Ads Record Saved",
+        message: "Spend Ads records updated.",
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({ color: "red", title: "Save Ads Failed", message: err.message });
+    },
+  });
+
   return (
     <>
       <Stack gap="sm" flex={1} mih={0}>
         <Group justify="space-between" wrap="wrap">
-          <Group gap="xs">
-            <TextInput
-              type="month"
-              size="xs"
-              placeholder="All Months"
-              value={filterMonth}
-              onChange={(e) => {
-                setFilterMonth(e.currentTarget.value);
-                setPage(1);
-              }}
-              w={170}
-            />
-            {filterMonth && (
-              <Button
-                size="xs"
-                variant="default"
-                onClick={() => {
-                  setFilterMonth("");
-                  setPage(1);
-                }}
-              >
-                All Months
-              </Button>
-            )}
-          </Group>
+          <Select
+            size="xs"
+            w={220}
+            clearable
+            searchable
+            placeholder="All Shops"
+            data={shopFilterOptions}
+            value={filterShop}
+            onChange={(val) => {
+              setFilterShop(val);
+              setPage(1);
+            }}
+          />
 
           <Button
             size="xs"
@@ -283,6 +475,7 @@ export function TiktokOutputContent() {
           loading={outputsQuery.isLoading}
           empty={records.length === 0}
           emptyText='No TikTok Output records yet. Click "Create Summary Output" to start.'
+          minWidth={1380}
           pagination={{
             page,
             totalPages,
@@ -294,16 +487,61 @@ export function TiktokOutputContent() {
           }}
           header={
             <Table.Tr>
-              <Table.Th w={110}>Month</Table.Th>
-              <Table.Th>Shop</Table.Th>
-              <Table.Th w={140} ta="right">
-                Total Amount
+              <Table.Th
+                w={110}
+                style={{
+                  position: "sticky",
+                  left: 0,
+                  zIndex: 4,
+                  backgroundColor: "var(--mantine-color-body)",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Ref Document
               </Table.Th>
-              <Table.Th w={200} ta="right">
-                Receive Payment from TikTok
+              <Table.Th
+                w={95}
+                style={{
+                  position: "sticky",
+                  left: 110,
+                  zIndex: 4,
+                  backgroundColor: "var(--mantine-color-body)",
+                  borderRight: "1px solid var(--mantine-color-default-border)",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Month
               </Table.Th>
-              <Table.Th w={140}>Ref Document</Table.Th>
-              <Table.Th w={195} ta="right">
+              <Table.Th w={230} style={{ whiteSpace: "nowrap" }}>
+                Shop
+              </Table.Th>
+              <Table.Th w={335} style={{ whiteSpace: "nowrap" }}>
+                Customer Spend
+              </Table.Th>
+              <Table.Th w={135} ta="right" style={{ whiteSpace: "nowrap" }}>
+                Amount Received
+              </Table.Th>
+              <Table.Th w={110} ta="right" style={{ whiteSpace: "nowrap" }}>
+                Cost Goods
+              </Table.Th>
+              <Table.Th w={105} ta="right" style={{ whiteSpace: "nowrap" }}>
+                Spend Ads
+              </Table.Th>
+              <Table.Th w={115} ta="right" style={{ whiteSpace: "nowrap" }}>
+                Gross Profit
+              </Table.Th>
+              <Table.Th
+                w={130}
+                ta="right"
+                style={{
+                  position: "sticky",
+                  right: 0,
+                  zIndex: 4,
+                  backgroundColor: "var(--mantine-color-body)",
+                  borderLeft: "1px solid var(--mantine-color-default-border)",
+                  whiteSpace: "nowrap",
+                }}
+              >
                 Action
               </Table.Th>
             </Table.Tr>
@@ -313,22 +551,122 @@ export function TiktokOutputContent() {
             const doNo = (r.do_number || r.million_ref || "").trim();
             const hasDo = Boolean(doNo);
             const hasInv = Boolean(r.invoice_number?.trim()) && Number(r.invoice_amount) > 0;
+            const custPaidAmt = Number(r.customer_paid_amount) || 0;
             const totalAmt = Number(r.total_amount) || 0;
             const recvAmt = Number(r.invoice_amount) || 0;
+            const spendAdsAmt = Array.isArray(r.ads_records)
+              ? r.ads_records.reduce((s, a) => s + (Number(a.amount) || 0), 0)
+              : 0;
+            const grossProfit = recvAmt - totalAmt;
+            const prevSales = prevSalesById.get(r.id);
+            const salesTrend =
+              prevSales === undefined
+                ? null
+                : custPaidAmt > prevSales
+                  ? "up"
+                  : custPaidAmt < prevSales
+                    ? "down"
+                    : null;
 
             return (
               <Table.Tr key={r.id}>
-                <Table.Td>
-                  <Text size="xs" fw={500}>
+                <Table.Td
+                  style={{
+                    position: "sticky",
+                    left: 0,
+                    zIndex: 1,
+                    backgroundColor: "var(--mantine-color-body)",
+                  }}
+                >
+                  <Group gap="xs" wrap="nowrap">
+                    <Anchor
+                      component="button"
+                      type="button"
+                      size="xs"
+                      fw={700}
+                      c="var(--mantine-color-text)"
+                      onClick={() => void openToPdf(r)}
+                    >
+                      TO
+                    </Anchor>
+                    {hasInv && (
+                      <Anchor
+                        component="button"
+                        type="button"
+                        size="xs"
+                        fw={700}
+                        c="var(--mantine-color-text)"
+                        onClick={() => void openInvPdf(r)}
+                      >
+                        INV
+                      </Anchor>
+                    )}
+                  </Group>
+                </Table.Td>
+                <Table.Td
+                  style={{
+                    position: "sticky",
+                    left: 110,
+                    zIndex: 1,
+                    backgroundColor: "var(--mantine-color-body)",
+                    borderRight: "1px solid var(--mantine-color-default-border)",
+                  }}
+                >
+                  <Text size="xs" fw={500} style={{ whiteSpace: "nowrap" }}>
                     {r.output_month}
                   </Text>
                 </Table.Td>
                 <Table.Td>
-                  <Text size="xs" fw={500}>
+                  <Text size="xs" fw={500} style={{ whiteSpace: "nowrap" }}>
                     {r.shop_name}
                   </Text>
-                  <Text size="xs" c="dimmed">
-                    {r.order_count} Orders · {Number(r.total_qty_ea || 0)} Qty
+                </Table.Td>
+                <Table.Td>
+                  <Box
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "56px 56px 64px 92px 20px",
+                      alignItems: "center",
+                      columnGap: 8,
+                    }}
+                  >
+                    <Group gap={4} wrap="nowrap" title="Total Customer">
+                      <IconUsers size={13} stroke={1.7} />
+                      <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
+                        {Number(r.customer_count || 0)}
+                      </Text>
+                    </Group>
+                    <Group gap={4} wrap="nowrap" title="Total Orders">
+                      <IconTruck size={13} stroke={1.7} />
+                      <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
+                        {Number(r.order_count || 0)}
+                      </Text>
+                    </Group>
+                    <Group gap={4} wrap="nowrap" title="Total Items">
+                      <IconPackage size={13} stroke={1.7} />
+                      <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
+                        {Number(r.total_qty_ea || 0)}
+                      </Text>
+                    </Group>
+                    <Group gap={2} wrap="nowrap" title="Total Sales">
+                      <IconCurrencyDollar size={13} stroke={1.7} />
+                      <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
+                        {custPaidAmt.toFixed(2)}
+                      </Text>
+                    </Group>
+                    <Box style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+                      {salesTrend === "up" && (
+                        <IconTrendingUp size={14} stroke={2} color="#16a34a" title="Higher than previous month" />
+                      )}
+                      {salesTrend === "down" && (
+                        <IconTrendingDown size={14} stroke={2} color="#dc2626" title="Lower than previous month" />
+                      )}
+                    </Box>
+                  </Box>
+                </Table.Td>
+                <Table.Td ta="right">
+                  <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
+                    ${recvAmt.toFixed(2)}
                   </Text>
                 </Table.Td>
                 <Table.Td ta="right">
@@ -337,63 +675,37 @@ export function TiktokOutputContent() {
                   </Text>
                 </Table.Td>
                 <Table.Td ta="right">
+                  <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
+                    ${spendAdsAmt.toFixed(2)}
+                  </Text>
+                </Table.Td>
+                <Table.Td ta="right">
                   <Text
                     size="xs"
                     fw={500}
-                    c={hasInv ? "green.7" : "dimmed"}
+                    c={hasInv && grossProfit < 0 ? "red.6" : undefined}
                     style={{ fontVariantNumeric: "tabular-nums" }}
                   >
-                    ${recvAmt.toFixed(2)}
+                    {hasInv
+                      ? grossProfit < 0
+                        ? `-$${Math.abs(grossProfit).toFixed(2)}`
+                        : `$${grossProfit.toFixed(2)}`
+                      : ""}
                   </Text>
                 </Table.Td>
-                <Table.Td>
-                  <Group gap="xs" wrap="nowrap">
-                    {hasDo && (
-                      <Anchor
-                        component="button"
-                        type="button"
-                        size="xs"
-                        fw={600}
-                        onClick={() => setViewDoc({ type: "DO", record: r })}
-                      >
-                        DO
-                      </Anchor>
-                    )}
-                    {hasInv && (
-                      <Anchor
-                        component="button"
-                        type="button"
-                        size="xs"
-                        fw={600}
-                        onClick={() => setViewDoc({ type: "INV", record: r })}
-                      >
-                        INV
-                      </Anchor>
-                    )}
-                    {!hasDo && !hasInv && (
-                      <Text size="xs" c="dimmed">
-                        -
-                      </Text>
-                    )}
-                  </Group>
-                </Table.Td>
-                <Table.Td>
+                <Table.Td
+                  style={{
+                    position: "sticky",
+                    right: 0,
+                    zIndex: 1,
+                    backgroundColor: "var(--mantine-color-body)",
+                    borderLeft: "1px solid var(--mantine-color-default-border)",
+                  }}
+                >
                   <Group justify="flex-end" wrap="nowrap">
                     <TableSplitButton
-                      label={hasDo ? "Input Invoice" : "Input DO"}
-                      onClick={() => {
-                        if (hasDo) {
-                          setInvTarget(r);
-                          setInvoiceNumber(r.invoice_number || "");
-                          setInvoiceAmount(Number(r.invoice_amount) || 0);
-                          setPaymentStatus((r.payment_status as "Unpaid" | "Paid") || "Unpaid");
-                          setPaymentRef(r.payment_ref || "");
-                          setInvoiceFile(null);
-                        } else {
-                          setDoTarget(r);
-                          setDoNumberInput(doNo);
-                        }
-                      }}
+                      label="View"
+                      onClick={() => setViewItemsRecord(r)}
                     >
                       <Menu.Item
                         leftSection={<IconTruckDelivery size={14} />}
@@ -403,7 +715,7 @@ export function TiktokOutputContent() {
                           setDoNumberInput(doNo);
                         }}
                       >
-                        Input DO
+                        Input DO Number
                       </Menu.Item>
                       <Menu.Item
                         leftSection={<IconFileInvoice size={14} />}
@@ -411,19 +723,57 @@ export function TiktokOutputContent() {
                           setInvTarget(r);
                           setInvoiceNumber(r.invoice_number || "");
                           setInvoiceAmount(Number(r.invoice_amount) || 0);
-                          setPaymentStatus((r.payment_status as "Unpaid" | "Paid") || "Unpaid");
-                          setPaymentRef(r.payment_ref || "");
-                          setInvoiceFile(null);
+                          setExistingProofFiles(
+                            Array.isArray(r.payment_proof_urls) && r.payment_proof_urls.length > 0
+                              ? r.payment_proof_urls
+                              : r.invoice_file_url
+                                ? [{ name: "Invoice Attachment", url: r.invoice_file_url }]
+                                : []
+                          );
+                          setPendingProofFiles([]);
                         }}
                       >
-                        Input Invoice & Amount
+                        Input Invoice Number
                       </Menu.Item>
                       <Menu.Item
-                        leftSection={<IconEye size={14} />}
-                        onClick={() => setViewItemsRecord(r)}
+                        leftSection={<IconSpeakerphone size={14} />}
+                        onClick={() => {
+                          setAdsTarget(r);
+                          const existingAds = Array.isArray(r.ads_records) ? r.ads_records : [];
+                          setAdsRows(
+                            existingAds.length > 0
+                              ? existingAds.map((a) => ({
+                                  id: a.id,
+                                  date: a.date || "",
+                                  amount: Number(a.amount) || 0,
+                                  image_url: a.image_url || "",
+                                  image_name: a.image_name || "",
+                                  file: null,
+                                }))
+                              : [
+                                  {
+                                    id: `AD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+                                    date: "",
+                                    amount: 0,
+                                    image_url: "",
+                                    image_name: "",
+                                    file: null,
+                                  },
+                                ]
+                          );
+                        }}
                       >
-                        View Items
+                        Ads Record
                       </Menu.Item>
+                      {!hasDo && !(r.invoice_number || "").trim() && (
+                        <Menu.Item
+                          leftSection={<IconRefresh size={14} />}
+                          disabled={refetchMut.isPending}
+                          onClick={() => refetchMut.mutate(r.id)}
+                        >
+                          Re-Fetch
+                        </Menu.Item>
+                      )}
                     </TableSplitButton>
                   </Group>
                 </Table.Td>
@@ -478,11 +828,53 @@ export function TiktokOutputContent() {
           {previewData && (
             <>
               {previewData.unmapped_skus.length > 0 && (
-                <Alert color="orange" title="Unmapped Seller SKUs Found">
-                  <Text size="xs">
-                    The following Seller SKUs are not mapped in TikTok Products and were excluded:{" "}
-                    <strong>{previewData.unmapped_skus.join(", ")}</strong>
-                  </Text>
+                <Alert color="orange" title="Unmapped / N/A Seller SKUs Found">
+                  <Stack gap="xs">
+                    <Text size="xs">
+                      Fix all unmapped SKUs below before saving:{" "}
+                      <strong>{previewData.unmapped_skus.join(", ")}</strong>
+                    </Text>
+                    {previewData.unmapped_orders && previewData.unmapped_orders.length > 0 && (
+                      <ScrollArea mah={180}>
+                        <Table verticalSpacing={4} striped>
+                          <Table.Thead bg="var(--mantine-color-body)">
+                            <Table.Tr>
+                              <Table.Th w={165}>Order ID</Table.Th>
+                              <Table.Th>Product</Table.Th>
+                              <Table.Th w={120}>Current SKU</Table.Th>
+                            </Table.Tr>
+                          </Table.Thead>
+                          <Table.Tbody>
+                            {previewData.unmapped_orders.map((u) => {
+                              const key = `${u.order_id}__${u.item_index}`;
+                              return (
+                                <Table.Tr key={key}>
+                                  <Table.Td>
+                                    <Text size="xs" ff="monospace">
+                                      {u.order_id}
+                                    </Text>
+                                  </Table.Td>
+                                  <Table.Td>
+                                    <Text size="xs" lineClamp={1}>
+                                      {u.product_name}
+                                    </Text>
+                                    <Text size="xs" c="dimmed">
+                                      Qty: {u.quantity}
+                                    </Text>
+                                  </Table.Td>
+                                  <Table.Td>
+                                    <Text size="xs" ff="monospace" fw={600}>
+                                      {u.seller_sku}
+                                    </Text>
+                                  </Table.Td>
+                                </Table.Tr>
+                              );
+                            })}
+                          </Table.Tbody>
+                        </Table>
+                      </ScrollArea>
+                    )}
+                  </Stack>
                 </Alert>
               )}
 
@@ -492,7 +884,7 @@ export function TiktokOutputContent() {
                   {previewData.total_qty} Qty
                 </Text>
                 <Text size="sm" fw={600} style={{ fontVariantNumeric: "tabular-nums" }}>
-                  Total Amount: ${previewData.total_amount.toFixed(2)}
+                  Total Sales: ${Number(previewData.customer_paid_amount || 0).toFixed(2)} · Total Cost: ${previewData.total_amount.toFixed(2)}
                 </Text>
               </Group>
 
@@ -563,7 +955,11 @@ export function TiktokOutputContent() {
             </Button>
             <Button
               leftSection={<IconCheck size={14} />}
-              disabled={!previewData || previewData.items.length === 0}
+              disabled={
+                !previewData ||
+                previewData.items.length === 0 ||
+                previewData.unmapped_skus.length > 0
+              }
               loading={saveSummaryMut.isPending}
               onClick={() => saveSummaryMut.mutate()}
             >
@@ -622,7 +1018,7 @@ export function TiktokOutputContent() {
               onChange={(e) => setInvoiceNumber(e.currentTarget.value)}
             />
             <NumberInput
-              label="Receive Payment Amount ($)"
+              label="Tiktok Paid ($)"
               required
               min={0}
               decimalScale={2}
@@ -630,27 +1026,61 @@ export function TiktokOutputContent() {
               onChange={(v) => setInvoiceAmount(Number(v) || 0)}
             />
           </Group>
-          <Group grow>
-            <Select
-              label="Payment Status"
-              data={["Unpaid", "Paid"]}
-              value={paymentStatus}
-              onChange={(v) => setPaymentStatus((v as "Unpaid" | "Paid") || "Unpaid")}
-            />
-            <TextInput
-              label="Payment Reference"
-              placeholder="Bank ref / payout ID"
-              value={paymentRef}
-              onChange={(e) => setPaymentRef(e.currentTarget.value)}
-            />
-          </Group>
           <FileInput
-            label="Invoice Attachment (Optional)"
-            placeholder="Upload PDF or image..."
+            multiple
+            label="Payment Proof Receipts (Add Multiple)"
+            placeholder="Upload payout images or PDFs..."
             accept=".pdf,image/*"
-            value={invoiceFile}
-            onChange={setInvoiceFile}
+            value={[]}
+            onChange={(files) => {
+              if (Array.isArray(files) && files.length > 0) {
+                setPendingProofFiles((prev) => [...prev, ...files]);
+              }
+            }}
           />
+          {(existingProofFiles.length > 0 || pendingProofFiles.length > 0) && (
+            <Stack gap={6}>
+              {existingProofFiles.map((pf, idx) => (
+                <Group key={`${pf.url}-${idx}`} justify="space-between" wrap="nowrap">
+                  <Anchor
+                    href={pf.url}
+                    target="_blank"
+                    size="xs"
+                    fw={500}
+                    c="var(--mantine-color-text)"
+                    truncate="end"
+                  >
+                    {pf.name || `Receipt ${idx + 1}`}
+                  </Anchor>
+                  <Button
+                    size="xs"
+                    variant="default"
+                    onClick={() =>
+                      setExistingProofFiles((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                  >
+                    Remove
+                  </Button>
+                </Group>
+              ))}
+              {pendingProofFiles.map((f, idx) => (
+                <Group key={`${f.name}-${idx}`} justify="space-between" wrap="nowrap">
+                  <Text size="xs" c="dimmed" truncate="end">
+                    New: {f.name}
+                  </Text>
+                  <Button
+                    size="xs"
+                    variant="default"
+                    onClick={() =>
+                      setPendingProofFiles((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                  >
+                    Remove
+                  </Button>
+                </Group>
+              ))}
+            </Stack>
+          )}
           <Group justify="flex-end" mt="xs">
             <Button variant="default" onClick={() => setInvTarget(null)}>
               Cancel
@@ -661,6 +1091,124 @@ export function TiktokOutputContent() {
               onClick={() => saveInvoiceMut.mutate()}
             >
               Save Invoice
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
+
+      {/* Ads Record Modal */}
+      <Modal
+        opened={Boolean(adsTarget)}
+        onClose={() => setAdsTarget(null)}
+        title={`Ads Record — ${adsTarget?.shop_name || ""} (${adsTarget?.output_month || ""})`}
+        size="lg"
+        centered
+      >
+        <Stack gap="sm">
+          <ScrollArea mah={360}>
+            <Stack gap="xs">
+              {adsRows.map((row, idx) => (
+                <Group key={row.id || idx} align="flex-end" gap="xs" wrap="nowrap">
+                  <TextInput
+                    label={idx === 0 ? "Date" : undefined}
+                    type="date"
+                    size="xs"
+                    w={145}
+                    value={row.date}
+                    onChange={(e) => {
+                      const val = e.currentTarget.value;
+                      setAdsRows((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, date: val } : x))
+                      );
+                    }}
+                  />
+                  <FileInput
+                    label={idx === 0 ? "Receipt Image" : undefined}
+                    size="xs"
+                    flex={1}
+                    placeholder={row.image_name || (row.image_url ? "Uploaded" : "Upload image...")}
+                    accept="image/*,.pdf"
+                    value={row.file}
+                    onChange={(file) => {
+                      setAdsRows((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, file } : x))
+                      );
+                    }}
+                  />
+                  {row.image_url && !row.file && (
+                    <Button
+                      size="xs"
+                      variant="default"
+                      onClick={() => window.open(row.image_url, "_blank")}
+                    >
+                      View
+                    </Button>
+                  )}
+                  <NumberInput
+                    label={idx === 0 ? "Amount Paid ($)" : undefined}
+                    size="xs"
+                    w={125}
+                    min={0}
+                    decimalScale={2}
+                    value={row.amount}
+                    onChange={(val) => {
+                      const num = Number(val) || 0;
+                      setAdsRows((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, amount: num } : x))
+                      );
+                    }}
+                  />
+                  <Button
+                    size="xs"
+                    variant="default"
+                    onClick={() =>
+                      setAdsRows((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                  >
+                    Remove
+                  </Button>
+                </Group>
+              ))}
+            </Stack>
+          </ScrollArea>
+
+          <Group justify="space-between" mt="xs">
+            <Button
+              size="xs"
+              variant="default"
+              leftSection={<IconPlus size={14} />}
+              onClick={() =>
+                setAdsRows((prev) => [
+                  ...prev,
+                  {
+                    id: `AD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+                    date: "",
+                    amount: 0,
+                    image_url: "",
+                    image_name: "",
+                    file: null,
+                  },
+                ])
+              }
+            >
+              Add Ads Record
+            </Button>
+            <Text size="sm" fw={600} style={{ fontVariantNumeric: "tabular-nums" }}>
+              Total Spend Ads: $
+              {adsRows.reduce((s, r) => s + (Number(r.amount) || 0), 0).toFixed(2)}
+            </Text>
+          </Group>
+
+          <Group justify="flex-end" mt="xs">
+            <Button variant="default" onClick={() => setAdsTarget(null)}>
+              Cancel
+            </Button>
+            <Button
+              leftSection={<IconCheck size={14} />}
+              loading={saveAdsMut.isPending}
+              onClick={() => saveAdsMut.mutate()}
+            >
+              Save Ads Record
             </Button>
           </Group>
         </Stack>
@@ -715,34 +1263,33 @@ export function TiktokOutputContent() {
                 </Group>
                 <Group justify="space-between">
                   <Text size="xs" c="dimmed">
-                    Receive Payment from TikTok
+                    Tiktok Paid
                   </Text>
-                  <Text size="sm" fw={600} c="green.7">
+                  <Text size="sm" fw={600}>
                     ${Number(viewDoc.record.invoice_amount || 0).toFixed(2)}
                   </Text>
                 </Group>
-                <Group justify="space-between">
-                  <Text size="xs" c="dimmed">
-                    Payment Status
-                  </Text>
-                  <Text size="sm">{viewDoc.record.payment_status}</Text>
-                </Group>
-                {viewDoc.record.payment_ref && (
-                  <Group justify="space-between">
+                {((viewDoc.record.payment_proof_urls && viewDoc.record.payment_proof_urls.length > 0) ||
+                  viewDoc.record.invoice_file_url) && (
+                  <Stack gap={6}>
                     <Text size="xs" c="dimmed">
-                      Payment Reference
+                      Payment Proof Receipts
                     </Text>
-                    <Text size="sm">{viewDoc.record.payment_ref}</Text>
-                  </Group>
-                )}
-                {viewDoc.record.invoice_file_url && (
-                  <Button
-                    variant="default"
-                    size="xs"
-                    onClick={() => window.open(viewDoc.record.invoice_file_url, "_blank")}
-                  >
-                    Open Invoice Attachment
-                  </Button>
+                    {(viewDoc.record.payment_proof_urls &&
+                    viewDoc.record.payment_proof_urls.length > 0
+                      ? viewDoc.record.payment_proof_urls
+                      : [{ name: "Open Invoice Attachment", url: viewDoc.record.invoice_file_url }]
+                    ).map((pf, idx) => (
+                      <Button
+                        key={`${pf.url}-${idx}`}
+                        variant="default"
+                        size="xs"
+                        onClick={() => window.open(pf.url, "_blank")}
+                      >
+                        {pf.name || `Receipt ${idx + 1}`}
+                      </Button>
+                    ))}
+                  </Stack>
                 )}
               </>
             )}
@@ -766,20 +1313,14 @@ export function TiktokOutputContent() {
       >
         {viewItemsRecord && (
           <Stack gap="sm">
-            <ScrollArea h={320}>
+            <ScrollArea h={320} offsetScrollbars>
               <Table striped verticalSpacing="xs">
                 <Table.Thead bg="var(--mantine-color-body)">
                   <Table.Tr>
                     <Table.Th w={130}>SKU</Table.Th>
                     <Table.Th>Product Name</Table.Th>
-                    <Table.Th w={85} ta="right">
+                    <Table.Th w={95} ta="right" pr="md">
                       Qty
-                    </Table.Th>
-                    <Table.Th w={105} ta="right">
-                      Land Price
-                    </Table.Th>
-                    <Table.Th w={105} ta="right">
-                      Total
                     </Table.Th>
                   </Table.Tr>
                 </Table.Thead>
@@ -794,19 +1335,9 @@ export function TiktokOutputContent() {
                       <Table.Td>
                         <Text size="xs">{it.product_name}</Text>
                       </Table.Td>
-                      <Table.Td ta="right">
+                      <Table.Td ta="right" pr="md">
                         <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
                           {it.qty_ea}
-                        </Text>
-                      </Table.Td>
-                      <Table.Td ta="right">
-                        <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
-                          ${Number(it.land_price || 0).toFixed(2)}
-                        </Text>
-                      </Table.Td>
-                      <Table.Td ta="right">
-                        <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
-                          ${Number(it.line_total || 0).toFixed(2)}
                         </Text>
                       </Table.Td>
                     </Table.Tr>
@@ -822,6 +1353,17 @@ export function TiktokOutputContent() {
           </Stack>
         )}
       </Modal>
+
+      <PdfModule
+        opened={toPdfModal.open}
+        onClose={() => {
+          if (toPdfModal.url) URL.revokeObjectURL(toPdfModal.url);
+          setToPdfModal({ open: false, title: "", url: null, loading: false });
+        }}
+        title={toPdfModal.title}
+        pdfUrl={toPdfModal.url}
+        loading={toPdfModal.loading}
+      />
     </>
   );
 }

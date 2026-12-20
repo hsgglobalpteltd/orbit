@@ -77,6 +77,8 @@ export interface DataTableProps {
   pagination?: TablePaginationFooterProps;
   /** Optional custom footer rendered inside the bottom of the bordered container */
   footer?: React.ReactNode;
+  /** Optional minimum table width to enable horizontal scrolling */
+  minWidth?: number;
 }
 
 /**
@@ -91,6 +93,7 @@ export function DataTable({
   emptyText = "No records found.",
   pagination,
   footer,
+  minWidth,
 }: DataTableProps) {
   return (
     <Box
@@ -106,7 +109,7 @@ export function DataTable({
     >
       {loading ? (
         <>
-          <Table style={{ tableLayout: "fixed", width: "100%" }}>
+          <Table verticalSpacing="xs" style={{ tableLayout: "fixed", width: "100%" }}>
             <Table.Thead bg="var(--mantine-color-body)">{header}</Table.Thead>
           </Table>
           <Center flex={1}>
@@ -115,7 +118,7 @@ export function DataTable({
         </>
       ) : empty ? (
         <>
-          <Table style={{ tableLayout: "fixed", width: "100%" }}>
+          <Table verticalSpacing="xs" style={{ tableLayout: "fixed", width: "100%" }}>
             <Table.Thead bg="var(--mantine-color-body)">{header}</Table.Thead>
           </Table>
           <Center flex={1}>
@@ -125,13 +128,14 @@ export function DataTable({
           </Center>
         </>
       ) : (
-        <Box flex={1} style={{ overflow: "auto" }}>
+        <Box flex={1} className="orbit-hide-x-scrollbar" style={{ overflow: "auto" }}>
+          <style>{`.orbit-hide-x-scrollbar::-webkit-scrollbar:horizontal { height: 0; display: none; }`}</style>
           <Table
             striped
             highlightOnHover
             stickyHeader
             verticalSpacing="xs"
-            style={{ tableLayout: "fixed", width: "100%" }}
+            style={{ tableLayout: "fixed", width: "100%", ...(minWidth ? { minWidth } : {}) }}
           >
             <Table.Thead bg="var(--mantine-color-body)">{header}</Table.Thead>
             <Table.Tbody>{children}</Table.Tbody>

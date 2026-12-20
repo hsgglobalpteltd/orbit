@@ -1,4 +1,12 @@
 import { Hono } from "hono";
+import { checkAndReserveStockForDo } from "../lib/stock-gate";
+import { sendToFulfillment } from "../lib/fulfillment-gate";
+import {
+  createUnifiedInvoice,
+  formatInvoiceDisplay,
+  generateOrbitInvNumber,
+  mergeTimelineLogs,
+} from "../lib/invoice-helpers";
 import type { SupabaseEnv } from "../lib/supabase";
 import {
   cachedKvValue,
@@ -189,20 +197,90 @@ async function readJsonBody(c: {
   }
 }
 
-export async function resolveBuyerAddressLatLng(
+const HSG_OFFICE_LAT_LNG = "1.3197, 103.8962";
+
+function isSelfPickupBuyerDetails(buyerDetails?: {
+  location_name?: string;
+  delivery_address?: string;
+  postal_code?: string;
+}): boolean {
+  const loc = String(buyerDetails?.location_name || "").toLowerCase();
+  const addr = String(buyerDetails?.delivery_address || "").toLowerCase();
+  const postal = String(buyerDetails?.postal_code || "").replace(/\D/g, "");
+  if (loc.includes("self-pickup") || loc.includes("self pickup")) return true;
+  if (postal === "409461" && (addr.includes("eunos") || loc.includes("hsg"))) return true;
+  return false;
+}
+
+async function resolveBuyerIdForLookup(
   env: SupabaseEnv,
-  buyerDetails?: { buyer_id?: string; address_id?: string; postal_code?: string; location_name?: string }
+  buyerDetails?: { buyer_id?: string; buyer_code?: string; buyer_name?: string }
 ): Promise<string> {
-  const buyerId = String(buyerDetails?.buyer_id || "").trim();
-  if (!buyerId) return "";
-  const addrs =
+  const direct = String(buyerDetails?.buyer_id || "").trim();
+  if (direct) return direct;
+  const code = String(buyerDetails?.buyer_code || "").trim();
+  const name = String(buyerDetails?.buyer_name || "").trim().toLowerCase();
+  if (!code && !name) return "";
+  const buyers =
     (await supabaseQuery<
-      Array<{ id: string; location_name?: string; postal_code?: string; lat_lng?: string }>
-    >(env, "buyer_addresses", {
-      filters: { buyer_id: buyerId },
-      select: "id,location_name,postal_code,lat_lng",
+      Array<{ id: string; company_code?: string; buyer_name?: string; company_details?: { company_name?: string } }>
+    >(env, "buyer_registries", {
+      select: "id,company_code,buyer_name,company_details",
       limit: 500,
     })) || [];
+  if (code) {
+    const byCode = buyers.find((b) => String(b.company_code || "").trim().toUpperCase() === code.toUpperCase());
+    if (byCode?.id) return byCode.id;
+  }
+  if (name) {
+    const byName = buyers.find(
+      (b) =>
+        String(b.buyer_name || "").trim().toLowerCase() === name ||
+        String(b.company_details?.company_name || "").trim().toLowerCase() === name
+    );
+    if (byName?.id) return byName.id;
+  }
+  return "";
+}
+
+export async function resolveBuyerAddressLatLng(
+  env: SupabaseEnv,
+  buyerDetails?: {
+    buyer_id?: string;
+    buyer_code?: string;
+    buyer_name?: string;
+    address_id?: string;
+    postal_code?: string;
+    location_name?: string;
+    delivery_address?: string;
+  }
+): Promise<string> {
+  if (isSelfPickupBuyerDetails(buyerDetails)) {
+    return HSG_OFFICE_LAT_LNG;
+  }
+  const buyerId = await resolveBuyerIdForLookup(env, buyerDetails);
+  const normPostal = (v: unknown) => String(v || "").replace(/\D/g, "");
+  const normText = (v: unknown) => String(v || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const p = normPostal(buyerDetails?.postal_code);
+
+  const addrs = buyerId
+    ? (await supabaseQuery<
+        Array<{ id: string; location_name?: string; postal_code?: string; lat_lng?: string }>
+      >(env, "buyer_addresses", {
+        filters: { buyer_id: buyerId },
+        select: "id,location_name,postal_code,lat_lng",
+        limit: 500,
+      })) || []
+    : p.length >= 5
+      ? (await supabaseQuery<
+          Array<{ id: string; location_name?: string; postal_code?: string; lat_lng?: string }>
+        >(env, "buyer_addresses", {
+          filters: { postal_code: p },
+          select: "id,location_name,postal_code,lat_lng",
+          limit: 50,
+        })) || []
+      : [];
+
   const withCoords = addrs.filter((a) => String(a.lat_lng || "").trim().length > 0);
   if (withCoords.length === 0) return "";
 
@@ -212,9 +290,6 @@ export async function resolveBuyerAddressLatLng(
     if (byId?.lat_lng) return String(byId.lat_lng).trim();
   }
 
-  const normPostal = (v: unknown) => String(v || "").replace(/\D/g, "");
-  const normText = (v: unknown) => String(v || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  const p = normPostal(buyerDetails?.postal_code);
   if (p.length >= 5) {
     const byPostal = withCoords.find((a) => normPostal(a.postal_code) === p);
     if (byPostal?.lat_lng) return String(byPostal.lat_lng).trim();
@@ -231,11 +306,20 @@ export async function resolveBuyerAddressLatLng(
 }
 
 export async function syncLatLngToBuyerRegistry(
-  env: SupabaseEnv,
-  buyerDetails: { buyer_id?: string; address_id?: string; postal_code?: string; location_name?: string } | undefined,
+  env: SupabaseEnv & { CACHE_KV?: KVNamespace },
+  buyerDetails:
+    | {
+        buyer_id?: string;
+        buyer_code?: string;
+        buyer_name?: string;
+        address_id?: string;
+        postal_code?: string;
+        location_name?: string;
+      }
+    | undefined,
   latLng: string
 ): Promise<boolean> {
-  const buyerId = String(buyerDetails?.buyer_id || "").trim();
+  const buyerId = await resolveBuyerIdForLookup(env, buyerDetails);
   const cleanCoords = latLng.trim();
   if (!buyerId || !cleanCoords) return false;
   const addrs =
@@ -266,6 +350,7 @@ export async function syncLatLngToBuyerRegistry(
     filters: { id: matched.id },
     body: { lat_lng: cleanCoords },
   });
+  await invalidateTableCache(env, "buyer_addresses");
   return true;
 }
 
@@ -311,57 +396,45 @@ export async function propagateLatLngToPendingOrders(
     return false;
   };
 
-  type PendingRow = {
-    doc_number: string;
+  type PendingMfRow = {
+    id: string;
+    delivery_order_id?: string | null;
+    return_order_id?: string | null;
+    consignment_order_id?: string | null;
     lat_lng?: string;
     fulfillment_status?: string;
-    status?: string;
-    buyer_details?: {
-      buyer_id?: string;
-      postal_code?: string;
-      location_name?: string;
-      delivery_address?: string;
-    };
+    receiver_name?: string;
+    delivery_address?: string;
+    postal_code?: string;
   };
 
-  const [pendingOrders, pendingReturns] = await Promise.all([
-    supabaseQuery<PendingRow[]>(env, "orders", {
-      select: "doc_number,lat_lng,fulfillment_status,status,buyer_details",
-      rawParams: ["fulfillment_status=neq.Delivered", "status=neq.Cancelled"],
+  const pendingMf =
+    (await supabaseQuery<PendingMfRow[]>(env, "orders_fulfillment", {
+      select:
+        "id,delivery_order_id,return_order_id,consignment_order_id,lat_lng,fulfillment_status,receiver_name,delivery_address,postal_code",
+      rawParams: ["fulfillment_status=neq.Delivered", "fulfillment_status=neq.Collected"],
       limit: 500,
-    }),
-    supabaseQuery<PendingRow[]>(env, "orders_return", {
-      select: "doc_number,lat_lng,fulfillment_status,status,buyer_details",
-      rawParams: ["fulfillment_status=neq.Completed", "status=neq.Cancelled"],
-      limit: 500,
-    }),
-  ]);
+    })) || [];
 
   const updates: Promise<unknown>[] = [];
 
-  for (const row of pendingOrders || []) {
-    if (excludeDocNumber && row.doc_number === excludeDocNumber) continue;
+  for (const row of pendingMf) {
+    const linkedDoc =
+      row.delivery_order_id || row.return_order_id || row.consignment_order_id || "";
+    if (excludeDocNumber && linkedDoc === excludeDocNumber) continue;
     if (String(row.lat_lng || "").trim() === cleanCoords) continue;
-    if (isSameAddress(row.buyer_details)) {
+    if (
+      isSameAddress({
+        postal_code: row.postal_code,
+        location_name: row.receiver_name,
+        delivery_address: row.delivery_address,
+      })
+    ) {
       updates.push(
-        supabaseQuery(env, "orders", {
+        supabaseQuery(env, "orders_fulfillment", {
           method: "PATCH",
-          filters: { doc_number: row.doc_number },
-          body: { lat_lng: cleanCoords },
-        })
-      );
-    }
-  }
-
-  for (const row of pendingReturns || []) {
-    if (excludeDocNumber && row.doc_number === excludeDocNumber) continue;
-    if (String(row.lat_lng || "").trim() === cleanCoords) continue;
-    if (isSameAddress(row.buyer_details)) {
-      updates.push(
-        supabaseQuery(env, "orders_return", {
-          method: "PATCH",
-          filters: { doc_number: row.doc_number },
-          body: { lat_lng: cleanCoords },
+          filters: { id: row.id },
+          body: { lat_lng: cleanCoords, updated_at: Date.now() },
         })
       );
     }
@@ -378,7 +451,7 @@ export const ordersRoutes = new Hono<AppEnv>();
 ordersRoutes.use("*", async (c, next) => {
   await next();
   if (c.req.method !== "GET" && c.res.ok) {
-    await invalidateKvKeys(c.env, ["orders_pending_counts_v1"]);
+    await invalidateKvKeys(c.env, ["orders_pending_counts_v1", "table:orders_delivery_300"]);
   }
 });
 
@@ -1362,7 +1435,7 @@ ordersRoutes.post("/:docNumber/do-image", async (c) => {
     httpMetadata: { contentType: mime },
   });
 
-  const doImgUrl = `https://orbit.hsgglobalpteltd.workers.dev/api/orders/do-image/${filename}?v=${Date.now()}`;
+  const doImgUrl = `https://orbit.hsgglobalpteltd.workers.dev/api/orders/trade/do-image/${filename}?v=${Date.now()}`;
   const existing = await supabaseQuery<OrderRecord>(c.env, "orders", {
     filters: { doc_number: docNumber },
     single: true,
@@ -1435,7 +1508,7 @@ ordersRoutes.post("/:docNumber/po-snapshots", async (c) => {
     await c.env.R2_BUCKET.put(`orders/po-img/${filename}`, bytes, {
       httpMetadata: { contentType: mime },
     });
-    urls.push(`https://orbit.hsgglobalpteltd.workers.dev/api/orders/po-image/${filename}?v=${versionTs}`);
+    urls.push(`https://orbit.hsgglobalpteltd.workers.dev/api/orders/trade/po-image/${filename}?v=${versionTs}`);
   }
 
   if (urls.length === 0) {
@@ -1449,6 +1522,11 @@ ordersRoutes.post("/:docNumber/po-snapshots", async (c) => {
     body: { ref_document: nextRef, updated_at: versionTs },
     single: true,
   });
+
+  await Promise.all([
+    invalidateTableCache(c.env, "orders_delivery_300"),
+    invalidateTableCache(c.env, "orders_fulfillment_hydrated"),
+  ]);
 
   return c.json({ po_snapshot_urls: urls, order: updated });
 });
@@ -1781,10 +1859,6 @@ async function runMillionR2Sync(
             currentRef.inv_tally_ok = tallyResult.tally_ok;
             currentRef.inv_tally_mismatches = tallyResult.mismatches;
 
-            if (parsedInv.billing_address && parsedInv.billing_address.trim()) {
-              currentBuyer.billing_address = parsedInv.billing_address.trim();
-            }
-
             const parsedInvDate = parseDateToEpoch(parsedInv.inv_date) || now;
             const subtotal = Number(parsedInv.totals?.subtotal ?? 0);
             const taxAmount = Number(parsedInv.totals?.gst_amount ?? 0);
@@ -1967,7 +2041,7 @@ Rules:
     supabaseQuery<Array<Record<string, unknown>>>(c.env, "buyer_price_sheets"),
     supabaseQuery<Array<Record<string, unknown>>>(c.env, "catalog_products", { limit: 2000 }),
     supabaseQuery<Array<Record<string, unknown>>>(c.env, "buyer_addresses", {
-      filters: { buyer_id: buyerId },
+      filters: { buyer_id: buyerId, address_type: "delivery" },
     }),
     supabaseQuery<Array<Record<string, unknown>>>(c.env, "buyer_chains", {
       filters: { buyer_id: buyerId },
@@ -2304,11 +2378,20 @@ Rules:
   const existingPoSet = new Set<string>();
   if (extractedPoNumbers.length > 0) {
     const existingRows =
-      (await supabaseQuery<Array<{ po_number: string }>>(c.env, "orders", {
+      (await supabaseQuery<
+        Array<{ po_number: string; status?: string; buyer_details?: Record<string, unknown> }>
+      >(c.env, "orders", {
+        select: "po_number,status,buyer_details",
         filters: { po_number: `in.(${extractedPoNumbers.map((n) => `"${n.replace(/"/g, "")}"`).join(",")})` },
       })) || [];
+    const targetBuyerName = buyerName || selectedBuyerRec?.buyer_name || "";
     for (const row of existingRows) {
-      if (row.po_number) existingPoSet.add(row.po_number.trim().toUpperCase());
+      if (
+        row.po_number &&
+        isSameBuyerForDuplicatePo(row, buyerId, targetBuyerName)
+      ) {
+        existingPoSet.add(row.po_number.trim().toUpperCase());
+      }
     }
   }
 
@@ -2322,6 +2405,28 @@ Rules:
     sheet_count: buyerSheetIds.length,
   });
 });
+
+function isSameBuyerForDuplicatePo(
+  existing: { status?: string; buyer_details?: Record<string, unknown> | null },
+  targetBuyerId?: string | null,
+  targetBuyerName?: string | null
+): boolean {
+  if (String(existing.status || "").trim().toLowerCase() === "deleted") {
+    return false;
+  }
+  const exBd = (existing.buyer_details || {}) as Record<string, unknown>;
+  const exId = String(exBd.buyer_id || "").trim();
+  const inId = String(targetBuyerId || "").trim();
+  if (exId && inId) {
+    return exId === inId;
+  }
+  const exName = String(exBd.buyer_name || "").trim().toLowerCase();
+  const inName = String(targetBuyerName || "").trim().toLowerCase();
+  if (exName && inName) {
+    return exName === inName;
+  }
+  return !exId && !inId && !exName && !inName;
+}
 
 // POST /api/orders/batch-po (Register 1 or multiple drafted POs from Upload PO)
 ordersRoutes.post("/batch-po", async (c) => {
@@ -2345,12 +2450,26 @@ ordersRoutes.post("/batch-po", async (c) => {
       continue;
     }
 
-    const existingPo = await supabaseQuery<OrderRecord>(c.env, "orders", {
-      filters: { po_number: poNumber },
-      single: true,
-    });
-    if (existingPo) {
-      errors.push({ po_number: poNumber, error: `PO "${poNumber}" already exists.` });
+    const buyerDetails =
+      rec.buyer_details && typeof rec.buyer_details === "object"
+        ? (rec.buyer_details as OrderRecord["buyer_details"])
+        : {};
+
+    const existingRows =
+      (await supabaseQuery<OrderRecord[]>(c.env, "orders", {
+        select: "doc_number,po_number,status,buyer_details",
+        filters: { po_number: poNumber },
+      })) || [];
+    const duplicateForBuyer = existingRows.find((r) =>
+      isSameBuyerForDuplicatePo(
+        r as unknown as { status?: string; buyer_details?: Record<string, unknown> },
+        buyerDetails?.buyer_id,
+        buyerDetails?.buyer_name
+      )
+    );
+    if (duplicateForBuyer) {
+      const buyerLabel = buyerDetails?.buyer_name ? ` for ${buyerDetails.buyer_name}` : "";
+      errors.push({ po_number: poNumber, error: `PO "${poNumber}" already exists${buyerLabel}.` });
       continue;
     }
 
@@ -2360,10 +2479,6 @@ ordersRoutes.post("/batch-po", async (c) => {
       typeof rec.delivery_date === "number"
         ? rec.delivery_date
         : now + 4 * 24 * 60 * 60 * 1000;
-    const buyerDetails =
-      rec.buyer_details && typeof rec.buyer_details === "object"
-        ? (rec.buyer_details as OrderRecord["buyer_details"])
-        : {};
     const poItems = Array.isArray(rec.po_items) ? (rec.po_items as OrderLineItem[]) : [];
 
     const record: OrderRecord = {
@@ -2404,54 +2519,51 @@ ordersRoutes.post("/batch-po", async (c) => {
     createdOrders.push(inserted || record);
   }
 
-  return c.json({ orders: createdOrders, errors }, createdOrders.length > 0 ? 201 : 400);
+  const topError =
+    createdOrders.length === 0 && errors.length > 0
+      ? errors.map((e) => e.error).filter(Boolean).join(" ")
+      : undefined;
+
+  return c.json(
+    {
+      ...(topError ? { error: topError } : {}),
+      orders: createdOrders,
+      errors,
+    },
+    createdOrders.length > 0 ? 201 : 400
+  );
 });
 
 // GET /api/orders/pending-counts (Lightweight counts for sidebar menu & Pending tabs)
 ordersRoutes.get("/pending-counts", async (c) => {
-  const counts = await cachedKvValue(c.env, "orders_pending_counts_v1", 0, async () => {
+  const counts = await cachedKvValue(c.env, "orders_pending_counts_v1", 60, async () => {
     const [
       b2bPendingRes,
       b2bIssueRes,
-      b2bManageRes,
-      nsManageRes,
-      consManageRes,
+      mfPendingRes,
       consPendingRes,
       tiktokPendingCount,
     ] = await Promise.all([
-      supabasePagedQuery<{ doc_number: string }>(c.env, "orders", {
+      supabasePagedQuery<{ doc_number: string }>(c.env, "orders_delivery", {
         select: "doc_number",
         filters: { channel: "B2B", status: "Pending" },
         limit: 1,
       }),
-      supabasePagedQuery<{ doc_number: string }>(c.env, "orders", {
+      supabasePagedQuery<{ doc_number: string }>(c.env, "orders_delivery", {
         select: "doc_number",
         filters: { channel: "B2B", status: "Issue" },
         limit: 1,
       }),
-      supabasePagedQuery<{ doc_number: string }>(c.env, "orders", {
-        select: "doc_number",
-        filters: { channel: "B2B" },
+      supabasePagedQuery<{ id: string }>(c.env, "orders_fulfillment", {
+        select: "id",
         rawParams: [
-          "status=neq.Cancelled",
-          "status=neq.Deleted",
-          "ref_document->>do_number=neq.",
-          "ref_document->>inv_number=neq.",
           "fulfillment_status=neq.Delivered",
+          "fulfillment_status=neq.Collected",
+          "fulfillment_status=neq.Cancelled",
         ],
         limit: 1,
       }),
-      supabasePagedQuery<{ id: string }>(c.env, "orders_non_sales", {
-        select: "id",
-        rawParams: ["status=neq.Cancelled", "status=neq.Delivered"],
-        limit: 1,
-      }),
-      supabasePagedQuery<{ id: string }>(c.env, "consignment_orders", {
-        select: "id",
-        rawParams: ["supplier_id=eq.HSG", "status=eq.In Progress"],
-        limit: 1,
-      }),
-      supabasePagedQuery<{ id: string }>(c.env, "consignment_orders", {
+      supabasePagedQuery<{ id: string }>(c.env, "orders_consignment", {
         select: "id",
         filters: { status: "Pending" },
         limit: 1,
@@ -2462,7 +2574,7 @@ ordersRoutes.get("/pending-counts", async (c) => {
     return {
       b2b_pending: b2bPendingRes.total,
       b2b_issue: b2bIssueRes.total,
-      manage_pending: b2bManageRes.total + nsManageRes.total + consManageRes.total,
+      manage_pending: mfPendingRes.total,
       tiktok_pending: tiktokPendingCount,
       consignment_pending: consPendingRes.total,
     };
@@ -2482,22 +2594,31 @@ ordersRoutes.get("/", async (c) => {
   const offset = (page - 1) * limit;
 
   const filters: Record<string, string> = {};
-  if (channel) filters.channel = channel;
+  if (channel && !channel.includes(",")) filters.channel = channel;
   if (status && status !== "All") filters.status = status;
 
   const rawParams: string[] = [];
+  if (channel && channel.includes(",")) {
+    const parts = channel.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length > 0) rawParams.push(`channel=in.(${parts.join(",")})`);
+  }
   if (status !== "Deleted") {
     rawParams.push("status=neq.Deleted");
   }
   if (fulfillmentTab === "Pending" || fulfillmentTab === "Delivered") {
     rawParams.push("ref_document->>do_number=neq.");
-    rawParams.push("ref_document->>inv_number=neq.");
+    if (channel === "B2B") {
+      rawParams.push("ref_document->>inv_number=neq.");
+    } else {
+      rawParams.push("or=(channel.eq.B2C,ref_document->>inv_number.neq.)");
+    }
     if (fulfillmentTab === "Delivered") {
-      filters.fulfillment_status = "Delivered";
+      rawParams.push("status=eq.Complete");
       const fourteenDaysAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
       rawParams.push(`updated_at=gte.${fourteenDaysAgo}`);
     } else {
-      rawParams.push("fulfillment_status=neq.Delivered");
+      rawParams.push("status=neq.Complete");
+      rawParams.push("status=neq.Cancelled");
     }
   }
   if (search) {
@@ -2530,27 +2651,16 @@ ordersRoutes.get("/", async (c) => {
   if (fulfillmentTab === "Pending" || fulfillmentTab === "Delivered") {
     const fourteenDaysAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
     const mfFetchLimit = search ? 200 : Math.min(250, Math.max(50, (offset + limit) * 2));
-    const [b2bRowsRaw, nonSalesRowsRaw, consRowsRaw] = await Promise.all([
-      supabaseQuery<OrderRecord[]>(c.env, "orders", {
+    const [b2bRowsRaw, nonSalesRowsRaw, consRowsRaw, mfRowsRaw] = await Promise.all([
+      supabaseQuery<OrderRecord[]>(c.env, "orders_delivery", {
         select: orderListSelect,
         filters: Object.keys(filters).length > 0 ? filters : undefined,
         rawParams: rawParams.length > 0 ? rawParams : undefined,
         order: orderBy,
         limit: mfFetchLimit,
       }),
-      supabaseQuery<OrderNonSalesRecord[]>(c.env, "orders_non_sales", {
-        select:
-          "id,do_number,purpose,status,fulfillment_type,created_at,updated_at,delivered_at,driver_name,picker_name,recipient_name,recipient_phone,delivery_address,postal_code,items,do_snapshot_url,appointment_at,delivery_proof_url,picking_proof_url,created_by",
-        rawParams: [
-          "status=neq.Cancelled",
-          fulfillmentTab === "Delivered"
-            ? `status=eq.Delivered&updated_at=gte.${fourteenDaysAgo}`
-            : "status=neq.Delivered",
-        ],
-        order: fulfillmentTab === "Pending" ? "created_at.asc" : "updated_at.desc",
-        limit: mfFetchLimit,
-      }),
-      supabaseQuery<ConsignmentOrderRecord[]>(c.env, "consignment_orders", {
+      Promise.resolve([] as OrderNonSalesRecord[]),
+      supabaseQuery<ConsignmentOrderRecord[]>(c.env, "orders_consignment", {
         rawParams: [
           "supplier_id=eq.HSG",
           fulfillmentTab === "Delivered"
@@ -2559,6 +2669,30 @@ ordersRoutes.get("/", async (c) => {
         ],
         order: fulfillmentTab === "Pending" ? "created_at.asc" : "updated_at.desc",
         limit: mfFetchLimit,
+      }),
+      supabaseQuery<
+        Array<{
+          id: string;
+          delivery_order_id?: string | null;
+          consignment_order_id?: string | null;
+          fulfillment_status?: string;
+          fulfillment_type?: string;
+          deliver_method?: string;
+          mark_group?: string;
+          appointment_at?: number | null;
+          last_hand?: string;
+          receiver_name?: string;
+          delivery_address?: string;
+          postal_code?: string;
+          lat_lng?: string;
+          pod_details?: Record<string, unknown>;
+          logs?: Array<Record<string, unknown>>;
+        }>
+      >(c.env, "orders_fulfillment", {
+        select:
+          "id,delivery_order_id,consignment_order_id,fulfillment_status,fulfillment_type,deliver_method,mark_group,appointment_at,last_hand,receiver_name,delivery_address,postal_code,lat_lng,pod_details,logs",
+        filters: { type: "Deliver" },
+        limit: 500,
       }),
     ]);
 
@@ -2711,7 +2845,80 @@ ordersRoutes.get("/", async (c) => {
         return hay.includes(qLower);
       });
 
-    const combined = [...(b2bRowsRaw || []), ...mappedNs, ...mappedCons].sort((a, b) =>
+    const mfByDeliveryId = new Map<string, NonNullable<typeof mfRowsRaw>[number]>();
+    const mfByConsId = new Map<string, NonNullable<typeof mfRowsRaw>[number]>();
+    for (const mf of mfRowsRaw || []) {
+      if (mf.delivery_order_id) mfByDeliveryId.set(mf.delivery_order_id, mf);
+      if (mf.consignment_order_id) mfByConsId.set(mf.consignment_order_id, mf);
+    }
+
+    const enrichedB2b = (b2bRowsRaw || []).map((o) => {
+      const mf = mfByDeliveryId.get(o.doc_number);
+      if (!mf) return o;
+      const combinedLogs = [
+        ...(Array.isArray(o.logs) ? o.logs : []),
+        ...(Array.isArray(mf.logs) ? (mf.logs as OrderRecord["logs"]) : []),
+      ].sort((a, b) => Number(a?.timestamp || 0) - Number(b?.timestamp || 0));
+      return {
+        ...o,
+        mark_group: mf.mark_group || "",
+        lat_lng: mf.lat_lng || o.lat_lng || "",
+        fulfillment_status: (mf.fulfillment_status as OrderRecord["fulfillment_status"]) || o.fulfillment_status,
+        fulfillment_type: (mf.fulfillment_type as OrderRecord["fulfillment_type"]) || o.fulfillment_type,
+        last_handled_by: mf.last_hand || o.last_handled_by,
+        pod_details: {
+          ...(o.pod_details || {}),
+          ...(mf.pod_details || {}),
+        },
+        logs: combinedLogs,
+        buyer_details: {
+          ...(o.buyer_details || {}),
+          ...(mf.receiver_name ? { location_name: mf.receiver_name } : {}),
+          ...(mf.delivery_address ? { delivery_address: mf.delivery_address } : {}),
+          ...(mf.postal_code ? { postal_code: mf.postal_code } : {}),
+        },
+        ref_document: {
+          ...(o.ref_document || {}),
+          ...(mf.deliver_method ? { deliver_method: mf.deliver_method as NonNullable<OrderRecord["ref_document"]>["deliver_method"] } : {}),
+          ...(mf.appointment_at != null ? { appointment_at: mf.appointment_at } : {}),
+        },
+      };
+    });
+
+    const enrichedCons = mappedCons.map((o) => {
+      const mf = mfByConsId.get(o.doc_number);
+      if (!mf) return o;
+      const combinedLogs = [
+        ...(Array.isArray(o.logs) ? o.logs : []),
+        ...(Array.isArray(mf.logs) ? (mf.logs as OrderRecord["logs"]) : []),
+      ].sort((a, b) => Number(a?.timestamp || 0) - Number(b?.timestamp || 0));
+      return {
+        ...o,
+        mark_group: mf.mark_group || "",
+        lat_lng: mf.lat_lng || o.lat_lng || "",
+        fulfillment_status: (mf.fulfillment_status as OrderRecord["fulfillment_status"]) || o.fulfillment_status,
+        fulfillment_type: (mf.fulfillment_type as OrderRecord["fulfillment_type"]) || o.fulfillment_type,
+        last_handled_by: mf.last_hand || o.last_handled_by,
+        pod_details: {
+          ...(o.pod_details || {}),
+          ...(mf.pod_details || {}),
+        },
+        logs: combinedLogs,
+        buyer_details: {
+          ...(o.buyer_details || {}),
+          ...(mf.receiver_name ? { location_name: mf.receiver_name } : {}),
+          ...(mf.delivery_address ? { delivery_address: mf.delivery_address } : {}),
+          ...(mf.postal_code ? { postal_code: mf.postal_code } : {}),
+        },
+        ref_document: {
+          ...(o.ref_document || {}),
+          ...(mf.deliver_method ? { deliver_method: mf.deliver_method as NonNullable<OrderRecord["ref_document"]>["deliver_method"] } : {}),
+          ...(mf.appointment_at != null ? { appointment_at: mf.appointment_at } : {}),
+        },
+      };
+    });
+
+    const combined = [...enrichedB2b, ...mappedNs, ...enrichedCons].sort((a, b) =>
       fulfillmentTab === "Pending"
         ? (a.create_date || 0) - (b.create_date || 0)
         : (b.updated_at || b.create_date || 0) - (a.updated_at || a.create_date || 0)
@@ -2727,6 +2934,55 @@ ordersRoutes.get("/", async (c) => {
       page,
       limit,
       total_pages: totalPagesCombined,
+    });
+  }
+
+  if (!search && offset + limit <= 300) {
+    const cached300 = await cachedTableMirror<OrderRecord[]>(
+      c.env,
+      "orders_delivery_300",
+      async () =>
+        (await supabaseQuery<OrderRecord[]>(c.env, "orders_delivery", {
+          select: orderListSelect,
+          filters: { is_archived: "eq.false" },
+          order: "create_date.desc",
+          limit: 300,
+        })) || []
+    );
+
+    const channelSet = channel
+      ? new Set(
+          channel
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      : null;
+
+    const filtered = cached300.filter((o) => {
+      if (channelSet && !channelSet.has(String(o.channel || ""))) return false;
+      if (status && status !== "All") {
+        if (String(o.status || "") !== status) return false;
+      } else if (String(o.status || "") === "Deleted") {
+        return false;
+      }
+      return true;
+    });
+
+    if (orderBy === "updated_at.desc") {
+      filtered.sort(
+        (a, b) => Number(b.updated_at || b.create_date || 0) - Number(a.updated_at || a.create_date || 0)
+      );
+    }
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    return c.json({
+      orders: filtered.slice(offset, offset + limit),
+      total,
+      page,
+      limit,
+      total_pages: totalPages,
     });
   }
 
@@ -2767,12 +3023,26 @@ ordersRoutes.post("/", async (c) => {
     return c.json({ error: "Purchase Order number is required for uploaded PO." }, 400);
   }
 
-  const existingPo = await supabaseQuery<OrderRecord>(c.env, "orders", {
-    filters: { po_number: poNumber },
-    single: true,
-  });
-  if (existingPo) {
-    return c.json({ error: `Purchase Order "${poNumber}" already exists.` }, 409);
+  const buyerDetails =
+    body.buyer_details && typeof body.buyer_details === "object"
+      ? (body.buyer_details as OrderRecord["buyer_details"])
+      : {};
+
+  const existingRows =
+    (await supabaseQuery<OrderRecord[]>(c.env, "orders", {
+      select: "doc_number,po_number,status,buyer_details",
+      filters: { po_number: poNumber },
+    })) || [];
+  const duplicateForBuyer = existingRows.find((r) =>
+    isSameBuyerForDuplicatePo(
+      r as unknown as { status?: string; buyer_details?: Record<string, unknown> },
+      buyerDetails?.buyer_id,
+      buyerDetails?.buyer_name
+    )
+  );
+  if (duplicateForBuyer) {
+    const buyerLabel = buyerDetails?.buyer_name ? ` for ${buyerDetails.buyer_name}` : "";
+    return c.json({ error: `Purchase Order "${poNumber}" already exists${buyerLabel}.` }, 409);
   }
 
   const createDate = typeof body.create_date === "number" ? body.create_date : now;
@@ -2780,11 +3050,6 @@ ordersRoutes.post("/", async (c) => {
     typeof body.delivery_date === "number"
       ? body.delivery_date
       : now + 4 * 24 * 60 * 60 * 1000;
-
-  const buyerDetails =
-    body.buyer_details && typeof body.buyer_details === "object"
-      ? (body.buyer_details as OrderRecord["buyer_details"])
-      : {};
 
   const poItems = Array.isArray(body.po_items)
     ? (body.po_items as OrderLineItem[])
@@ -2837,6 +3102,72 @@ ordersRoutes.post("/", async (c) => {
   });
 
   return c.json({ order: inserted || record }, 201);
+});
+
+// PATCH /api/orders/:docNumber (Edit PO details & items before DO/INV)
+ordersRoutes.patch("/:docNumber", async (c) => {
+  const docNumber = c.req.param("docNumber");
+  const body = await readJsonBody(c);
+  const now = Date.now();
+  const actionBy =
+    typeof body.action_by === "string" && body.action_by ? body.action_by : "Operator";
+
+  const existing = await supabaseQuery<OrderRecord>(c.env, "orders", {
+    filters: { doc_number: docNumber },
+    single: true,
+  });
+
+  if (!existing) {
+    return c.json({ error: "Order not found." }, 404);
+  }
+
+  if (existing.ref_document?.do_number) {
+    return c.json(
+      { error: "Cannot edit PO while a Delivery Order is active. Revoke the DO first." },
+      400
+    );
+  }
+
+  const nextDeliveryDate =
+    typeof body.delivery_date === "number" ? body.delivery_date : existing.delivery_date;
+  const nextBuyerDetails =
+    body.buyer_details && typeof body.buyer_details === "object"
+      ? { ...(existing.buyer_details || {}), ...(body.buyer_details as OrderRecord["buyer_details"]) }
+      : existing.buyer_details;
+  const nextPoItems = Array.isArray(body.po_items)
+    ? (body.po_items as OrderLineItem[])
+    : existing.order_items?.po_items || [];
+  const nextLatLng = await resolveBuyerAddressLatLng(c.env, nextBuyerDetails);
+
+  const nextLogs = [
+    ...(Array.isArray(existing.logs) ? existing.logs : []),
+    {
+      action: "PO Updated",
+      actionBy,
+      remark: `Updated PO ${existing.po_number} (${docNumber})`,
+      timestamp: now,
+    },
+  ];
+
+  const updated = await supabaseQuery<OrderRecord>(c.env, "orders", {
+    method: "PATCH",
+    filters: { doc_number: docNumber },
+    body: {
+      delivery_date: nextDeliveryDate,
+      buyer_details: nextBuyerDetails,
+      order_items: {
+        ...(existing.order_items || {}),
+        po_items: nextPoItems,
+        do_items: nextPoItems.filter((it) => !it.exclude_from_do),
+      },
+      lat_lng: nextLatLng,
+      logs: nextLogs,
+      updated_at: now,
+    },
+    single: true,
+  });
+
+  return c.json({ order: updated || existing });
 });
 
 // PATCH /api/orders/:docNumber/do-draft (Save Draft DO items without requiring DO Number)
@@ -2980,52 +3311,23 @@ ordersRoutes.patch("/:docNumber/delivery-order", async (c) => {
 
   // Validate stock availability before creating or increasing a DO (cannot sell non-stock / negative items)
   const wh = await resolveWarehouseForChannel(c.env, existing.channel || "B2B");
-  const newQtyBySku = aggregateOrderItemsQtyEa(doItems);
-  const prevQtyBySku = isEdit
-    ? aggregateOrderItemsQtyEa(existing.order_items?.do_items || [])
-    : new Map<string, { qty_ea: number; product_name: string }>();
+  const stockGate = await checkAndReserveStockForDo(c.env, {
+    channel: "trade",
+    doc_number: docNumber,
+    do_number: doNumber,
+    create_date: Number(existing.create_date || now),
+    items: doItems,
+    previous_items: isEdit ? existing.order_items?.do_items || [] : [],
+    action_by: actionBy,
+    reserve_on_hold: true,
+    action_label: `create DO ${doNumber}`,
+  });
 
-  const skuDeltas: Array<{ sku: string; product_name: string; delta: number }> = [];
-  const allDoSkus = new Set<string>([...newQtyBySku.keys(), ...prevQtyBySku.keys()]);
-  const insufficientItems: Array<{
-    sku: string;
-    product_name: string;
-    needed_ea: number;
-    available_ea: number;
-  }> = [];
-
-  for (const sku of allDoSkus) {
-    const nextEntry = newQtyBySku.get(sku);
-    const prevEntry = prevQtyBySku.get(sku);
-    const nextQty = nextEntry?.qty_ea || 0;
-    const prevQty = prevEntry?.qty_ea || 0;
-    const delta = nextQty - prevQty;
-    const productName = nextEntry?.product_name || prevEntry?.product_name || "";
-    if (delta !== 0) {
-      skuDeltas.push({ sku, product_name: productName, delta });
-    }
-    if (delta > 0) {
-      const snap = await getStockSnapshot(c.env, wh.warehouse_id, sku);
-      const avail = Number(snap.available_qty_ea) || 0;
-      if (avail <= 0 || avail < delta) {
-        insufficientItems.push({
-          sku,
-          product_name: productName,
-          needed_ea: delta,
-          available_ea: avail,
-        });
-      }
-    }
-  }
-
-  if (insufficientItems.length > 0) {
-    const summary = insufficientItems
-      .map((i) => `${i.sku} (need ${i.needed_ea} EA, available ${i.available_ea} EA)`)
-      .join("; ");
+  if (!stockGate.ok) {
     return c.json(
       {
-        error: `Insufficient stock to create DO: ${summary}. Cannot sell out-of-stock or negative items.`,
-        insufficient_items: insufficientItems,
+        error: stockGate.error,
+        insufficient_items: stockGate.insufficient,
       },
       400
     );
@@ -3058,13 +3360,23 @@ ordersRoutes.patch("/:docNumber/delivery-order", async (c) => {
       ? { ...(existing.buyer_details || {}), ...(body.buyer_details as Record<string, unknown>) }
       : existing.buyer_details;
 
+  const isSelfPickup = isSelfPickupBuyerDetails(updatedBuyerDetails);
+  const resolvedDeliverMethod = isSelfPickup
+    ? "Self Pickup"
+    : (updatedRef.deliver_method as NonNullable<OrderRecord["ref_document"]>["deliver_method"]) ||
+      "Company Delivery";
+  const finalUpdatedRef = {
+    ...updatedRef,
+    deliver_method: resolvedDeliverMethod,
+  };
+
   const updated = await supabaseQuery<OrderRecord>(c.env, "orders", {
     method: "PATCH",
     filters: { doc_number: docNumber },
     body: {
       status: nextStatus,
       buyer_details: updatedBuyerDetails,
-      ref_document: updatedRef,
+      ref_document: finalUpdatedRef,
       order_items: updatedItems,
       logs: nextLogs,
       updated_at: now,
@@ -3072,41 +3384,29 @@ ordersRoutes.patch("/:docNumber/delivery-order", async (c) => {
     single: true,
   });
 
-  for (const entry of skuDeltas) {
-    if (entry.delta > 0) {
-      await moveBetweenBuckets(c.env, {
-        warehouse_id: wh.warehouse_id,
-        warehouse_name: wh.warehouse_name,
-        sku: entry.sku,
-        product_name: entry.product_name,
-        fromBucket: "AVAILABLE",
-        toBucket: "ON_HOLD",
-        doc_type: "DO",
-        doc_id: docNumber,
-        doc_no: doNumber,
-        qty_ea: entry.delta,
-        transacted_at: now,
-        created_by: actionBy,
-        remark: isEdit ? `DO ${doNumber} Updated - Added Hold` : `DO ${doNumber} On Hold`,
-      }).catch((err) => console.error("Warehouse DO hold hook failed:", err));
-    } else if (entry.delta < 0) {
-      await moveBetweenBuckets(c.env, {
-        warehouse_id: wh.warehouse_id,
-        warehouse_name: wh.warehouse_name,
-        sku: entry.sku,
-        product_name: entry.product_name,
-        fromBucket: "ON_HOLD",
-        toBucket: "AVAILABLE",
-        doc_type: "DO",
-        doc_id: docNumber,
-        doc_no: doNumber,
-        qty_ea: -entry.delta,
-        transacted_at: now,
-        created_by: actionBy,
-        remark: `DO ${doNumber} Updated - Released Excess Hold`,
-      }).catch((err) => console.error("Warehouse DO release hold hook failed:", err));
-    }
-  }
+  const bdSnap = (updatedBuyerDetails || {}) as Record<string, unknown>;
+  const resolvedMfLatLng = await resolveBuyerAddressLatLng(c.env, updatedBuyerDetails);
+  await sendToFulfillment(c.env, {
+    type: "Deliver",
+    source_channel: "trade",
+    source_table: "orders",
+    source_id: docNumber,
+    source_doc_number: docNumber,
+    do_number: doNumber,
+    po_number: existing.po_number || docNumber,
+    create_date: Number(existing.create_date || now),
+    delivery_date: Number(existing.delivery_date || existing.create_date || now),
+    buyer_name: String(bdSnap.buyer_name || ""),
+    chain_name: String(bdSnap.chain_name || ""),
+    location_name: String(bdSnap.location_name || ""),
+    delivery_address: String(bdSnap.delivery_address || ""),
+    postal_code: String(bdSnap.postal_code || ""),
+    lat_lng: resolvedMfLatLng,
+    deliver_method: resolvedDeliverMethod,
+    buyer_details: bdSnap,
+    items: doItems as unknown as Array<Record<string, unknown>>,
+    action_by: actionBy,
+  }).catch((err) => console.error("sendToFulfillment (trade) failed:", err));
 
   return c.json({ order: updated });
 });
@@ -3133,11 +3433,7 @@ ordersRoutes.patch("/:docNumber/invoice", async (c) => {
   const actionBy =
     typeof body.action_by === "string" && body.action_by ? body.action_by : "Operator";
 
-  if (!invNumber) {
-    return c.json({ error: "Invoice Number is required." }, 400);
-  }
-
-  const existing = await supabaseQuery<OrderRecord>(c.env, "orders", {
+  const existing = await supabaseQuery<OrderRecord>(c.env, "orders_delivery", {
     filters: { doc_number: docNumber },
     single: true,
   });
@@ -3180,6 +3476,13 @@ ordersRoutes.patch("/:docNumber/invoice", async (c) => {
   const flowMode = settingRow?.b2b_flow_mode || "finance_first";
   const explicitMillionInv =
     typeof body.million_inv_number === "string" ? body.million_inv_number.trim() : "";
+  const prevRef = (existing.ref_document || {}) as Record<string, unknown>;
+  const orbitInvNumber =
+    typeof prevRef.orbit_inv_number === "string" && prevRef.orbit_inv_number.trim()
+      ? prevRef.orbit_inv_number.trim()
+      : generateOrbitInvNumber();
+  const millionInvNumber = explicitMillionInv || invNumber;
+  const invDisplay = formatInvoiceDisplay(orbitInvNumber, millionInvNumber);
 
   const now = Date.now();
   const nextStatus =
@@ -3190,21 +3493,35 @@ ordersRoutes.patch("/:docNumber/invoice", async (c) => {
       : existing.status;
   const updatedRef = {
     ...(existing.ref_document || {}),
-    inv_number: invNumber,
-    ...(explicitMillionInv
+    inv_number: orbitInvNumber,
+    orbit_inv_number: orbitInvNumber,
+    million_inv_number: millionInvNumber,
+    inv_display: invDisplay,
+    ...(millionInvNumber
       ? {
-          million_inv_number: explicitMillionInv,
           million_recorded_by: actionBy,
           million_recorded_at: now,
         }
-      : flowMode === "finance_first"
-        ? {
-            million_inv_number: invNumber,
-            million_recorded_by: actionBy,
-            million_recorded_at: now,
-          }
-        : {}),
+      : {}),
   };
+
+  await createUnifiedInvoice(c.env, {
+    inv_number: orbitInvNumber,
+    million_inv_number: millionInvNumber,
+    buyer_details: (existing.buyer_details || {}) as Record<string, unknown>,
+    order_channel: existing.channel || "B2B",
+    inv_date: invDate,
+    billing_address: billingAddress || existing.buyer_details?.billing_address || "",
+    items: invItems as unknown as Array<Record<string, unknown>>,
+    created_by: actionBy,
+    links: [
+      {
+        order_id: existing.doc_number,
+        do_number: existing.ref_document?.do_number || "",
+        allocated_amount: total,
+      },
+    ],
+  }).catch((err) => console.error("createUnifiedInvoice (B2B) failed:", err));
   const finalInvoice = {
     inv_date: invDate,
     items: invItems,
@@ -3224,9 +3541,7 @@ ordersRoutes.patch("/:docNumber/invoice", async (c) => {
     },
   ];
 
-  const updatedBuyerDetails = billingAddress
-    ? { ...(existing.buyer_details || {}), billing_address: billingAddress }
-    : existing.buyer_details;
+  const updatedBuyerDetails = existing.buyer_details;
 
   const updated = await supabaseQuery<OrderRecord>(c.env, "orders", {
     method: "PATCH",
@@ -3421,10 +3736,33 @@ ordersRoutes.patch("/:docNumber/fulfillment", async (c) => {
         transactedAt: now,
       }).catch((err) => console.error("Consignment warehouse stock hook failed:", err));
     }
+    const consMfPatch: Record<string, unknown> = { updated_at: now };
+    if (nextFulfillmentStatus) consMfPatch.fulfillment_status = nextFulfillmentStatus;
+    if (nextFulfillmentType) consMfPatch.fulfillment_type = nextFulfillmentType;
+    if (nextDeliverMethod) consMfPatch.deliver_method = nextDeliverMethod;
+    if (hasAppointmentUpdate) consMfPatch.appointment_at = nextAppointmentAt;
+    if (hasLatLngUpdate) consMfPatch.lat_lng = nextLatLng;
+    if (hasBuyerDetailsUpdate && rawBuyerDetails) {
+      if (typeof rawBuyerDetails.location_name === "string") {
+        consMfPatch.receiver_name = rawBuyerDetails.location_name.trim();
+      }
+      if (typeof rawBuyerDetails.delivery_address === "string") {
+        consMfPatch.delivery_address = rawBuyerDetails.delivery_address.trim();
+      }
+      if (typeof rawBuyerDetails.postal_code === "string") {
+        consMfPatch.postal_code = rawBuyerDetails.postal_code.trim();
+      }
+    }
     await Promise.all([
+      supabaseQuery(c.env, "orders_fulfillment", {
+        method: "PATCH",
+        filters: { consignment_order_id: consExisting.doc_number },
+        body: consMfPatch,
+      }).catch((err) => console.error("Consignment MF sync failed:", err)),
       invalidateTableCache(c.env, "consignment_orders"),
       invalidateTableCache(c.env, "consignment_inventory"),
       invalidateTableCache(c.env, "consignment_ledger"),
+      invalidateTableCache(c.env, "orders_fulfillment_hydrated"),
       invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
     ]);
     return c.json({ order: updatedCons });
@@ -3776,6 +4114,10 @@ ordersRoutes.patch("/:docNumber/fulfillment", async (c) => {
     const baseBuyer = (patchBody.buyer_details as Record<string, unknown> | undefined) || {
       ...(existing.buyer_details || {}),
     };
+    const nextAddressId =
+      typeof rawBuyerDetails.address_id === "string"
+        ? rawBuyerDetails.address_id.trim()
+        : undefined;
     const nextChainName =
       typeof rawBuyerDetails.chain_name === "string"
         ? rawBuyerDetails.chain_name.trim()
@@ -3795,6 +4137,7 @@ ordersRoutes.patch("/:docNumber/fulfillment", async (c) => {
 
     patchBody.buyer_details = {
       ...baseBuyer,
+      ...(nextAddressId !== undefined ? { address_id: nextAddressId } : {}),
       ...(nextChainName !== undefined ? { chain_name: nextChainName } : {}),
       ...(nextLocationName !== undefined ? { location_name: nextLocationName } : {}),
       ...(nextDeliveryAddress !== undefined ? { delivery_address: nextDeliveryAddress } : {}),
@@ -3836,7 +4179,53 @@ ordersRoutes.patch("/:docNumber/fulfillment", async (c) => {
     single: true,
   });
 
-  return c.json({ order: updated });
+  const mfPatchBody: Record<string, unknown> = {
+    updated_at: now,
+  };
+  if (nextFulfillmentStatus) mfPatchBody.fulfillment_status = nextFulfillmentStatus;
+  if (nextFulfillmentType) mfPatchBody.fulfillment_type = nextFulfillmentType;
+  if (nextDeliverMethod) mfPatchBody.deliver_method = nextDeliverMethod;
+  if (hasAppointmentUpdate) mfPatchBody.appointment_at = nextAppointmentAt;
+  if (typeof body.last_handled_by === "string") mfPatchBody.last_hand = body.last_handled_by.trim();
+  if (hasLatLngUpdate) mfPatchBody.lat_lng = nextLatLng;
+  const mergedBuyerForMf = (patchBody.buyer_details as OrderRecord["buyer_details"] | undefined) || existing.buyer_details;
+  if (hasBuyerDetailsUpdate || nextDeliverMethod === "Self Pickup") {
+    if (mergedBuyerForMf?.location_name !== undefined) {
+      mfPatchBody.receiver_name = mergedBuyerForMf.location_name;
+    }
+    if (mergedBuyerForMf?.delivery_address !== undefined) {
+      mfPatchBody.delivery_address = mergedBuyerForMf.delivery_address;
+    }
+    if (mergedBuyerForMf?.postal_code !== undefined) {
+      mfPatchBody.postal_code = mergedBuyerForMf.postal_code;
+    }
+  }
+
+  const mfUpdatedRows = await supabaseQuery<Array<{ lat_lng?: string }>>(
+    c.env,
+    "orders_fulfillment",
+    {
+      method: "PATCH",
+      filters: { delivery_order_id: docNumber },
+      body: mfPatchBody,
+    }
+  ).catch((err) => {
+    console.error("Failed to sync fulfillment PATCH to orders_fulfillment:", err);
+    return null;
+  });
+
+  await Promise.all([
+    invalidateTableCache(c.env, "orders_fulfillment_hydrated"),
+    invalidateTableCache(c.env, "orders_delivery_300"),
+  ]);
+
+  const savedLatLng = hasLatLngUpdate
+    ? nextLatLng
+    : mfUpdatedRows?.[0]?.lat_lng || existing.lat_lng || "";
+
+  return c.json({
+    order: updated ? { ...updated, lat_lng: savedLatLng } : updated,
+  });
 });
 
 // DELETE /api/orders/:docNumber/do (Revoke Delivery Order — clears do_number, resets status to Pending)
@@ -3916,6 +4305,12 @@ ordersRoutes.delete("/:docNumber/do", async (c) => {
     }
   }
 
+  await supabaseQuery(c.env, "orders_fulfillment", {
+    method: "DELETE",
+    filters: { delivery_order_id: docNumber },
+  }).catch((err) => console.error("Delete orders_fulfillment on DO revoke failed:", err));
+  await invalidateTableCache(c.env, "orders_fulfillment_hydrated");
+
   return c.json({ order: updated });
 });
 
@@ -3941,8 +4336,34 @@ ordersRoutes.delete("/:docNumber/invoice", async (c) => {
   }
 
   const now = Date.now();
-  const { inv_number: _removed, ...restRef } = existing.ref_document || {};
-  const nextStatus = existing.status === "In Progress" ? "Pending" : existing.status;
+  const {
+    inv_number: _removed,
+    orbit_inv_number: _removedOrbit,
+    million_inv_number: _removedMil,
+    inv_display: _removedDisp,
+    million_recorded_by: _removedBy,
+    million_recorded_at: _removedAt,
+    ...restRef
+  } = (existing.ref_document || {}) as Record<string, unknown>;
+  const nextStatus =
+    existing.status === "In Progress" && !existing.ref_document?.do_number
+      ? "Pending"
+      : existing.status;
+
+  // Also delete linked rows in unified invoices table
+  const invLinks =
+    (await supabaseQuery<Array<{ invoice_id: string }>>(c.env, "invoice_order_links", {
+      select: "invoice_id",
+      filters: { order_id: docNumber },
+    })) || [];
+  for (const lnk of invLinks) {
+    if (lnk.invoice_id) {
+      await supabaseQuery(c.env, "invoices", {
+        method: "DELETE",
+        filters: { id: lnk.invoice_id },
+      }).catch(() => {});
+    }
+  }
   const nextLogs = [
     ...(Array.isArray(existing.logs) ? existing.logs : []),
     {
@@ -3975,32 +4396,32 @@ ordersRoutes.get("/:docNumber/logs", async (c) => {
   if (/^COR?\d/i.test(docNumber) || docNumber.startsWith("CO-") || docNumber.startsWith("COR-")) {
     const cons = await supabaseQuery<ConsignmentOrderRecord>(
       c.env,
-      "consignment_orders",
+      "orders_consignment",
       { filters: { doc_number: docNumber }, single: true }
     );
     return c.json({ logs: Array.isArray(cons?.logs) ? cons.logs : [] });
   }
 
-  if (docNumber.startsWith("NSO") || docNumber.startsWith("SOV-DO-")) {
-    const ns = await supabaseQuery<{ do_number: string; logs?: unknown[] }>(
-      c.env,
-      "orders_non_sales",
-      {
-        select: "do_number,logs",
-        filters: { do_number: docNumber },
-        single: true,
-      }
-    );
-    if (!ns) return c.json({ error: "Order not found." }, 404);
-    return c.json({ logs: Array.isArray(ns.logs) ? ns.logs : [] });
-  }
-  const ord = await supabaseQuery<{ doc_number: string; logs?: unknown[] }>(c.env, "orders", {
-    select: "doc_number,logs",
-    filters: { doc_number: docNumber },
-    single: true,
-  });
+  const ord = await supabaseQuery<{ doc_number: string; logs?: Array<Record<string, unknown>> }>(
+    c.env,
+    "orders_delivery",
+    {
+      select: "doc_number,logs",
+      filters: { doc_number: docNumber },
+      single: true,
+    }
+  );
   if (!ord) return c.json({ error: "Order not found." }, 404);
-  return c.json({ logs: Array.isArray(ord.logs) ? ord.logs : [] });
+  const mf = await supabaseQuery<{ id: string; logs?: Array<Record<string, unknown>> }>(
+    c.env,
+    "orders_fulfillment",
+    {
+      select: "id,logs",
+      filters: { delivery_order_id: docNumber },
+      single: true,
+    }
+  ).catch(() => null);
+  return c.json({ logs: mergeTimelineLogs(ord.logs, mf?.logs) });
 });
 
 // GET /api/orders/:docNumber/json (Public JSON endpoint for a single order — excludes exclude_from_do items)

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import {
   cachedTableMirror,
+  invalidateKvKeys,
   invalidateTableCache,
   supabaseQuery,
 } from "../lib/supabase";
@@ -23,6 +24,8 @@ interface TiktokAuthRow {
   shop_cipher?: string;
   sync_start_date?: number | string | null;
   updated_at?: number | string | null;
+  buyer_id?: string | null;
+  buyer_name?: string | null;
 }
 
 interface TiktokOrderRow {
@@ -92,17 +95,20 @@ function classifyOrderTab(
   return "awaiting_collection";
 }
 
+async function invalidateTiktokOrdersCache(env: AppEnv["Bindings"]): Promise<void> {
+  await Promise.all([
+    invalidateTableCache(env, "tiktok_orders_recent"),
+    invalidateKvKeys(env, ["orders_pending_counts_v1"]),
+  ]);
+}
+
 export async function getTiktokPendingCount(env: AppEnv["Bindings"]): Promise<number> {
-  const rows = await cachedTableMirror<TiktokOrderRow[]>(
-    env,
-    "tiktok_orders_recent",
-    async () =>
-      (await supabaseQuery<TiktokOrderRow[]>(env, "tiktok_orders", {
-        select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
-        order: "create_time.desc",
-        limit: 500,
-      })) || []
-  );
+  const rows =
+    (await supabaseQuery<TiktokOrderRow[]>(env, "tiktok_orders", {
+      select: "id,raw_data,pack_data",
+      order: "create_time.desc",
+      limit: 500,
+    })) || [];
   let count = 0;
   for (const row of rows) {
     const raw = safeParseJson<Record<string, unknown>>(row.raw_data, {});
@@ -112,6 +118,23 @@ export async function getTiktokPendingCount(env: AppEnv["Bindings"]): Promise<nu
   return count;
 }
 
+function withSellerSkuSet(
+  items: unknown,
+  prevItems?: unknown
+): Array<Record<string, unknown>> {
+  const arr = Array.isArray(items) ? (items as Array<Record<string, unknown>>) : [];
+  const prevArr = Array.isArray(prevItems) ? (prevItems as Array<Record<string, unknown>>) : [];
+  return arr.map((it, idx) => {
+    const rawSku = String(it?.seller_sku || "N/A").trim() || "N/A";
+    const existingSet = String(it?.seller_sku_set || "").trim();
+    const prevSet = String(prevArr[idx]?.seller_sku_set || "").trim();
+    return {
+      ...it,
+      seller_sku_set: existingSet || prevSet || rawSku,
+    };
+  });
+}
+
 function normalizeOrder(row: TiktokOrderRow) {
   const raw = safeParseJson<Record<string, unknown>>(row.raw_data, {});
   const pack = safeParseJson<Record<string, unknown>>(row.pack_data, {});
@@ -119,17 +142,15 @@ function normalizeOrder(row: TiktokOrderRow) {
   const tab = classifyOrderTab(raw, pack);
 
   const rawItems = Array.isArray(raw.items) ? raw.items : [];
-  const skuOverrides = (pack.sku_overrides as Record<string, { seller_sku?: string }> | undefined) || {};
-  const items = rawItems.map((it: Record<string, unknown>, idx: number) => {
-    const ov = skuOverrides[String(idx)];
-    if (ov?.seller_sku) {
-      return {
-        ...it,
-        original_seller_sku: it.seller_sku || "N/A",
-        seller_sku: ov.seller_sku,
-      };
-    }
-    return it;
+  const items = rawItems.map((it: Record<string, unknown>) => {
+    const origSku = String(it.seller_sku || "N/A").trim() || "N/A";
+    const effectiveSku = String(it.seller_sku_set || origSku).trim() || "N/A";
+    return {
+      ...it,
+      original_seller_sku: origSku,
+      seller_sku: effectiveSku,
+      seller_sku_set: effectiveSku,
+    };
   });
 
   const isUnpacked = String(pack.status || "").toLowerCase() === "unpacked";
@@ -198,7 +219,7 @@ tiktokRoutes.get("/shops", async (c) => {
     "tiktok_auth",
     async () =>
       (await supabaseQuery<TiktokAuthRow[]>(c.env, "tiktok_auth", {
-        select: "id,seller_name,seller_id,shop_cipher,sync_start_date,updated_at",
+        select: "id,seller_name,seller_id,shop_cipher,sync_start_date,updated_at,buyer_id,buyer_name",
         order: "seller_name.asc",
       })) || []
   );
@@ -209,6 +230,8 @@ tiktokRoutes.get("/shops", async (c) => {
       name: r.seller_name || r.id,
       seller_id: r.seller_id || r.id,
       sync_start_date: r.sync_start_date ? Number(r.sync_start_date) : null,
+      buyer_id: r.buyer_id || "",
+      buyer_name: r.buyer_name || "",
     })),
   });
 });
@@ -365,7 +388,7 @@ tiktokRoutes.post("/orders/:id/report-problem", async (c) => {
     },
     single: true,
   });
-  await invalidateTableCache(c.env, "tiktok_orders_recent");
+  await invalidateTiktokOrdersCache(c.env);
 
   return c.json({
     ok: true,
@@ -515,7 +538,7 @@ tiktokRoutes.post("/orders/:id/generate-do", async (c) => {
     },
     single: true,
   });
-  await invalidateTableCache(c.env, "tiktok_orders_recent");
+  await invalidateTiktokOrdersCache(c.env);
 
   return c.json({
     ok: true,
@@ -643,8 +666,8 @@ async function pushPackToIb(
 
     const ibPrevPack = safeParseJson<Record<string, unknown>>(rows[0].pack_data, {});
     const mergedForIb: Record<string, unknown> = {
+      ...ibPrevPack,
       ...nextPack,
-      ...(ibPrevPack.sku_overrides ? { sku_overrides: ibPrevPack.sku_overrides } : {}),
     };
 
     const nextStatus = String(nextPack.status || "");
@@ -878,7 +901,6 @@ export async function syncTiktokFromIb(
       const mergedPack = {
         ...(orbitIsNewer ? ibPack : prevPack),
         ...winningPack,
-        sku_overrides: prevPack.sku_overrides || ibPack.sku_overrides || undefined,
         status: String(
           winningPack.status ||
             (orbitIsNewer ? prevPack.status : ibRaw.system_status) ||
@@ -901,6 +923,10 @@ export async function syncTiktokFromIb(
       const nextRaw: Record<string, unknown> = {
         ...prevRaw,
         ...ibRaw,
+        items: withSellerSkuSet(
+          Array.isArray(ibRaw.items) ? ibRaw.items : prevRaw.items || [],
+          prevRaw.items
+        ),
         issues:
           Array.isArray(prevRaw.issues) && prevRaw.issues.length > 0
             ? prevRaw.issues
@@ -976,7 +1002,7 @@ export async function syncTiktokFromIb(
     console.warn("reconcileIbPendingFromOrbit failed:", err);
   });
 
-  await invalidateTableCache(env, "tiktok_orders_recent");
+  await invalidateTiktokOrdersCache(env);
   await invalidateTableCache(env, "tiktok_sku_mappings");
 
   const summary = {
@@ -1168,7 +1194,7 @@ tiktokRoutes.get("/orders/:id/awb-pdf", async (c) => {
 });
 
 // POST /api/tiktok/orders/:id/edit-seller-sku
-// Stores Seller SKU override in pack_data.sku_overrides (preserving raw_data intact)
+// Updates raw_data.items[idx].seller_sku_set (keeping original raw_data.items[idx].seller_sku untouched)
 tiktokRoutes.post("/orders/:id/edit-seller-sku", async (c) => {
   const orderId = c.req.param("id");
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
@@ -1198,12 +1224,8 @@ tiktokRoutes.post("/orders/:id/edit-seller-sku", async (c) => {
 
   const now = Date.now();
   const raw = safeParseJson<Record<string, unknown>>(existing.raw_data, {});
-  const pack = safeParseJson<Record<string, unknown>>(existing.pack_data, {});
   const logs = safeParseJson<Array<Record<string, unknown>>>(existing.logs, []);
-  const rawItems = Array.isArray(raw.items) ? (raw.items as Array<Record<string, unknown>>) : [];
-  const skuOverrides = {
-    ...((pack.sku_overrides as Record<string, Record<string, unknown>> | undefined) || {}),
-  };
+  const rawItems = withSellerSkuSet(Array.isArray(raw.items) ? raw.items : []);
 
   const matchTargets: Array<{
     shop_id: string;
@@ -1215,17 +1237,15 @@ tiktokRoutes.post("/orders/:id/edit-seller-sku", async (c) => {
   for (const edit of cleanEdits) {
     const item = rawItems[edit.index];
     if (!item) continue;
-    const origSku = String(item.seller_sku || "N/A");
-    skuOverrides[String(edit.index)] = {
-      original_sku: origSku,
-      seller_sku: edit.seller_sku,
-      updated_by: updatedBy,
-      updated_at: now,
+    const prevSetSku = String(item.seller_sku_set || item.seller_sku || "N/A");
+    rawItems[edit.index] = {
+      ...item,
+      seller_sku_set: edit.seller_sku,
     };
     logs.push({
       action: "Seller SKU Edited",
       actionBy: updatedBy,
-      remark: `${String(item.product_name || "Item")}: "${origSku}" → "${edit.seller_sku}"`,
+      remark: `${String(item.product_name || "Item")}: "${prevSetSku}" → "${edit.seller_sku}"`,
       timestamp: now,
     });
     if (applySameProduct) {
@@ -1242,7 +1262,7 @@ tiktokRoutes.post("/orders/:id/edit-seller-sku", async (c) => {
     method: "PATCH",
     filters: { id: orderId },
     body: {
-      pack_data: JSON.stringify({ ...pack, sku_overrides: skuOverrides }),
+      raw_data: JSON.stringify({ ...raw, items: rawItems }),
       logs: JSON.stringify(logs),
       updated_at: now,
     },
@@ -1253,46 +1273,38 @@ tiktokRoutes.post("/orders/:id/edit-seller-sku", async (c) => {
   if (applySameProduct && matchTargets.length > 0) {
     const recentRows =
       (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
-        select: "id,raw_data,pack_data,logs",
+        select: "id,raw_data,logs",
         order: "create_time.desc",
-        limit: 500,
+        limit: 5000,
       })) || [];
 
     for (const row of recentRows) {
       if (row.id === orderId) continue;
       const rRaw = safeParseJson<Record<string, unknown>>(row.raw_data, {});
       const rShop = String(rRaw.shop_id || "");
-      const rItems = Array.isArray(rRaw.items)
-        ? (rRaw.items as Array<Record<string, unknown>>)
-        : [];
-      const rPack = safeParseJson<Record<string, unknown>>(row.pack_data, {});
-      const rOverrides = {
-        ...((rPack.sku_overrides as Record<string, Record<string, unknown>> | undefined) || {}),
-      };
+      const rItems = withSellerSkuSet(Array.isArray(rRaw.items) ? rRaw.items : []);
       const rLogs = safeParseJson<Array<Record<string, unknown>>>(row.logs, []);
       let changed = false;
 
       rItems.forEach((it, idx) => {
         const pName = String(it.product_name || "").trim();
         const vName = String(it.sku_name || "").trim();
-        const curSku = String(it.seller_sku || "").trim();
+        const curSkuSet = String(it.seller_sku_set || it.seller_sku || "").trim();
         const target = matchTargets.find(
           (t) =>
             t.shop_id === rShop &&
             t.product_name === pName &&
             t.sku_name === vName
         );
-        if (target && (!curSku || curSku.toUpperCase() === "N/A")) {
-          rOverrides[String(idx)] = {
-            original_sku: curSku || "N/A",
-            seller_sku: target.new_sku,
-            updated_by: updatedBy,
-            updated_at: now,
+        if (target && (!curSkuSet || curSkuSet.toUpperCase() === "N/A")) {
+          rItems[idx] = {
+            ...it,
+            seller_sku_set: target.new_sku,
           };
           rLogs.push({
             action: "Seller SKU Edited",
             actionBy: updatedBy,
-            remark: `${pName}: "${curSku || "N/A"}" → "${target.new_sku}" (matched product)`,
+            remark: `${pName}: "${curSkuSet || "N/A"}" → "${target.new_sku}" (matched product)`,
             timestamp: now,
           });
           changed = true;
@@ -1304,7 +1316,7 @@ tiktokRoutes.post("/orders/:id/edit-seller-sku", async (c) => {
           method: "PATCH",
           filters: { id: row.id },
           body: {
-            pack_data: JSON.stringify({ ...rPack, sku_overrides: rOverrides }),
+            raw_data: JSON.stringify({ ...rRaw, items: rItems }),
             logs: JSON.stringify(rLogs),
             updated_at: now,
           },
@@ -1314,7 +1326,7 @@ tiktokRoutes.post("/orders/:id/edit-seller-sku", async (c) => {
     }
   }
 
-  await invalidateTableCache(c.env, "tiktok_orders_recent");
+  await invalidateTiktokOrdersCache(c.env);
 
   return c.json({
     ok: true,
@@ -1337,38 +1349,93 @@ interface TiktokSkuMappingRow {
   updated_by?: string | null;
 }
 
-// GET /api/tiktok/sku-mappings
+// GET /api/tiktok/sku-mappings?month=YYYY-MM
 tiktokRoutes.get("/sku-mappings", async (c) => {
-  const [mappings, recentOrders] = await Promise.all([
-    cachedTableMirror<TiktokSkuMappingRow[]>(
-      c.env,
-      "tiktok_sku_mappings",
-      async () =>
-        (await supabaseQuery<TiktokSkuMappingRow[]>(c.env, "tiktok_sku_mappings", {
-          order: "seller_sku.asc",
-          limit: 2000,
-        })) || []
-    ),
-    cachedTableMirror<TiktokOrderRow[]>(
-      c.env,
-      "tiktok_orders_recent",
-      async () =>
-        (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
-          select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
-          order: "create_time.desc",
-          limit: 500,
-        })) || []
-    ),
-  ]);
+  const month = (c.req.query("month") || "").trim();
+  const hasMonth = /^\d{4}-\d{2}$/.test(month);
 
-  const byKey = new Map<string, TiktokSkuMappingRow>();
+  const mappings = await cachedTableMirror<TiktokSkuMappingRow[]>(
+    c.env,
+    "tiktok_sku_mappings",
+    async () =>
+      (await supabaseQuery<TiktokSkuMappingRow[]>(c.env, "tiktok_sku_mappings", {
+        order: "seller_sku.asc",
+        limit: 2000,
+      })) || []
+  );
+
+  const savedByKey = new Map<string, TiktokSkuMappingRow>();
   for (const m of mappings) {
-    byKey.set(m.id, {
+    savedByKey.set(m.id, {
       ...m,
       items: Array.isArray(m.items) ? m.items : [],
       is_assigned: Boolean(m.is_assigned && Array.isArray(m.items) && m.items.length > 0),
     });
   }
+
+  if (hasMonth) {
+    const [yr, mo] = month.split("-").map(Number);
+    const startMs = new Date(Date.UTC(yr, mo - 1, 1, -8, 0, 0)).getTime();
+    const endMs = new Date(Date.UTC(yr, mo, 1, -8, 0, 0)).getTime() - 1;
+    const monthOrders =
+      (await supabaseQuery<Array<{ id: string; create_time: number | string; raw_data?: string | null }>>(
+        c.env,
+        "tiktok_orders",
+        {
+          select: "id,create_time,raw_data",
+          rawParams: [`create_time=gte.${startMs}`, `create_time=lte.${endMs}`],
+          order: "create_time.desc",
+          limit: 5000,
+        }
+      )) || [];
+
+    const monthByKey = new Map<string, TiktokSkuMappingRow>();
+    for (const row of monthOrders) {
+      const raw = safeParseJson<Record<string, unknown>>(row.raw_data, {});
+      const shopId = String(raw.shop_id || "").trim();
+      const shopName = String(raw.shop_name || "").trim();
+      const rawItems = Array.isArray(raw.items) ? (raw.items as Array<Record<string, unknown>>) : [];
+      for (const it of rawItems) {
+        const sellerSku = String(it.seller_sku_set || it.seller_sku || "").trim();
+        if (!sellerSku || sellerSku.toUpperCase() === "N/A") continue;
+        const key = `${sellerSku}__${shopId}`;
+        if (monthByKey.has(key)) continue;
+        const existingSaved = savedByKey.get(key);
+        if (existingSaved) {
+          monthByKey.set(key, existingSaved);
+        } else {
+          monthByKey.set(key, {
+            id: key,
+            seller_sku: sellerSku,
+            tiktok_product_name: String(it.product_name || ""),
+            shop_id: shopId,
+            shop_name: shopName,
+            items: [],
+            is_assigned: false,
+            updated_at: null,
+            updated_by: null,
+          });
+        }
+      }
+    }
+
+    return c.json({
+      mappings: Array.from(monthByKey.values()).sort((a, b) =>
+        a.seller_sku.localeCompare(b.seller_sku)
+      ),
+    });
+  }
+
+  const recentOrders = await cachedTableMirror<TiktokOrderRow[]>(
+    c.env,
+    "tiktok_orders_recent",
+    async () =>
+      (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
+        select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
+        order: "create_time.desc",
+        limit: 500,
+      })) || []
+  );
 
   // Surface any Seller SKUs seen in recent TikTok orders that aren't in mappings yet
   for (const row of recentOrders) {
@@ -1377,8 +1444,8 @@ tiktokRoutes.get("/sku-mappings", async (c) => {
       const sellerSku = String(it.seller_sku || "").trim();
       if (!sellerSku || sellerSku.toUpperCase() === "N/A") continue;
       const key = `${sellerSku}__${ord.shop_id}`;
-      if (!byKey.has(key)) {
-        byKey.set(key, {
+      if (!savedByKey.has(key)) {
+        savedByKey.set(key, {
           id: key,
           seller_sku: sellerSku,
           tiktok_product_name: String(it.product_name || ""),
@@ -1394,7 +1461,7 @@ tiktokRoutes.get("/sku-mappings", async (c) => {
   }
 
   return c.json({
-    mappings: Array.from(byKey.values()).sort((a, b) =>
+    mappings: Array.from(savedByKey.values()).sort((a, b) =>
       a.seller_sku.localeCompare(b.seller_sku)
     ),
   });
@@ -1750,7 +1817,7 @@ tiktokRoutes.post("/pack", async (c) => {
       await c.env.R2_BUCKET.put(`tiktok/proof/${filename}`, bytes, {
         httpMetadata: { contentType: mime },
       });
-      photoUrl = `https://orbit.hsgglobalpteltd.workers.dev/api/tiktok/proof/${filename}`;
+      photoUrl = `https://orbit.hsgglobalpteltd.workers.dev/api/orders/retail-tiktok/proof/${filename}`;
     }
   }
 
@@ -1813,7 +1880,7 @@ tiktokRoutes.post("/pack", async (c) => {
     pushPackToIb(c.env, ord.id, nextPack, logs, now),
   ]);
 
-  await invalidateTableCache(c.env, "tiktok_orders_recent");
+  await invalidateTiktokOrdersCache(c.env);
 
   return c.json({
     ok: true,
@@ -1894,7 +1961,6 @@ tiktokRoutes.post("/repack", async (c) => {
   };
   const prevPack = safeParseJson<Record<string, unknown>>(matchedRow.pack_data, {});
   const nextPack: Record<string, unknown> = {
-    ...(prevPack.sku_overrides ? { sku_overrides: prevPack.sku_overrides } : {}),
     status: "Unpacked",
     packed_by: "",
     packed_at: 0,
@@ -1929,7 +1995,7 @@ tiktokRoutes.post("/repack", async (c) => {
     pushPackToIb(c.env, ord.id, nextPack, logs, now),
   ]);
 
-  await invalidateTableCache(c.env, "tiktok_orders_recent");
+  await invalidateTiktokOrdersCache(c.env);
 
   return c.json({
     ok: true,
@@ -2040,7 +2106,7 @@ tiktokRoutes.post("/redo-before-pack", async (c) => {
     pushPackToIb(c.env, ord.id, nextPack, logs, now),
   ]);
 
-  await invalidateTableCache(c.env, "tiktok_orders_recent");
+  await invalidateTiktokOrdersCache(c.env);
 
   return c.json({
     ok: true,
@@ -2076,7 +2142,7 @@ tiktokRoutes.get("/settings", async (c) => {
       limit: 1,
     }),
     supabaseQuery<TiktokAuthRow[]>(c.env, "tiktok_auth", {
-      select: "id,seller_name,seller_id,shop_cipher,sync_start_date,updated_at",
+      select: "id,seller_name,seller_id,shop_cipher,sync_start_date,updated_at,buyer_id,buyer_name",
       order: "seller_name.asc",
     }),
     supabaseQuery<TiktokTerminalRow[]>(c.env, "tiktok_terminals", {
@@ -2101,6 +2167,8 @@ tiktokRoutes.get("/settings", async (c) => {
       seller_id: s.seller_id || s.id,
       sync_start_date: s.sync_start_date ? Number(s.sync_start_date) : null,
       updated_at: s.updated_at ? Number(s.updated_at) : null,
+      buyer_id: s.buyer_id || "",
+      buyer_name: s.buyer_name || "",
     })),
     terminals: terminals || [],
   });
@@ -2266,6 +2334,28 @@ tiktokRoutes.delete("/terminals/:ip", async (c) => {
   });
 
   return c.json({ ok: true });
+});
+
+tiktokRoutes.patch("/shops/:id/buyer", async (c) => {
+  const shopId = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    buyer_id?: string;
+    buyer_name?: string;
+  };
+  const buyerId = String(body.buyer_id || "").trim();
+  const buyerName = String(body.buyer_name || "").trim();
+
+  await supabaseQuery(c.env, "tiktok_auth", {
+    method: "PATCH",
+    filters: { id: shopId },
+    body: {
+      buyer_id: buyerId,
+      buyer_name: buyerName,
+      updated_at: Date.now(),
+    },
+  });
+  await invalidateTableCache(c.env, "tiktok_auth");
+  return c.json({ ok: true, id: shopId, buyer_id: buyerId, buyer_name: buyerName });
 });
 
 // GET /api/tiktok/auth/callback — OAuth callback for Orbit TikTok Partner App
@@ -2459,7 +2549,10 @@ tiktokRoutes.post("/webhook", async (c) => {
                   prevRaw.currency ||
                   "SGD"
               ),
-              items: Array.isArray(detail.line_items) ? detail.line_items : prevRaw.items || [],
+              items: withSellerSkuSet(
+                Array.isArray(detail.line_items) ? detail.line_items : prevRaw.items || [],
+                prevRaw.items
+              ),
             };
 
             const isAutoAwb = Boolean(settingsRows?.[0]?.webhook_auto_awb);
@@ -2520,7 +2613,7 @@ tiktokRoutes.post("/webhook", async (c) => {
                 },
               });
             }
-            await invalidateTableCache(c.env, "tiktok_orders_recent");
+            await invalidateTiktokOrdersCache(c.env);
           } catch (bgErr) {
             console.error("Orbit TikTok webhook background error:", bgErr);
           }

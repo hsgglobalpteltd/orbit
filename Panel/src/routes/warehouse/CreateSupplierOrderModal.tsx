@@ -358,7 +358,7 @@ export function CreateSupplierOrderModal({
                 Packing
               </Text>
               <Text size="xs" fw={600} c="dimmed" w={95}>
-                {displayUnit === "CTN" ? "Qty (CTN)" : "Qty (EA)"}
+                {displayUnit === "CTN" ? "Qty (CTN)" : "Qty"}
               </Text>
               <Text size="xs" fw={600} c="dimmed" w={95}>
                 {displayUnit === "CTN" ? "Price / CTN" : "Price / EA"}

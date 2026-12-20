@@ -277,8 +277,8 @@ export function WarehouseStockCardPage() {
                     <Table.Th>Bucket</Table.Th>
                     <Table.Th>Doc Type / Ref</Table.Th>
                     <Table.Th ta="right">Dir</Table.Th>
-                    <Table.Th ta="right">Qty (EA)</Table.Th>
-                    <Table.Th ta="right">Balance (EA)</Table.Th>
+                    <Table.Th ta="right">Qty</Table.Th>
+                    <Table.Th ta="right">Balance</Table.Th>
                     <Table.Th>Remark</Table.Th>
                   </Table.Tr>
                 </Table.Thead>

@@ -1,14 +1,19 @@
 import { Hono } from "hono";
 import type { SupabaseEnv } from "../lib/supabase";
-import { supabasePagedQuery, supabaseQuery } from "../lib/supabase";
+import { invalidateTableCache, supabasePagedQuery, supabaseQuery } from "../lib/supabase";
 import type { AppEnv } from "./users";
-import type { OrderLineItem } from "./orders";
+import type { OrderLineItem } from "./orders-trade";
 import {
   propagateLatLngToPendingOrders,
   resolveBuyerAddressLatLng,
   syncLatLngToBuyerRegistry,
-} from "./orders";
+} from "./orders-trade";
 import { recordStockMovement, resolveLineItemQtyEa, resolveWarehouseForChannel } from "../lib/warehouse-ledger";
+import {
+  createUnifiedCreditNote,
+  formatCnDisplay,
+  generateOrbitCnNumber,
+} from "../lib/invoice-helpers";
 
 export interface ReturnOrderRecord {
   doc_number: string;
@@ -702,10 +707,6 @@ returnOrdersRoutes.patch("/:docNumber/cn", async (c) => {
   const actionBy =
     typeof body.action_by === "string" && body.action_by ? body.action_by : "Operator";
 
-  if (!cnNumber) {
-    return c.json({ error: "Credit Note (CN) Number is required." }, 400);
-  }
-
   const existing = await supabaseQuery<ReturnOrderRecord>(c.env, "orders_return", {
     filters: { doc_number: docNumber },
     single: true,
@@ -741,11 +742,33 @@ returnOrdersRoutes.patch("/:docNumber/cn", async (c) => {
   const total = Number((subtotal + taxAmount).toFixed(2));
 
   const now = Date.now();
+  const orbitCnNumber = generateOrbitCnNumber();
+  const cnDisplay = formatCnDisplay(orbitCnNumber, cnNumber);
   const updatedRef = {
     ...(existing.ref_document || {}),
-    cn_number: cnNumber,
+    cn_number: orbitCnNumber,
+    million_cn_number: cnNumber,
+    cn_display: cnDisplay,
     cn_date: cnDate,
   };
+
+  await createUnifiedCreditNote(c.env, {
+    cn_number: orbitCnNumber,
+    million_cn_number: cnNumber,
+    buyer_details: (existing.buyer_details || {}) as Record<string, unknown>,
+    order_channel: existing.channel || "B2B",
+    cn_date: cnDate,
+    billing_address: billingAddress || existing.buyer_details?.billing_address || "",
+    items: cnItems as unknown as Array<Record<string, unknown>>,
+    created_by: actionBy,
+    links: [
+      {
+        return_order_id: existing.doc_number,
+        ref_number: existing.rtv_number || existing.doc_number,
+        allocated_amount: total,
+      },
+    ],
+  }).catch((err) => console.error("createUnifiedCreditNote (Return) failed:", err));
   const finalCn = {
     cn_date: cnDate,
     tax_type: defaultTaxType,
@@ -888,6 +911,33 @@ returnOrdersRoutes.patch("/:docNumber/fulfillment", async (c) => {
     },
     single: true,
   });
+
+  const mfPatch: Record<string, unknown> = {
+    fulfillment_status: nextFulfillmentStatus,
+    fulfillment_type: nextFulfillmentType,
+    last_hand: nextHandler,
+    updated_at: now,
+  };
+  if (hasLatLngUpdate) mfPatch.lat_lng = nextLatLng;
+  if (hasBuyerDetailsUpdate) {
+    if (updatedBuyerDetails.location_name !== undefined) {
+      mfPatch.receiver_name = updatedBuyerDetails.location_name;
+    }
+    if (updatedBuyerDetails.delivery_address !== undefined) {
+      mfPatch.delivery_address = updatedBuyerDetails.delivery_address;
+    }
+    if (updatedBuyerDetails.postal_code !== undefined) {
+      mfPatch.postal_code = updatedBuyerDetails.postal_code;
+    }
+  }
+  await Promise.all([
+    supabaseQuery(c.env, "orders_fulfillment", {
+      method: "PATCH",
+      filters: { return_order_id: docNumber },
+      body: mfPatch,
+    }).catch((err) => console.error("Return MF sync failed:", err)),
+    invalidateTableCache(c.env, "orders_fulfillment_hydrated"),
+  ]);
 
   return c.json({ return_order: updated });
 });

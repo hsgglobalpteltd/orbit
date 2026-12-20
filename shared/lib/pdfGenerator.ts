@@ -82,6 +82,28 @@ export function formatDateDMY(epochMs: number): string {
   return `${day}/${month}/${year}`;
 }
 
+export function formatUnifiedInvDisplay(
+  ref?: Record<string, unknown> | null,
+  fallback?: string
+): string {
+  const r = ref || {};
+  const invRaw = String(r.orbit_inv_number || r.inv_number || r.cn_number || fallback || "").trim();
+  const invClean = invRaw.replace(/\s*\(\s*-\s*\)\s*/g, "").replace(/\s*\(([^)]+)\)\s*/g, " $1").trim();
+  const mil = String(r.million_inv_number || r.million_cn_number || "").trim();
+  if (invClean) {
+    if (mil && !invClean.includes(mil)) return `${invClean} ${mil}`;
+    return invClean;
+  }
+  const displayRaw = String(r.inv_display || r.cn_display || "").trim();
+  if (displayRaw) {
+    return displayRaw
+      .replace(/\s*\(\s*-\s*\)\s*/g, "")
+      .replace(/\s*\(([^)]+)\)\s*/g, " $1")
+      .trim();
+  }
+  return mil || "-";
+}
+
 const DOC_TITLES: Record<B2BDocType, string> = {
   PO: "PURCHASE ORDER",
   DO: "DELIVERY ORDER",
@@ -343,12 +365,19 @@ function drawPdfHeader(
   let leftBottomY = sectionStartY + 18;
 
   if (docType === "INV") {
-    const legalBuyerName =
-      order.buyer_details?.buyer_name?.trim() || order.buyer_details?.chain_name || "-";
-    const billingAddress = order.buyer_details?.billing_address?.trim() || "-";
+    const legalBuyerName = order.buyer_details?.buyer_name?.trim() || "-";
+    const billingAddress = order.buyer_details?.billing_address?.trim() || "";
     const chainName =
       order.buyer_details?.chain_name?.trim() || order.buyer_details?.buyer_name || "-";
     const locationName = order.buyer_details?.location_name?.trim() || "";
+    const deliveryAddress = order.buyer_details?.delivery_address?.trim() || "";
+    const hasGdn = Boolean(order.ref_document?.gdn_number) || (order.order_items?.gdn_items?.length || 0) > 0;
+    const invDeliveredDate =
+      hasGdn && order.pod_details?.delivered_at
+        ? formatDateDMY(order.pod_details.delivered_at)
+        : order.ref_document?.do_date
+        ? formatDateDMY(order.ref_document.do_date)
+        : formatDateDMY(order.delivery_date);
 
     doc.setFont("courier", "bold");
     doc.setFontSize(8.5);
@@ -357,20 +386,28 @@ function drawPdfHeader(
     const buyerLines = doc.splitTextToSize(legalBuyerName.toUpperCase(), 92) as string[];
     doc.text(buyerLines, margin, sectionStartY + 4.5);
 
-    doc.setFont("courier", "normal");
-    doc.setFontSize(8);
     const billingY = sectionStartY + 4.5 + buyerLines.length * 4;
-    const billingLines = doc.splitTextToSize(billingAddress.toUpperCase(), 92) as string[];
-    doc.text(billingLines, margin, billingY);
-
-    const deliverHeaderY = billingY + billingLines.length * 4 + 3;
+    let deliverHeaderY = billingY + 3;
+    if (billingAddress) {
+      doc.setFont("courier", "normal");
+      doc.setFontSize(8);
+      const billingLines = doc.splitTextToSize(billingAddress.toUpperCase(), 92) as string[];
+      doc.text(billingLines, margin, billingY);
+      deliverHeaderY = billingY + billingLines.length * 4 + 3;
+    }
     doc.setFont("courier", "bold");
     doc.setFontSize(8.5);
     doc.text(isReturn ? "COLLECT LOCATION :" : "GOODS DELIVER TO :", margin, deliverHeaderY);
-    const deliverHeading = locationName ? `${chainName} (${locationName})` : chainName;
-    const deliverLines = doc.splitTextToSize(deliverHeading.toUpperCase(), 92) as string[];
+    const deliverTarget = locationName
+      ? `${chainName} - ${locationName}`
+      : deliveryAddress || chainName;
+    doc.setFont("courier", "normal");
+    doc.setFontSize(8);
+    const deliverLines = doc.splitTextToSize(deliverTarget.toUpperCase(), 92) as string[];
     doc.text(deliverLines, margin, deliverHeaderY + 4.5);
-    leftBottomY = deliverHeaderY + 4.5 + deliverLines.length * 4 + 4;
+    const onDateY = deliverHeaderY + 4.5 + deliverLines.length * 4;
+    doc.text(`on ${invDeliveredDate}.`, margin, onDateY);
+    leftBottomY = onDateY + 5;
   } else {
     const chainName =
       order.buyer_details?.chain_name?.trim() || order.buyer_details?.buyer_name || "-";
@@ -407,50 +444,50 @@ function drawPdfHeader(
     }
   }
 
-  // Right Metadata Block (No Status in any document)
-  const metaX = 118;
-  const valX = 154;
+  // Right Metadata Block (Aligned to right edge with ~34mm value space for "CENTS FOURTEEN ONLY")
+  const metaX = 132;
+  const valX = 162;
   const rows: Array<[string, string]> = [];
 
   if (isReturn) {
     if (docType === "INV") {
-      rows.push(["CN Number       :", order.ref_document?.inv_number || "-"]);
       rows.push([
-        "CN Date         :",
+        "CN Number      :",
+        formatUnifiedInvDisplay(order.ref_document as Record<string, unknown>),
+      ]);
+      rows.push([
+        "CN Date        :",
         order.final_invoice?.inv_date ? formatDateDMY(order.final_invoice.inv_date) : "-",
       ]);
-      rows.push(["RTV Reference   :", order.po_number]);
-      rows.push(["GRTN Reference  :", order.ref_document?.gdn_number || "-"]);
-      rows.push(["Collection Date :", formatDateDMY(order.delivery_date)]);
+      rows.push(["RTV Reference  :", order.po_number]);
+      rows.push(["GRTN Reference :", order.ref_document?.gdn_number || "-"]);
+      rows.push(["Collection Date:", formatDateDMY(order.delivery_date)]);
     } else if (docType === "GDN") {
-      rows.push(["GRTN Number     :", order.ref_document?.gdn_number || "-"]);
-      rows.push(["Collection Date :", formatDateDMY(order.delivery_date)]);
-      rows.push(["RTV Reference   :", order.po_number]);
+      rows.push(["GRTN Number    :", order.ref_document?.gdn_number || "-"]);
+      rows.push(["Collection Date:", formatDateDMY(order.delivery_date)]);
+      rows.push(["RTV Reference  :", order.po_number]);
     } else {
-      rows.push(["RTV Number      :", order.po_number]);
-      rows.push(["RTV Date        :", formatDateDMY(order.create_date)]);
-      rows.push(["Collection Date :", formatDateDMY(order.delivery_date)]);
+      rows.push(["RTV Number     :", order.po_number]);
+      rows.push(["RTV Date       :", formatDateDMY(order.create_date)]);
+      rows.push(["Collection Date:", formatDateDMY(order.delivery_date)]);
     }
   } else if (docType === "INV") {
-    const hasGdn = Boolean(order.ref_document?.gdn_number) || (order.order_items?.gdn_items?.length || 0) > 0;
-    const invDeliveredDate =
-      hasGdn && order.pod_details?.delivered_at
-        ? formatDateDMY(order.pod_details.delivered_at)
-        : order.ref_document?.do_date
-        ? formatDateDMY(order.ref_document.do_date)
-        : formatDateDMY(order.delivery_date);
-
     const termsDays = Number(
       (order.buyer_details as Record<string, unknown> | undefined)
         ?.payment_terms_days ?? 30
     );
 
-    rows.push(["Invoice Number :", order.ref_document?.inv_number || "-"]);
-    rows.push(["Invoice Date   :", order.final_invoice?.inv_date ? formatDateDMY(order.final_invoice.inv_date) : "-"]);
-    rows.push(["P/O Reference  :", order.po_number]);
-    rows.push(["D/O Reference  :", order.ref_document?.do_number || "-"]);
-    rows.push(["Delivered Date :", invDeliveredDate]);
-    rows.push(["Payment Terms  :", `${termsDays} Days`]);
+    rows.push([
+      "Invoice Number :",
+      formatUnifiedInvDisplay(order.ref_document as Record<string, unknown>),
+    ]);
+    rows.push([
+      "Invoice Date   :",
+      order.final_invoice?.inv_date ? formatDateDMY(order.final_invoice.inv_date) : "-",
+    ]);
+    rows.push(["Payment Terms  :", termsDays > 0 ? `${termsDays} Days` : "Cash Sales"]);
+    rows.push(["PO Reference   :", order.po_number]);
+    rows.push(["DO Reference   :", order.ref_document?.do_number || "-"]);
   } else if (docType === "GDN") {
     const gdnDeliveredDate = order.pod_details?.delivered_at
       ? formatDateDMY(order.pod_details.delivered_at)
@@ -458,17 +495,12 @@ function drawPdfHeader(
 
     rows.push(["GRN Number     :", order.ref_document?.gdn_number || "-"]);
     rows.push(["Delivered Date :", gdnDeliveredDate]);
-    rows.push(["P/O Reference  :", order.po_number]);
-    rows.push(["D/O Reference  :", order.ref_document?.do_number || "-"]);
+    rows.push(["PO Reference   :", order.po_number]);
+    rows.push(["DO Reference   :", order.ref_document?.do_number || "-"]);
   } else if (docType === "DO") {
-    const doCreateDate = order.ref_document?.do_date
-      ? formatDateDMY(order.ref_document.do_date)
-      : formatDateDMY(order.create_date);
-
-    rows.push(["D/O Number     :", order.ref_document?.do_number || "-"]);
-    rows.push(["D/O Create Date:", doCreateDate]);
-    rows.push(["P/O Reference  :", order.po_number]);
-    rows.push(["Deliver Goods  :", formatDateDMY(order.delivery_date)]);
+    rows.push(["DO Number      :", order.ref_document?.do_number || "-"]);
+    rows.push(["PO Reference   :", order.po_number]);
+    rows.push(["Delivery Date  :", formatDateDMY(order.delivery_date)]);
     const extraMeta = getFulfillmentMetaRow(
       order.fulfillment_type,
       order.ref_document?.appointment_at
@@ -477,9 +509,9 @@ function drawPdfHeader(
       rows.push([`${extraMeta[0].padEnd(15, " ")}:`, extraMeta[1]]);
     }
   } else {
-    rows.push(["PO Number :", order.po_number]);
-    rows.push(["PO Date   :", formatDateDMY(order.create_date)]);
-    rows.push(["Delivery  :", formatDateDMY(order.delivery_date)]);
+    rows.push(["PO Number      :", order.po_number]);
+    rows.push(["Create Date    :", formatDateDMY(order.create_date)]);
+    rows.push(["Delivery Date  :", formatDateDMY(order.delivery_date)]);
   }
 
   doc.setFontSize(8);
@@ -488,8 +520,9 @@ function drawPdfHeader(
     doc.setFont("courier", "bold");
     doc.text(label, metaX, rowY);
     doc.setFont("courier", "normal");
-    doc.text(value, valX, rowY);
-    rowY += 4.5;
+    const valLines = doc.splitTextToSize(String(value || "-"), 196 - valX) as string[];
+    doc.text(valLines, valX, rowY);
+    rowY += Math.max(1, valLines.length) * 4.5;
   }
 
   return Math.max(leftBottomY, rowY + 4);
@@ -746,28 +779,32 @@ async function renderB2BDocumentToPdf(
         item.product_name,
         `${item.qty} EA`,
         `$${Number(item.unit_price || 0).toFixed(2)}`,
-        `$${amount.toFixed(2)}${isZeroTax ? " *" : ""}`,
+        `${isZeroTax ? "* " : ""}$${amount.toFixed(2)}`,
       ];
     }
+    const formatItemRemark = (it: { remark?: string; remarks?: string[] }) =>
+      Array.isArray(it.remarks) && it.remarks.length > 0
+        ? it.remarks.map((r) => String(r || "").trim()).filter(Boolean).slice(0, 5).join("\n")
+        : String(it.remark || "");
+
     if (isDo) {
       const qty = Number(item.qty || 0);
-      const hasSku = Boolean(String(item.sku || "").trim());
-      const rawPack = Number(item.packing ?? (hasSku ? 1 : 0));
-      const hasValidPack = rawPack > 0;
+      const skuUpper = String(item.sku || "").trim().toUpperCase();
+      const rawPack = Number(item.packing || 0);
+      const hasValidPack = Boolean(skuUpper) && skuUpper !== "BCRS" && rawPack > 0;
       const uomUpper = (item.uom || "EA").trim().toUpperCase();
       const fmt = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(2));
       const qtyEa = uomUpper === "CTN" && hasValidPack ? qty * rawPack : qty;
-      const qtyCtnCell =
-        !hasSku && !hasValidPack
-          ? ""
-          : `${fmt(uomUpper === "CTN" ? qty : hasValidPack ? qty / rawPack : qty)} CTN`;
+      const qtyCtnCell = !hasValidPack
+        ? ""
+        : `${fmt(uomUpper === "CTN" ? qty : qty / rawPack)} CTN`;
       return [
         String(idx + 1),
         item.sku,
         item.product_name,
         `${fmt(qtyEa)} EA`,
         qtyCtnCell,
-        item.remark || "",
+        formatItemRemark(item as { remark?: string; remarks?: string[] }),
       ];
     }
     if (isGdn) {
@@ -789,7 +826,7 @@ async function renderB2BDocumentToPdf(
         item.product_name,
         `${poQty} EA`,
         `${gdQty} EA`,
-        item.remark || disc?.remark || "",
+        formatItemRemark(item as { remark?: string; remarks?: string[] }) || disc?.remark || "",
       ];
     }
     return [
@@ -798,7 +835,7 @@ async function renderB2BDocumentToPdf(
       item.product_name,
       item.uom || "CTN",
       String(item.qty),
-      item.remark || "",
+      formatItemRemark(item as { remark?: string; remarks?: string[] }),
     ];
   });
 
@@ -1307,6 +1344,29 @@ async function buildInvoiceQrDataUrl(order: OrderRecord): Promise<string> {
 /**
  * Generates a B2B document (PO, DO, GDN, INV) PDF and returns an Object Blob URL.
  */
+export async function generateOriginalPoPdfBlobUrl(
+  poSnapshotUrls: string[]
+): Promise<string | null> {
+  const loaded = (
+    await Promise.all(
+      poSnapshotUrls.map((url, idx) => fetchImageForPdf(url, `PO Page ${idx + 1}`))
+    )
+  ).filter((x): x is LoadedPdfImage => x !== null);
+  if (loaded.length === 0) return null;
+
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  loaded.forEach((img, idx) => {
+    if (idx > 0) doc.addPage();
+    const pageW = doc.internal.pageSize.getWidth();
+    const pageH = doc.internal.pageSize.getHeight();
+    const scale = Math.min((pageW - 10) / img.width, (pageH - 10) / img.height);
+    const w = img.width * scale;
+    const h = img.height * scale;
+    doc.addImage(img.dataUrl, img.format, (pageW - w) / 2, (pageH - h) / 2, w, h);
+  });
+  return doc.output("bloburl").toString();
+}
+
 export async function generateB2BPdfBlobUrl(
   order: OrderRecord,
   docType: B2BDocType
@@ -1380,6 +1440,7 @@ export async function generateReturnPdfBlobUrl(
       do_number: ro.ref_document?.grtn_number,
       gdn_number: ro.ref_document?.grtn_number,
       inv_number: ro.ref_document?.cn_number,
+      ...((ro.ref_document as Record<string, unknown>) || {}),
     },
     final_invoice: {
       inv_date: ro.final_cn?.cn_date,
@@ -1607,6 +1668,7 @@ export async function generateCustomPrintPackPdfBlobUrl(
   return URL.createObjectURL(blob);
 }
 
+
 function formatMarginText(
   sellPrice: number | null | undefined,
   costPrice: number | null | undefined
@@ -1785,6 +1847,7 @@ export async function generatePriceSheetPdfBlobUrl(params: {
   const blob = doc.output("blob");
   return URL.createObjectURL(blob);
 }
+
 
 /**
  * Generates a Buyer Address Directory PDF grouped by Location Type (DC / Outlet)
@@ -1976,6 +2039,7 @@ export async function generateBuyerAddressPdfBlobUrl(params: {
 }
 
 
+
 async function createProfilePdfBase(boxTitle: string): Promise<{
   doc: jsPDF;
   margin: number;
@@ -2162,6 +2226,7 @@ export async function generateBuyerProfilePdfBlobUrl(params: {
   return URL.createObjectURL(blob);
 }
 
+
 export async function generateSupplierProfilePdfBlobUrl(params: {
   supplier: SupplierRecord;
   brands: SupplierBrandRecord[];
@@ -2291,6 +2356,7 @@ export async function generateSupplierProfilePdfBlobUrl(params: {
   const blob = doc.output("blob");
   return URL.createObjectURL(blob);
 }
+
 
 
 async function fetchImageAsDataUrl(url: string): Promise<{ dataUrl: string; format: "PNG" | "JPEG" } | null> {
@@ -2757,6 +2823,7 @@ export async function generateCatalogProductPdfBlobUrl(params: {
   const blob = doc.output("blob");
   return URL.createObjectURL(blob);
 }
+
 
 
 function escapeHtml(val: unknown): string {
@@ -3293,6 +3360,7 @@ export async function generateNonSalesPdfBlobUrl(
   return URL.createObjectURL(blob);
 }
 
+
 // ============================================================================
 // CONSIGNMENT ORDER / RETURN / DELIVERY / SCAN SALES INVOICE PDFs
 // ============================================================================
@@ -3474,6 +3542,8 @@ export async function buildConsignmentOrderPdfBlobUrl(
   return URL.createObjectURL(blob);
 }
 
+
+
 /**
  * Consignment Invoice (INV) PDF based on Scan Sales (SS Total - Commission + SR9 9% = Total Invoice).
  */
@@ -3563,6 +3633,7 @@ export async function buildConsignmentInvoicePdfBlobUrl(
   const blob = doc.output("blob");
   return URL.createObjectURL(blob);
 }
+
 
 // ============================================================================
 // USER PROFILE PDF
@@ -3784,6 +3855,7 @@ export async function generateUserProfilePdfBlobUrl(acc: AuthAccountRecord): Pro
   const blob = doc.output("blob");
   return URL.createObjectURL(blob);
 }
+
 
 // ============================================================================
 // LETTERHEAD & DOCUMENT COMPOSER PDF
@@ -6018,4 +6090,920 @@ export function drawOrbitStandardFooters(
       doc.text(docNumber, barcodeX + barcodeW / 2, 288, { align: "center" });
     }
   }
+}
+
+export async function buildTiktokOutputPdfBlobUrl(
+  record: {
+    id: string;
+    output_month: string;
+    shop_name: string;
+    customer_count?: number;
+    customer_paid_amount?: number;
+    order_count: number;
+    total_qty_ea: number;
+    total_amount?: number;
+    do_number?: string;
+    million_ref?: string;
+    invoice_number?: string;
+    items?: Array<{
+      sku: string;
+      product_name: string;
+      qty_ea: number;
+      pack_size?: number | string;
+    }>;
+  },
+  packSizeBySku?: Record<string, number>
+): Promise<string> {
+  const [logoDataUrl, company] = await Promise.all([
+    getOfficialLogoDataUrl(),
+    getSharedCompanyDetails().catch(() => DEFAULT_COMPANY_DETAILS),
+  ]);
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const boxTitle = "TIKTOK OUTPUT";
+  drawStandardCompanyHeader(doc, logoDataUrl, company, boxTitle);
+
+  const margin = 14;
+  let y = 41;
+  doc.setFont("courier", "bold");
+  doc.setFontSize(9);
+  doc.setTextColor(20, 20, 20);
+  doc.text(`Shop: ${(record.shop_name || "-").toUpperCase()}`, margin, y);
+  doc.text(`Month: ${record.output_month || "-"}`, 196, y, { align: "right" });
+  y += 5;
+
+  doc.setFont("courier", "normal");
+  doc.setFontSize(8.5);
+  const doNo = (record.do_number || record.million_ref || "").trim();
+  doc.text(
+    `Customer: ${Number(record.customer_count || 0)} | Orders: ${Number(record.order_count || 0)} | Items: ${Number(record.total_qty_ea || 0)} | Sale Amount: $${Number(record.customer_paid_amount || 0).toFixed(2)}`,
+    margin,
+    y
+  );
+  y += 4.5;
+
+  if (doNo) {
+    doc.setFont("courier", "bold");
+    doc.text(`DO Ref (Million): ${doNo}`, margin, y);
+    doc.setFont("courier", "normal");
+    y += 4.5;
+  }
+
+  const rows = (Array.isArray(record.items) ? record.items : []).map((it) => {
+    const skuUpper = String(it.sku || "").trim().toUpperCase();
+    const qtyEa = Number(it.qty_ea || 0);
+    const pack = Number(it.pack_size || packSizeBySku?.[skuUpper] || 0);
+    const ctnText =
+      pack > 0
+        ? (() => {
+            const ctn = qtyEa / pack;
+            return Number.isInteger(ctn) ? `${ctn} CTN` : `${ctn.toFixed(2)} CTN`;
+          })()
+        : "-";
+    return [
+      skuUpper,
+      String(it.product_name || "").toUpperCase(),
+      `${qtyEa} EA`,
+      ctnText,
+    ];
+  });
+
+  autoTable(doc, {
+    startY: y + 2,
+    head: [["SKU", "Description", "Qty", "Carton"]],
+    body: rows,
+    margin: { top: 36, left: margin, right: margin, bottom: 26 },
+    theme: "grid",
+    styles: {
+      font: "courier",
+      fontSize: 8,
+      textColor: [20, 20, 20],
+      lineColor: [180, 180, 180],
+      lineWidth: 0.25,
+      cellPadding: 2,
+    },
+    headStyles: {
+      fillColor: [248, 250, 252],
+      textColor: [20, 20, 20],
+      fontStyle: "bold",
+      fontSize: 8,
+    },
+    columnStyles: {
+      0: { cellWidth: 32, fontSize: 8 },
+      1: { cellWidth: "auto", fontSize: 7 },
+      2: { cellWidth: 24, halign: "right", fontStyle: "bold", fontSize: 8 },
+      3: { cellWidth: 26, halign: "right", fontStyle: "bold", fontSize: 8 },
+    },
+  });
+
+  const totalPages = doc.getNumberOfPages();
+  const footerText =
+    "This is a computer-generated TikTok Output summary by HSG Global Pte Ltd and does not require a signature.";
+  const footerLines = doc.splitTextToSize(footerText, 120) as string[];
+  const barcodeVal = String(record.id || record.output_month || "TO").trim();
+  const barcodeW = 48;
+  const barcodeX = 210 - margin - barcodeW;
+
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    if (!doNo) {
+      doc.setFont("courier", "bold");
+      doc.setFontSize(68);
+      doc.setTextColor(232, 232, 232);
+      doc.text("DRAFT", 105, 165, { align: "center", angle: 45 });
+    }
+    if (p >= 2) {
+      drawStandardCompanyHeader(doc, logoDataUrl, company, boxTitle);
+    }
+    doc.setDrawColor(210, 210, 210);
+    doc.setLineWidth(0.3);
+    doc.line(margin, 276, 210 - margin, 276);
+    doc.setFont("courier", "normal");
+    doc.setFontSize(7.5);
+    doc.setTextColor(90, 90, 90);
+    doc.text(footerLines, margin, 281);
+    if (barcodeVal) {
+      drawCode39Barcode(doc, barcodeVal, barcodeX, 278.5, barcodeW, 8);
+    }
+  }
+  stampHeaderPageNumbers(doc, margin);
+
+  const blob = doc.output("blob");
+  return URL.createObjectURL(blob);
+}
+
+
+
+function formatMonthShortYear(ym: string): string {
+  const m = String(ym || "").trim().match(/^(\d{4})-(\d{2})$/);
+  if (!m) return ym || "-";
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, 1);
+  return d.toLocaleDateString("en-SG", { month: "short", year: "numeric" });
+}
+
+function formatLastDayOfMonthDMY(ym: string): string {
+  const m = String(ym || "").match(/^(\d{4})-(\d{2})$/);
+  if (!m) return "-";
+  const lastDay = new Date(Number(m[1]), Number(m[2]), 0);
+  const dd = String(lastDay.getDate()).padStart(2, "0");
+  const mm = String(lastDay.getMonth() + 1).padStart(2, "0");
+  const yyyy = lastDay.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+export async function buildTiktokOutputInvoicePdfBlobUrl(record: {
+  id: string;
+  output_month: string;
+  shop_name: string;
+  buyer_name?: string;
+  billing_address?: string;
+  term_pay?: string;
+  order_count: number;
+  total_qty_ea: number;
+  do_number?: string;
+  million_ref?: string;
+  invoice_number?: string;
+  invoice_amount?: number;
+  invoice_file_url?: string;
+  payment_proof_urls?: Array<{ name?: string; url: string }>;
+  items?: Array<{
+    sku: string;
+    product_name: string;
+    qty_ea: number;
+  }>;
+}): Promise<string> {
+  const [logoDataUrl, company] = await Promise.all([
+    getOfficialLogoDataUrl(),
+    getSharedCompanyDetails().catch(() => DEFAULT_COMPANY_DETAILS),
+  ]);
+
+  const rawProofs =
+    Array.isArray(record.payment_proof_urls) && record.payment_proof_urls.length > 0
+      ? record.payment_proof_urls
+      : record.invoice_file_url
+        ? [{ name: "Payment Receipt 1", url: record.invoice_file_url }]
+        : [];
+  const loadedImages = (
+    await Promise.all(
+      rawProofs.map((pf, idx) =>
+        fetchImageForPdf(pf.url, String(pf.name || `Receipt ${idx + 1}`).slice(0, 32))
+      )
+    )
+  ).filter((x): x is LoadedPdfImage => x !== null);
+
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const boxTitle = "TAX INVOICE";
+  drawStandardCompanyHeader(doc, logoDataUrl, company, boxTitle);
+
+  const margin = 14;
+  const monthLabel = formatMonthShortYear(record.output_month);
+  const doNo = (record.do_number || record.million_ref || "").trim();
+  const invNo = (record.invoice_number || "").trim();
+  const totalInclGst = Number(record.invoice_amount || 0);
+  const subtotalExclGst = Math.round((totalInclGst / 1.09) * 100) / 100;
+  const gstAmount = Math.round((totalInclGst - subtotalExclGst) * 100) / 100;
+
+  const billToName = (record.buyer_name || "-").toUpperCase();
+  const billingAddr = String(record.billing_address || "").trim();
+  const invDateStr = formatLastDayOfMonthDMY(record.output_month);
+  const termPayStr = String(record.term_pay || "").trim() || "-";
+
+  const sectionStartY = 41;
+  doc.setFont("courier", "bold");
+  doc.setFontSize(8.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text("BILLING TO :", margin, sectionStartY);
+  const buyerLines = doc.splitTextToSize(billToName, 92) as string[];
+  doc.text(buyerLines, margin, sectionStartY + 4.5);
+
+  let leftBottomY = sectionStartY + 4.5 + buyerLines.length * 4 + 2;
+  if (billingAddr) {
+    doc.setFont("courier", "normal");
+    doc.setFontSize(8);
+    const billingY = sectionStartY + 4.5 + buyerLines.length * 4;
+    const billingLines = doc.splitTextToSize(billingAddr.toUpperCase(), 92) as string[];
+    doc.text(billingLines, margin, billingY);
+    leftBottomY = billingY + billingLines.length * 4 + 4;
+  }
+
+  const metaX = 118;
+  const valX = 154;
+  const metaRows: Array<[string, string]> = [
+    ["Invoice Number :", invNo || "-"],
+    ["Invoice Date   :", invDateStr],
+    ["D/O Reference  :", doNo || "-"],
+    ["Payment Terms  :", termPayStr],
+  ];
+  let rowY = sectionStartY;
+  doc.setFontSize(8.5);
+  doc.setTextColor(0, 0, 0);
+  for (const [label, value] of metaRows) {
+    doc.setFont("courier", "bold");
+    doc.text(label, metaX, rowY);
+    doc.setFont("courier", "normal");
+    doc.text(value, valX, rowY);
+    rowY += 4.5;
+  }
+
+  const y = Math.max(leftBottomY, rowY + 4);
+
+  autoTable(doc, {
+    startY: y,
+    head: [["Description", "Total (Incl. GST)"]],
+    body: [[`Sales of Month ${monthLabel}`, `$${totalInclGst.toFixed(2)}`]],
+    margin: { top: 36, left: margin, right: margin, bottom: 26 },
+    theme: "grid",
+    styles: {
+      font: "courier",
+      fontSize: 8.5,
+      textColor: [20, 20, 20],
+      lineColor: [180, 180, 180],
+      lineWidth: 0.25,
+      cellPadding: 2.5,
+    },
+    headStyles: {
+      fillColor: [248, 250, 252],
+      textColor: [20, 20, 20],
+      fontStyle: "bold",
+      fontSize: 8.5,
+    },
+    columnStyles: {
+      0: { cellWidth: "auto", fontStyle: "bold" },
+      1: { cellWidth: 42, halign: "right", fontStyle: "bold" },
+    },
+  });
+
+  const afterSummaryY = (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY || y + 18;
+  let sumY = afterSummaryY + 5;
+  doc.setFont("courier", "normal");
+  doc.setFontSize(8.5);
+  doc.setTextColor(60, 60, 60);
+  doc.text(`Subtotal (Excl. 9% GST):`, 152, sumY, { align: "right" });
+  doc.text(`$${subtotalExclGst.toFixed(2)}`, 196, sumY, { align: "right" });
+  sumY += 4.5;
+  doc.text(`GST (9%):`, 152, sumY, { align: "right" });
+  doc.text(`$${gstAmount.toFixed(2)}`, 196, sumY, { align: "right" });
+  sumY += 4.5;
+  doc.setFont("courier", "bold");
+  doc.setTextColor(20, 20, 20);
+  doc.text(`Total (Incl. GST):`, 152, sumY, { align: "right" });
+  doc.text(`$${totalInclGst.toFixed(2)}`, 196, sumY, { align: "right" });
+
+  sumY += 8;
+  doc.setFont("courier", "bold");
+  doc.setFontSize(8.5);
+  doc.text(`ITEMS OUTPUT (TOTAL QTY: ${Number(record.total_qty_ea || 0)})`, margin, sumY);
+
+  const itemRows = (Array.isArray(record.items) ? record.items : []).map((it) => [
+    String(it.sku || "").toUpperCase(),
+    String(it.product_name || "").toUpperCase(),
+    String(Number(it.qty_ea || 0)),
+  ]);
+
+  autoTable(doc, {
+    startY: sumY + 2.5,
+    head: [["SKU", "Description", "Qty"]],
+    body: itemRows,
+    margin: { top: 36, left: margin, right: margin, bottom: 26 },
+    theme: "grid",
+    styles: {
+      font: "courier",
+      fontSize: 8,
+      textColor: [20, 20, 20],
+      lineColor: [180, 180, 180],
+      lineWidth: 0.25,
+      cellPadding: 2,
+    },
+    headStyles: {
+      fillColor: [248, 250, 252],
+      textColor: [20, 20, 20],
+      fontStyle: "bold",
+      fontSize: 8,
+    },
+    columnStyles: {
+      0: { cellWidth: 34, fontSize: 8 },
+      1: { cellWidth: "auto", fontSize: 7 },
+      2: { cellWidth: 24, halign: "right", fontStyle: "bold", fontSize: 8 },
+    },
+  });
+
+  if (loadedImages.length > 0) {
+    const cellW = 88;
+    const cellH = 88;
+    const gapX = 6;
+    const gapY = 6;
+    const gridTopY = 46;
+    const perPage = 4;
+
+    loadedImages.forEach((img, idx) => {
+      const slot = idx % perPage;
+      if (slot === 0) {
+        doc.addPage();
+        doc.setFont("courier", "bold");
+        doc.setFontSize(10.5);
+        doc.setTextColor(20, 20, 20);
+        doc.text("PAYMENT PROOF RECEIPTS", 105, 41, { align: "center" });
+      }
+      const col = slot % 2;
+      const row = Math.floor(slot / 2);
+      const cellX = margin + col * (cellW + gapX);
+      const cellY = gridTopY + row * (cellH + gapY);
+
+      doc.setDrawColor(215, 215, 215);
+      doc.setLineWidth(0.3);
+      doc.rect(cellX, cellY, cellW, cellH);
+
+      const maxImgW = cellW - 4;
+      const maxImgH = cellH - 10;
+      const scale = Math.min(maxImgW / img.width, maxImgH / img.height);
+      const drawW = img.width * scale;
+      const drawH = img.height * scale;
+      const drawX = cellX + (cellW - drawW) / 2;
+      const drawY = cellY + 2 + (maxImgH - drawH) / 2;
+
+      doc.addImage(img.dataUrl, img.format, drawX, drawY, drawW, drawH);
+
+      doc.setFont("courier", "bold");
+      doc.setFontSize(7.5);
+      doc.setTextColor(60, 60, 60);
+      doc.text(img.label, cellX + cellW / 2, cellY + cellH - 3, { align: "center" });
+    });
+  }
+
+  const totalPages = doc.getNumberOfPages();
+  const footerText =
+    "This is a computer-generated Tax Invoice by HSG Global Pte Ltd and does not require a signature.";
+  const footerLines = doc.splitTextToSize(footerText, 120) as string[];
+  const barcodeVal = String(invNo || record.id || "INV").trim();
+  const barcodeW = 48;
+  const barcodeX = 210 - margin - barcodeW;
+
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    if (p >= 2) {
+      drawStandardCompanyHeader(doc, logoDataUrl, company, boxTitle);
+    }
+    doc.setDrawColor(210, 210, 210);
+    doc.setLineWidth(0.3);
+    doc.line(margin, 276, 210 - margin, 276);
+    doc.setFont("courier", "normal");
+    doc.setFontSize(7.5);
+    doc.setTextColor(90, 90, 90);
+    doc.text(footerLines, margin, 281);
+    if (barcodeVal) {
+      drawCode39Barcode(doc, barcodeVal, barcodeX, 278.5, barcodeW, 8);
+    }
+  }
+  stampHeaderPageNumbers(doc, margin);
+
+  const blob = doc.output("blob");
+  return URL.createObjectURL(blob);
+}
+export async function buildArchiveAccountingPdfBlobUrl(record: {
+  kind: "invoice" | "cn";
+  ref_number: string;
+  doc_date: number;
+  bill_to: string;
+  billing_address?: string;
+  term_pay?: string;
+  total: number;
+  items?: Array<{
+    sku?: string;
+    product_name?: string;
+    qty?: number;
+    unit_price?: number;
+    tax_type?: string;
+  }>;
+}): Promise<string> {
+  const [logoDataUrl, company] = await Promise.all([
+    getOfficialLogoDataUrl(),
+    getSharedCompanyDetails().catch(() => DEFAULT_COMPANY_DETAILS),
+  ]);
+
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const isCn = record.kind === "cn";
+  const boxTitle = isCn ? "CREDIT NOTE" : "TAX INVOICE";
+  drawStandardCompanyHeader(doc, logoDataUrl, company, boxTitle);
+
+  const margin = 14;
+  const sectionStartY = 41;
+  const billToName = (record.bill_to || "-").toUpperCase();
+  const billingAddr = String(record.billing_address || "").trim();
+
+  doc.setFont("courier", "bold");
+  doc.setFontSize(8.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text("BILLING TO :", margin, sectionStartY);
+  const buyerLines = doc.splitTextToSize(billToName, 92) as string[];
+  doc.text(buyerLines, margin, sectionStartY + 4.5);
+
+  let leftBottomY = sectionStartY + 4.5 + buyerLines.length * 4 + 2;
+  if (billingAddr) {
+    doc.setFont("courier", "normal");
+    doc.setFontSize(8);
+    const billingY = sectionStartY + 4.5 + buyerLines.length * 4;
+    const billingLines = doc.splitTextToSize(billingAddr.toUpperCase(), 92) as string[];
+    doc.text(billingLines, margin, billingY);
+    leftBottomY = billingY + billingLines.length * 4 + 4;
+  }
+
+  const metaX = 118;
+  const valX = 154;
+  const dateStr = record.doc_date ? formatDateDMY(record.doc_date) : "-";
+  const metaRows: Array<[string, string]> = [
+    [isCn ? "CN Number      :" : "Invoice Number :", record.ref_number || "-"],
+    [isCn ? "CN Date        :" : "Invoice Date   :", dateStr],
+    ["Payment Terms  :", record.term_pay || "-"],
+  ];
+  let rowY = sectionStartY;
+  doc.setFontSize(8.5);
+  for (const [label, val] of metaRows) {
+    doc.setFont("courier", "bold");
+    doc.text(label, metaX, rowY);
+    doc.setFont("courier", "normal");
+    doc.text(val, valX, rowY);
+    rowY += 4.5;
+  }
+
+  const y = Math.max(leftBottomY, rowY + 4);
+  const items = Array.isArray(record.items) ? record.items : [];
+  const totalInclGst = Number(record.total || 0);
+  const subtotalExclGst = Math.round((totalInclGst / 1.09) * 100) / 100;
+  const gstAmount = Math.round((totalInclGst - subtotalExclGst) * 100) / 100;
+
+  if (items.length > 0) {
+    autoTable(doc, {
+      startY: y,
+      head: [["#", "SKU", "Description", "Qty", "Unit Price", "Amount"]],
+      body: items.map((it, idx) => {
+        const q = Number(it.qty || 0);
+        const up = Number(it.unit_price || 0);
+        return [
+          String(idx + 1),
+          String(it.sku || "-"),
+          String(it.product_name || "-"),
+          String(q),
+          `$${up.toFixed(2)}`,
+          `$${(q * up).toFixed(2)}`,
+        ];
+      }),
+      margin: { top: 36, left: margin, right: margin, bottom: 26 },
+      theme: "grid",
+      styles: {
+        font: "courier",
+        fontSize: 8,
+        textColor: [20, 20, 20],
+        lineColor: [180, 180, 180],
+        lineWidth: 0.25,
+        cellPadding: 2.2,
+      },
+      headStyles: {
+        fillColor: [28, 40, 24],
+        textColor: [255, 255, 255],
+        fontStyle: "bold",
+      },
+      columnStyles: {
+        0: { cellWidth: 10, halign: "center" },
+        1: { cellWidth: 28 },
+        3: { cellWidth: 18, halign: "right" },
+        4: { cellWidth: 24, halign: "right" },
+        5: { cellWidth: 26, halign: "right" },
+      },
+    });
+  } else {
+    autoTable(doc, {
+      startY: y,
+      head: [["Description", "Total (Incl. GST)"]],
+      body: [[`${isCn ? "Credit Note" : "Tax Invoice"} ${record.ref_number || ""}`, `$${totalInclGst.toFixed(2)}`]],
+      margin: { top: 36, left: margin, right: margin, bottom: 26 },
+      theme: "grid",
+      styles: {
+        font: "courier",
+        fontSize: 8.5,
+        textColor: [20, 20, 20],
+        lineColor: [180, 180, 180],
+        lineWidth: 0.25,
+        cellPadding: 2.5,
+      },
+      headStyles: {
+        fillColor: [28, 40, 24],
+        textColor: [255, 255, 255],
+        fontStyle: "bold",
+      },
+      columnStyles: {
+        1: { cellWidth: 42, halign: "right" },
+      },
+    });
+  }
+
+  const afterTableY =
+    ((doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? y + 20) + 6;
+  doc.setFont("courier", "normal");
+  doc.setFontSize(8.5);
+  doc.text(`Subtotal (Excl. 9% GST):`, 152, afterTableY, { align: "right" });
+  doc.text(`$${subtotalExclGst.toFixed(2)}`, 196, afterTableY, { align: "right" });
+  doc.text(`GST (9%):`, 152, afterTableY + 4.5, { align: "right" });
+  doc.text(`$${gstAmount.toFixed(2)}`, 196, afterTableY + 4.5, { align: "right" });
+  doc.setFont("courier", "bold");
+  doc.text(`Total (Incl. GST):`, 152, afterTableY + 9, { align: "right" });
+  doc.text(`$${totalInclGst.toFixed(2)}`, 196, afterTableY + 9, { align: "right" });
+
+  stampHeaderPageNumbers(doc, margin);
+  const blob = doc.output("blob");
+  return URL.createObjectURL(blob);
+}
+
+export async function generateB2COrPdfBlobUrl(order: OrderRecord): Promise<string> {
+  return generateB2CDoAndOrPdfBlobUrl(order, undefined, { orOnly: true });
+}
+
+export async function generateB2CDoAndOrPdfBlobUrl(
+  order: OrderRecord,
+  markLabel?: string,
+  options?: { orOnly?: boolean }
+): Promise<string> {
+  const [logoDataUrl, company] = await Promise.all([
+    getOfficialLogoDataUrl(),
+    getSharedCompanyDetails().catch(() => DEFAULT_COMPANY_DETAILS),
+  ]);
+
+  let doc: jsPDF;
+  if (options?.orOnly) {
+    doc = new jsPDF({ unit: "mm", format: "a4" });
+  } else {
+    const rendered = await renderB2BDocumentToPdf(
+      order,
+      "DO",
+      logoDataUrl,
+      null,
+      0,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      markLabel
+    );
+    doc = rendered.doc;
+    doc.addPage();
+  }
+  const orStartPage = doc.getNumberOfPages();
+  drawStandardCompanyHeader(doc, logoDataUrl, company, "OFFICIAL RECEIPT");
+
+  const margin = 14;
+  const ref = (order.ref_document || {}) as Record<string, unknown>;
+  const bd = (order.buyer_details || {}) as Record<string, unknown>;
+  const orNumber = String(ref.or_number || `OR-${order.doc_number}`).trim();
+
+  let y = 41;
+  doc.setFont("courier", "bold");
+  doc.setFontSize(8.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text("RECEIVED FROM :", margin, y);
+  doc.text(`Order Ref    : ${orNumber}`, 196, y, { align: "right" });
+  y += 4.5;
+
+  const custName = String(bd.buyer_name || "-").toUpperCase();
+  doc.text(custName, margin, y);
+  doc.setFont("courier", "normal");
+  doc.text(`Date         : ${formatDateDMY(order.create_date)}`, 196, y, { align: "right" });
+  y += 4.5;
+
+  const addr = [String(bd.delivery_address || ""), String(bd.postal_code ? `SINGAPORE ${bd.postal_code}` : "")]
+    .filter(Boolean)
+    .join(", ")
+    .toUpperCase();
+  if (addr) {
+    const addrLines = doc.splitTextToSize(addr, 100) as string[];
+    doc.text(addrLines, margin, y);
+    y += addrLines.length * 4;
+  }
+  y = Math.max(y + 4, 58);
+
+  const items = order.order_items?.do_items?.length
+    ? order.order_items.do_items
+    : order.order_items?.po_items || [];
+  autoTable(doc, {
+    startY: y,
+    head: [["#", "SKU", "Description", "Qty", "Unit Price", "Amount"]],
+    body: items.map((it, idx) => {
+      const q = Number(it.qty || 0);
+      const up = Number(it.unit_price || 0);
+      return [
+        String(idx + 1),
+        String(it.sku || "-"),
+        String(it.product_name || "-"),
+        String(q),
+        `$${up.toFixed(2)}`,
+        `$${(q * up).toFixed(2)}`,
+      ];
+    }),
+    margin: { top: 36, left: margin, right: margin, bottom: 26 },
+    theme: "grid",
+    styles: {
+      font: "courier",
+      fontSize: 8,
+      textColor: [20, 20, 20],
+      lineColor: [180, 180, 180],
+      lineWidth: 0.25,
+      cellPadding: 2.2,
+    },
+    headStyles: {
+      fillColor: [28, 40, 24],
+      textColor: [255, 255, 255],
+      fontStyle: "bold",
+    },
+    columnStyles: {
+      0: { cellWidth: 10, halign: "center" },
+      1: { cellWidth: 28 },
+      3: { cellWidth: 18, halign: "right" },
+      4: { cellWidth: 24, halign: "right" },
+      5: { cellWidth: 26, halign: "right" },
+    },
+  });
+
+  const sub = items.reduce((s, it) => s + Number(it.qty || 0) * Number(it.unit_price || 0), 0);
+  const totalInclGst = Number((order.final_invoice as Record<string, unknown> | undefined)?.grand_total ?? Math.round(sub * 1.09 * 100) / 100);
+  const gst = Math.round((totalInclGst - totalInclGst / 1.09) * 100) / 100;
+  const excl = Math.round((totalInclGst - gst) * 100) / 100;
+
+  let afterY =
+    ((doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? y + 20) + 6;
+  doc.setFont("courier", "normal");
+  doc.setFontSize(8.5);
+  doc.text("Subtotal (Excl. 9% GST):", 152, afterY, { align: "right" });
+  doc.text(`$${excl.toFixed(2)}`, 196, afterY, { align: "right" });
+  doc.text("GST (9%):", 152, afterY + 4.5, { align: "right" });
+  doc.text(`$${gst.toFixed(2)}`, 196, afterY + 4.5, { align: "right" });
+  doc.setFont("courier", "bold");
+  doc.text("Total Paid (Incl. GST):", 152, afterY + 9, { align: "right" });
+  doc.text(`$${totalInclGst.toFixed(2)}`, 196, afterY + 9, { align: "right" });
+
+  const txs = Array.isArray(ref.payment_transactions)
+    ? (ref.payment_transactions as Array<{ reference?: string; amount?: number; paid_at?: number }>)
+    : [];
+  if (txs.length > 0) {
+    afterY += 16;
+    doc.setFont("courier", "bold");
+    doc.setFontSize(8.5);
+    doc.text("PAYMENT TRANSACTIONS", margin, afterY);
+    autoTable(doc, {
+      startY: afterY + 2,
+      head: [["Reference", "Date", "Amount"]],
+      body: txs.map((tx) => [
+        String(tx.reference || "-"),
+        tx.paid_at ? formatDateDMY(tx.paid_at) : "-",
+        `$${Number(tx.amount || 0).toFixed(2)}`,
+      ]),
+      margin: { top: 36, left: margin, right: margin, bottom: 24 },
+      theme: "grid",
+      styles: { font: "courier", fontSize: 8, cellPadding: 2 },
+      headStyles: { fillColor: [245, 245, 245], textColor: [20, 20, 20], fontStyle: "bold" },
+    });
+  }
+
+  const orEndPage = doc.getNumberOfPages();
+  const orFooterLines = doc.splitTextToSize(
+    "This is a computer-generated Official Receipt by HSG Global Pte Ltd and does not require a signature.",
+    120
+  ) as string[];
+  for (let p = orStartPage; p <= orEndPage; p++) {
+    doc.setPage(p);
+    doc.setDrawColor(210, 210, 210);
+    doc.setLineWidth(0.3);
+    doc.line(margin, 276, 210 - margin, 276);
+    doc.setFont("courier", "normal");
+    doc.setFontSize(7.5);
+    doc.setTextColor(90, 90, 90);
+    doc.text(orFooterLines, margin, 281);
+    drawCode39Barcode(doc, orNumber, 210 - margin - 54, 278.5, 54, 8);
+  }
+
+  stampHeaderPageNumbers(doc, margin);
+  const blob = doc.output("blob");
+  return URL.createObjectURL(blob);
+}
+
+export async function buildB2COutputInvoicePdfBlobUrl(record: {
+  id: string;
+  output_month: string;
+  buyer_name?: string;
+  billing_address?: string;
+  term_pay?: string;
+  total_qty_ea: number;
+  invoice_number?: string;
+  invoice_amount?: number;
+  total_amount?: number;
+  items?: Array<{ sku: string; product_name: string; qty_ea: number }>;
+  payment_transactions?: Array<{
+    doc_number?: string;
+    or_number?: string;
+    customer_name?: string;
+    reference?: string;
+    amount?: number;
+    paid_at?: number;
+    proof_url?: string;
+  }>;
+}): Promise<string> {
+  const [logoDataUrl, company] = await Promise.all([
+    getOfficialLogoDataUrl(),
+    getSharedCompanyDetails().catch(() => DEFAULT_COMPANY_DETAILS),
+  ]);
+
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const boxTitle = "TAX INVOICE";
+  drawStandardCompanyHeader(doc, logoDataUrl, company, boxTitle);
+
+  const margin = 14;
+  const monthLabel = formatMonthShortYear(record.output_month);
+  const invNo = String(record.invoice_number || "").trim();
+  const totalInclGst = Number(record.invoice_amount || record.total_amount || 0);
+  const subtotalExclGst = Math.round((totalInclGst / 1.09) * 100) / 100;
+  const gstAmount = Math.round((totalInclGst - subtotalExclGst) * 100) / 100;
+
+  const billToName = (record.buyer_name || "RETAIL CONSUMER").toUpperCase();
+  const billingAddr = String(record.billing_address || "").trim();
+  const invDateStr = formatLastDayOfMonthDMY(record.output_month);
+  const termPayStr = String(record.term_pay || "").trim() || "Cash";
+
+  const sectionStartY = 41;
+  doc.setFont("courier", "bold");
+  doc.setFontSize(8.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text("BILLING TO :", margin, sectionStartY);
+  const buyerLines = doc.splitTextToSize(billToName, 92) as string[];
+  doc.text(buyerLines, margin, sectionStartY + 4.5);
+
+  let leftBottomY = sectionStartY + 4.5 + buyerLines.length * 4 + 2;
+  if (billingAddr) {
+    doc.setFont("courier", "normal");
+    doc.setFontSize(8);
+    const billingY = sectionStartY + 4.5 + buyerLines.length * 4;
+    const billingLines = doc.splitTextToSize(billingAddr.toUpperCase(), 92) as string[];
+    doc.text(billingLines, margin, billingY);
+    leftBottomY = billingY + billingLines.length * 4 + 4;
+  }
+
+  const metaX = 118;
+  const valX = 154;
+  const metaRows: Array<[string, string]> = [
+    ["Invoice Number :", invNo || "-"],
+    ["Invoice Date   :", invDateStr],
+    ["Payment Terms  :", termPayStr],
+  ];
+  let rowY = sectionStartY;
+  doc.setFontSize(8.5);
+  for (const [label, value] of metaRows) {
+    doc.setFont("courier", "bold");
+    doc.text(label, metaX, rowY);
+    doc.setFont("courier", "normal");
+    doc.text(value, valX, rowY);
+    rowY += 4.5;
+  }
+
+  const y = Math.max(leftBottomY, rowY + 4);
+  autoTable(doc, {
+    startY: y,
+    head: [["Description", "Total (Incl. GST)"]],
+    body: [[`B2C Retail Sales of Month ${monthLabel}`, `$${totalInclGst.toFixed(2)}`]],
+    margin: { top: 36, left: margin, right: margin, bottom: 26 },
+    theme: "grid",
+    styles: { font: "courier", fontSize: 8.5, cellPadding: 2.5 },
+    headStyles: { fillColor: [28, 40, 24], textColor: [255, 255, 255], fontStyle: "bold" },
+    columnStyles: { 1: { cellWidth: 42, halign: "right" } },
+  });
+
+  let sumY =
+    ((doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ?? y + 16) + 6;
+  doc.setFont("courier", "normal");
+  doc.setFontSize(8.5);
+  doc.text(`Subtotal (Excl. 9% GST):`, 152, sumY, { align: "right" });
+  doc.text(`$${subtotalExclGst.toFixed(2)}`, 196, sumY, { align: "right" });
+  sumY += 4.5;
+  doc.text(`GST (9%):`, 152, sumY, { align: "right" });
+  doc.text(`$${gstAmount.toFixed(2)}`, 196, sumY, { align: "right" });
+  sumY += 4.5;
+  doc.setFont("courier", "bold");
+  doc.text(`Total (Incl. GST):`, 152, sumY, { align: "right" });
+  doc.text(`$${totalInclGst.toFixed(2)}`, 196, sumY, { align: "right" });
+
+  sumY += 8;
+  doc.text(`ITEMS OUTPUT (TOTAL QTY: ${Number(record.total_qty_ea || 0)})`, margin, sumY);
+  const items = Array.isArray(record.items) ? record.items : [];
+  if (items.length > 0) {
+    autoTable(doc, {
+      startY: sumY + 2,
+      head: [["SKU", "Description", "Qty"]],
+      body: items.map((it) => [it.sku, it.product_name, String(it.qty_ea)]),
+      margin: { top: 36, left: margin, right: margin, bottom: 26 },
+      theme: "grid",
+      styles: { font: "courier", fontSize: 8, cellPadding: 2 },
+      headStyles: { fillColor: [245, 245, 245], textColor: [20, 20, 20], fontStyle: "bold" },
+      columnStyles: { 0: { cellWidth: 34 }, 2: { cellWidth: 22, halign: "right" } },
+    });
+  }
+
+  const txs = Array.isArray(record.payment_transactions) ? record.payment_transactions : [];
+  if (txs.length > 0) {
+    doc.addPage();
+    drawStandardCompanyHeader(doc, logoDataUrl, company, "PAYMENT DETAILS");
+    doc.setFont("courier", "bold");
+    doc.setFontSize(9);
+    doc.text(`CUSTOMER PAYMENT TRANSACTIONS — ${monthLabel}`, margin, 41);
+    autoTable(doc, {
+      startY: 45,
+      head: [["OR Number", "Customer", "Reference", "Date", "Amount"]],
+      body: txs.map((tx) => [
+        String(tx.or_number || tx.doc_number || "-"),
+        String(tx.customer_name || "-"),
+        String(tx.reference || "-"),
+        tx.paid_at ? formatDateDMY(tx.paid_at) : "-",
+        `$${Number(tx.amount || 0).toFixed(2)}`,
+      ]),
+      margin: { top: 36, left: margin, right: margin, bottom: 26 },
+      theme: "grid",
+      styles: { font: "courier", fontSize: 8, cellPadding: 2 },
+      headStyles: { fillColor: [28, 40, 24], textColor: [255, 255, 255], fontStyle: "bold" },
+    });
+
+    const proofUrls = txs
+      .map((tx, idx) => ({
+        url: String(tx.proof_url || "").trim(),
+        label: `${tx.or_number || "OR"} · $${Number(tx.amount || 0).toFixed(2)} (#${idx + 1})`,
+      }))
+      .filter((x) => Boolean(x.url));
+    if (proofUrls.length > 0) {
+      const loadedImages = (
+        await Promise.all(proofUrls.map((p) => fetchImageForPdf(p.url, p.label)))
+      ).filter((x): x is LoadedPdfImage => x !== null);
+      if (loadedImages.length > 0) {
+        const cellW = 86;
+        const cellH = 98;
+        const gapX = 10;
+        const gapY = 8;
+        for (let i = 0; i < loadedImages.length; i += 4) {
+          doc.addPage();
+          drawStandardCompanyHeader(doc, logoDataUrl, company, "PAYMENT PROOFS");
+          const chunk = loadedImages.slice(i, i + 4);
+          chunk.forEach((img, slotIdx) => {
+            const col = slotIdx % 2;
+            const row = Math.floor(slotIdx / 2);
+            const x = margin + col * (cellW + gapX);
+            const cy = 40 + row * (cellH + gapY);
+            doc.setFont("courier", "bold");
+            doc.setFontSize(7.5);
+            doc.text(img.label, x, cy);
+            const boxY = cy + 2;
+            const maxH = cellH - 8;
+            const scale = Math.min(cellW / img.width, maxH / img.height);
+            const drawW = img.width * scale;
+            const drawH = img.height * scale;
+            doc.addImage(img.dataUrl, img.format, x + (cellW - drawW) / 2, boxY, drawW, drawH);
+          });
+        }
+      }
+    }
+  }
+
+  stampHeaderPageNumbers(doc, margin);
+  const blob = doc.output("blob");
+  return URL.createObjectURL(blob);
 }

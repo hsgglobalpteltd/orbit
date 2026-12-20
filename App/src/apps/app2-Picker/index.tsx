@@ -353,7 +353,7 @@ export const App2Picker: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     const currentPhotos = pickProofByDoc[order.doc_number] || [];
     setSubmitting(true);
     try {
-      await updatePickerOrderStatus(
+      const result = await updatePickerOrderStatus(
         order.doc_number,
         nextStatus,
         actorName,
@@ -361,17 +361,19 @@ export const App2Picker: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         takeOver
       );
       notifications.show({
-        color: nextStatus === 'Ready to Pick' ? 'gray' : 'green',
-        title:
-          nextStatus === 'Picking'
+        color: result.queued ? 'orange' : nextStatus === 'Ready to Pick' ? 'gray' : 'green',
+        title: result.queued
+          ? 'Queued for Sync'
+          : nextStatus === 'Picking'
             ? takeOver
               ? 'Picking Taken Over'
               : 'Picking Started'
             : nextStatus === 'Ready to Pick'
               ? 'Picking Cancelled'
               : 'Goods Ready',
-        message:
-          nextStatus === 'Picking'
+        message: result.queued
+          ? `${order.do_number} saved offline — will sync automatically when signal returns.`
+          : nextStatus === 'Picking'
             ? takeOver
               ? `Took over picking ${order.do_number}`
               : `Started picking ${order.do_number}`

@@ -136,7 +136,7 @@ export function CreateMovementModal({
   const submitMut = useMutation({
     mutationFn: async () => {
       const valid = moveItems.filter((it) => it.sku && it.qty_ea > 0);
-      if (valid.length === 0) throw new Error("Add at least one item with Qty (EA) > 0.");
+      if (valid.length === 0) throw new Error("Add at least one item with Qty > 0.");
       if (movePhotos.length < 1 || movePhotos.length > 8) {
         throw new Error("Attach between 1 and 8 photos.");
       }
@@ -242,7 +242,7 @@ export function CreateMovementModal({
         data={[
           { value: "IN_SO", label: "Stock In — From Supplier Order (Creates GRN)" },
           { value: "IN_GRTN", label: "Stock In — From GRTN (Quarantine → Available)" },
-          { value: "TRANSFER", label: "Transfer Stock Between Warehouses (EA)" },
+          { value: "TRANSFER", label: "Transfer Stock Between Warehouses" },
           { value: "OUT_WAREHOUSE", label: "Stock Out (Dispose) — From Warehouse" },
           { value: "OUT_QUARANTINE", label: "Stock Out (Dispose) — From GRTN Quarantine" },
           ...(canAdjust
@@ -439,9 +439,9 @@ export function CreateMovementModal({
     <OrderFormModal
       opened={opened}
       onClose={onClose}
-      title={moveMode === "TRANSFER" ? "Transfer Stock Between Warehouses (EA)" : "Create Stock In / Out"}
+      title={moveMode === "TRANSFER" ? "Transfer Stock Between Warehouses" : "Create Stock In / Out"}
       leftTitle="Movement Details & Photos"
-      rightTitle="Product Picker & Quantities (EA)"
+      rightTitle="Product Picker & Quantities"
       leftContent={leftContent}
       rightContent={rightContent}
       submitLabel="Submit Movement"

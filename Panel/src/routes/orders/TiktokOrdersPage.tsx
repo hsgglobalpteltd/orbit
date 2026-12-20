@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ActionIcon, Alert, Checkbox, Progress } from "@mantine/core";
+import { TablePaginationFooter } from "../../../../shared/components/DataTable";
+import { ExpandableSearchInput } from "../../../../shared/components/ExpandableSearchInput";
 import {
   Box,
   Button,
@@ -11,7 +13,6 @@ import {
   Menu,
   Modal,
   NumberInput,
-  Pagination,
   Paper,
   ScrollArea,
   Select,
@@ -278,7 +279,7 @@ export function TiktokOrdersPage() {
     setSyncMessage("Starting live TikTok sync...");
     setSyncStats(null);
 
-    const url = `https://orbit.hsgglobalpteltd.workers.dev/api/tiktok/sync-stream?shop_id=${encodeURIComponent(selectedShop)}&days=15`;
+    const url = `https://orbit.hsgglobalpteltd.workers.dev/api/orders/retail-tiktok/sync-stream?shop_id=${encodeURIComponent(selectedShop)}&days=15`;
     const es = new EventSource(url);
 
     es.onmessage = (evt) => {
@@ -305,6 +306,7 @@ export function TiktokOrdersPage() {
           setSyncing(false);
           queryClient.invalidateQueries({ queryKey: ["tiktok", "orders"] });
           queryClient.invalidateQueries({ queryKey: ["tiktok", "sku-mappings"] });
+          queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
           notifications.show({
             color: "teal",
             title: "Live Sync Complete",
@@ -480,6 +482,7 @@ export function TiktokOrdersPage() {
       });
       setProblemOrder(null);
       queryClient.invalidateQueries({ queryKey: ["tiktok", "orders"] });
+      queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
     },
     onError: (err: Error) => {
       notifications.show({
@@ -512,6 +515,7 @@ export function TiktokOrdersPage() {
       setDoOrder(null);
       queryClient.invalidateQueries({ queryKey: ["tiktok", "orders"] });
       queryClient.invalidateQueries({ queryKey: ["orders-non-sales"] });
+      queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
     },
     onError: (err: Error) => {
       notifications.show({
@@ -547,6 +551,16 @@ export function TiktokOrdersPage() {
         </Box>
 
         <Group gap="sm" wrap="nowrap">
+          {parentTab === "orders" && (
+            <Button
+              size="xs"
+              leftSection={<IconRefresh size={14} />}
+              loading={syncing}
+              onClick={handleStartLiveSync}
+            >
+              Re-Sync
+            </Button>
+          )}
           <Tabs
             value={parentTab}
             onChange={(v) => setParentTab((v as "orders" | "output") || "orders")}
@@ -556,14 +570,6 @@ export function TiktokOrdersPage() {
               <Tabs.Tab value="output">TikTok Output</Tabs.Tab>
             </Tabs.List>
           </Tabs>
-          <Button
-            size="xs"
-            leftSection={<IconRefresh size={14} />}
-            loading={syncing}
-            onClick={handleStartLiveSync}
-          >
-            Re-Sync
-          </Button>
         </Group>
       </Group>
 
@@ -608,7 +614,7 @@ export function TiktokOrdersPage() {
 
       {/* Body (matches B2B Orders) */}
       <Stack flex={1} mih={0} p="md" gap="md">
-        <Group justify="space-between" align="center" wrap="wrap">
+        <Group justify="space-between" align="center" wrap="nowrap">
           <Tabs
             value={activeTab}
             onChange={(val) => {
@@ -637,7 +643,7 @@ export function TiktokOrdersPage() {
                 setPage(1);
               }}
               w={210}
-              size="xs"
+              size="sm"
             />
             {isDateRangeTab && (
               <Group gap="xs" wrap="nowrap">
@@ -664,9 +670,17 @@ export function TiktokOrdersPage() {
                 />
               </Group>
             )}
-            <TextInput
-              placeholder="Search"
-              leftSection={<IconSearch size={16} stroke={1.6} />}
+            {isDateRangeTab && (
+              <Button
+                size="xs"
+                h={36}
+                leftSection={<IconSearch size={14} />}
+                onClick={handleApplyFilterSearch}
+              >
+                Search
+              </Button>
+            )}
+            <ExpandableSearchInput
               value={searchInput}
               onChange={(e) => {
                 const val = e.currentTarget.value;
@@ -679,18 +693,7 @@ export function TiktokOrdersPage() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") handleApplyFilterSearch();
               }}
-              w={220}
             />
-            {isDateRangeTab && (
-              <Button
-                size="xs"
-                h={36}
-                leftSection={<IconSearch size={14} />}
-                onClick={handleApplyFilterSearch}
-              >
-                Search
-              </Button>
-            )}
           </Group>
         </Group>
 
@@ -725,7 +728,7 @@ export function TiktokOrdersPage() {
                 No TikTok orders found in this view.
               </Text>
             ) : (
-              <Table striped highlightOnHover stickyHeader verticalSpacing="xs" horizontalSpacing="sm">
+              <Table striped highlightOnHover stickyHeader verticalSpacing="xs">
                 <Table.Thead bg="var(--mantine-color-body)">
                   <Table.Tr>
                     <Table.Th>Order / Date</Table.Th>
@@ -843,14 +846,12 @@ export function TiktokOrdersPage() {
                               onClick={() => setDetailOrder(order)}
                             >
                               <Menu.Item
-                                leftSection={<IconFileTypePdf size={14} />}
                                 onClick={() => void handleOpenAwb(order)}
                               >
                                 Open AWB
                               </Menu.Item>
                               {activeTab === "all" && (
                                 <Menu.Item
-                                  leftSection={<IconEdit size={14} />}
                                   style={!canEdit ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
                                   onClick={() => openEditSkuModal(order)}
                                 >
@@ -858,7 +859,6 @@ export function TiktokOrdersPage() {
                                 </Menu.Item>
                               )}
                               <Menu.Item
-                                leftSection={<IconHistory size={14} />}
                                 onClick={() => setLogsOrder(order)}
                               >
                                 Logs
@@ -867,7 +867,6 @@ export function TiktokOrdersPage() {
                                 <>
                                   <Menu.Item
                                     color="orange"
-                                    leftSection={<IconAlertTriangle size={14} />}
                                     onClick={() => openReportProblemModal(order)}
                                   >
                                     Report Problem
@@ -875,7 +874,6 @@ export function TiktokOrdersPage() {
                                   {hasReportedProblem && !hasDo && (
                                     <Menu.Item
                                       color="teal"
-                                      leftSection={<IconTruckDelivery size={14} />}
                                       onClick={() => openGenerateDoModal(order)}
                                     >
                                       Generate Delivery Order
@@ -894,46 +892,19 @@ export function TiktokOrdersPage() {
             )}
           </ScrollArea>
 
-          <Box
-            px="md"
-            py="xs"
-            style={{
-              display: "grid",
-              gridTemplateColumns: "1fr auto 1fr",
-              alignItems: "center",
-              gap: 12,
-              borderTop: "1px solid var(--mantine-color-default-border)",
+          <TablePaginationFooter
+            page={page}
+            totalPages={totalPages}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={(val) => {
+              setPageSize(val);
+              setPage(1);
             }}
-          >
-            <Group gap="xs" align="center">
-              <Text size="xs" c="dimmed">
-                Page {page} of {totalPages}
-              </Text>
-              <Select
-                aria-label="Rows per page"
-                data={[
-                  { value: "50", label: "50 / page" },
-                  { value: "100", label: "100 / page" },
-                  { value: "300", label: "300 / page" },
-                ]}
-                value={pageSize}
-                onChange={(val) => {
-                  setPageSize(val || "50");
-                  setPage(1);
-                }}
-                w={120}
-                size="xs"
-              />
-            </Group>
-            <Text size="xs" c="dimmed" ta="center">
-              {total} Orders
-            </Text>
-            <Group justify="flex-end">
-              {totalPages > 1 && (
-                <Pagination value={page} onChange={setPage} total={totalPages} size="xs" />
-              )}
-            </Group>
-          </Box>
+            totalCount={total}
+            countLabel="Orders"
+            pageSizeOptions={["50", "100", "300"]}
+          />
         </Box>
       </Stack>
 

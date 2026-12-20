@@ -54,14 +54,12 @@ const DELIVER_METHODS: DeliverMethodType[] = [
   "Outsource Delivery",
 ];
 
+const RETURN_ALPHA = "ABCDEFGHIJKLMNOPQSTUVWXYZ";
+
 export function indexToReturnMark(index: number): string {
-  let n = index;
-  let result = "";
-  while (n >= 0) {
-    result = String.fromCharCode(65 + (n % 26)) + result;
-    n = Math.floor(n / 26) - 1;
-  }
-  return `R${result}`;
+  const safe = Math.max(0, index);
+  const repeat = Math.floor(safe / RETURN_ALPHA.length) + 1;
+  return `R${RETURN_ALPHA[safe % RETURN_ALPHA.length].repeat(repeat)}`;
 }
 
 function returnMarkToIndex(mark: string): number {
@@ -457,9 +455,10 @@ export function CollectFulfillmentPanel() {
                 <Table.Tbody>
                   {orders.map((order, idx) => {
                     const mark =
-                      markTargetIndex !== null && markTargetIndex >= 0
+                      (order as { mark_group?: string }).mark_group?.trim() ||
+                      (markTargetIndex !== null && markTargetIndex >= 0
                         ? indexToReturnMark(markTargetIndex)
-                        : indexToReturnMark((page - 1) * pageSize + idx);
+                        : indexToReturnMark((page - 1) * pageSize + idx));
                     const stage = (order.fulfillment_status || "Ready to Collect") as CollectStage;
                     const orderType = (order.fulfillment_type || "Normal") as CollectOrderType;
                     const collectFromOneLine =

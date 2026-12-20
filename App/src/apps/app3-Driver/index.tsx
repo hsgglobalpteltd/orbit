@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatDMY, formatHM } from '../../core/utils/date';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -17,6 +17,7 @@ import {
   Stack,
   Switch,
   Text,
+  Textarea,
   TextInput,
   UnstyledButton,
 } from '@mantine/core';
@@ -26,6 +27,8 @@ import {
   IconBrandWhatsapp,
   IconCamera,
   IconChecklist,
+  IconChevronDown,
+  IconChevronUp,
   IconCurrentLocation,
   IconHistory,
   IconHome,
@@ -54,6 +57,7 @@ import {
   fetchDriverReturns,
   releaseDriverReturn,
   setDriverJobActive,
+  setDriverOrderPhase,
   startDriverOrder,
   takeDriverReturn,
   unloadDriverOrder,
@@ -157,14 +161,29 @@ function sortRouteNearestNeighbor(
   return sorted;
 }
 
-function openGoogleMaps(ord: DriverOrder, postalCache?: Record<string, { lat: number; lng: number }>) {
-  const cached = postalCache?.[(ord.postal_code || '').trim()];
-  const lat = ord.lat ?? cached?.lat;
-  const lng = ord.lng ?? cached?.lng;
-  const query =
-    lat && lng
-      ? `${lat},${lng}`
-      : encodeURIComponent(`${ord.delivery_address} ${ord.postal_code} Singapore`.trim());
+function formatDriverCopyAddress(ord: DriverOrder): string {
+  const parts: string[] = [];
+  const addr = (ord.delivery_address || '').trim();
+  if (addr) parts.push(addr);
+  const postal = (ord.postal_code || '').trim();
+  if (postal && !addr.includes(postal)) parts.push(postal);
+  return parts.join(' ').trim();
+}
+
+function openGoogleMaps(ord: DriverOrder, _postalCache?: Record<string, { lat: number; lng: number }>) {
+  const parts: string[] = [];
+  const place = (ord.chain_name || ord.location_name || '').trim();
+  if (place) parts.push(place);
+  const loc = (ord.location_name || '').trim();
+  if (loc && loc.toLowerCase() !== place.toLowerCase()) {
+    parts.push(loc);
+  }
+  const addr = (ord.delivery_address || '').trim();
+  if (addr) parts.push(addr);
+  const postal = (ord.postal_code || '').trim();
+  if (postal && !addr.includes(postal)) parts.push(postal);
+  if (!addr.toLowerCase().includes('singapore')) parts.push('Singapore');
+  const query = encodeURIComponent(parts.join(' ').trim());
   window.open(`https://www.google.com/maps/search/?api=1&query=${query}`, '_blank', 'noopener');
 }
 
@@ -201,12 +220,14 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [confirmSlide, setConfirmSlide] = useState<
     | { kind: 'load'; order: DriverOrder }
     | { kind: 'unload'; order: DriverOrder }
+    | { kind: 'inspect'; order: DriverOrder }
     | { kind: 'take-rtv'; returnOrder: DriverReturnOrder }
     | { kind: 'return-rtv'; returnOrder: DriverReturnOrder }
     | null
   >(null);
   const [mapSearch, setMapSearch] = useState('');
   const [isMapFullscreen, setIsMapFullscreen] = useState(false);
+  const [isMapCollapsed, setIsMapCollapsed] = useState(false);
   const [jobOn, setJobOn] = useState<boolean>(false);
   const [startConfirmOpen, setStartConfirmOpen] = useState(false);
   const [timelineStart, setTimelineStart] = useState<'warehouse' | 'mylocation'>('warehouse');
@@ -234,6 +255,20 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     preparingFiles: boolean;
   } | null>(null);
   const [waSharing, setWaSharing] = useState(false);
+  const [cancelReasonModal, setCancelReasonModal] = useState<DriverOrder | null>(null);
+  const [cancelReasonText, setCancelReasonText] = useState('');
+  const [sortPinnedDoc, setSortPinnedDoc] = useState<string | null>(null);
+  const phaseReorderTimerRef = useRef<number | null>(null);
+  const cardElsRef = useRef<Record<string, HTMLDivElement | null>>({});
+  const cardRectsBeforeFlipRef = useRef<Record<string, number> | null>(null);
+
+  const CANCEL_DELIVERY_REASONS = [
+    'Store closed / unable to deliver',
+    'Storekeeper refused to receive',
+    'Too many item discrepancies',
+    'Postponed / reschedule delivery',
+    'Wrong address / change location',
+  ];
 
   const navigate = useCallback((next: DriverRoute) => {
     const targetPath =
@@ -302,6 +337,54 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       ),
     [data.in_progress, actorName]
   );
+
+  const timelineOrders = useMemo(() => {
+    if (!jobOn) return [];
+    const pinnedOrder = sortPinnedDoc
+      ? myLoadedOrders.find((o) => o.doc_number === sortPinnedDoc) || null
+      : null;
+    if (pinnedOrder) {
+      const remaining = myLoadedOrders.filter((o) => o.doc_number !== pinnedOrder.doc_number);
+      const activeCoords = getCoordsForOrder(pinnedOrder, postalCoords);
+      return [pinnedOrder, ...sortRouteNearestNeighbor(activeCoords, remaining, postalCoords)];
+    }
+    const start = timelineStart === 'warehouse' ? WAREHOUSE_COORDS : driverCoords;
+    return sortRouteNearestNeighbor(start, myLoadedOrders, postalCoords);
+  }, [jobOn, sortPinnedDoc, timelineStart, driverCoords, myLoadedOrders, postalCoords]);
+
+  // Sync sortPinnedDoc when orders load (unless a button-slide -> FLIP reorder timer is active)
+  useEffect(() => {
+    if (phaseReorderTimerRef.current !== null) return;
+    const active = myLoadedOrders.find(
+      (o) => o.driver_phase === 'heading' || o.driver_phase === 'arrived'
+    );
+    setSortPinnedDoc(active ? active.doc_number : null);
+  }, [myLoadedOrders]);
+
+  // FLIP animation when timelineOrders reorders
+  useLayoutEffect(() => {
+    const prevRects = cardRectsBeforeFlipRef.current;
+    if (!prevRects) return;
+    cardRectsBeforeFlipRef.current = null;
+    for (const ord of timelineOrders) {
+      const el = cardElsRef.current[ord.doc_number];
+      const prevTop = prevRects[ord.doc_number];
+      if (!el || prevTop === undefined) continue;
+      const nextTop = el.getBoundingClientRect().top;
+      const deltaY = prevTop - nextTop;
+      if (Math.abs(deltaY) < 1) continue;
+      el.style.transition = 'none';
+      el.style.transform = `translateY(${deltaY}px)`;
+      el.style.zIndex = deltaY > 0 ? '5' : '1';
+      el.getBoundingClientRect();
+      el.style.transition = 'transform 380ms ease-in-out';
+      el.style.transform = 'translateY(0)';
+      window.setTimeout(() => {
+        el.style.zIndex = '';
+        el.style.transition = '';
+      }, 400);
+    }
+  }, [timelineOrders]);
 
   // Sync selectedMapOrder with fresh data after load/unload
   useEffect(() => {
@@ -382,9 +465,42 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     });
     L.marker(WAREHOUSE_COORDS, { icon: warehouseIcon }).addTo(layer);
 
-    // 2. Active orders (ON mode = only driver's loaded orders; OFF mode = all loaded + pending)
-    const ordersToPlot = jobOn ? myLoadedOrders : [...data.in_progress, ...data.pending];
+    // 2. Active orders (ON mode = sorted timelineOrders + route polyline; OFF mode = all loaded + pending)
+    const ordersToPlot = jobOn ? timelineOrders : [...data.in_progress, ...data.pending];
     const searchLower = mapSearch.trim().toLowerCase();
+    const bounds: L.LatLngExpression[] = [WAREHOUSE_COORDS];
+
+    if (jobOn) {
+      const startCoord = timelineStart === 'warehouse' ? WAREHOUSE_COORDS : driverCoords;
+      if (timelineStart === 'mylocation') {
+        const myLocIcon = L.divIcon({
+          html: `<div style="background:#2563EB;border:2px solid #fff;border-radius:50%;width:14px;height:14px;box-shadow:0 1px 4px rgba(0,0,0,0.35);"></div>`,
+          className: '',
+          iconSize: [14, 14],
+          iconAnchor: [7, 7],
+        });
+        L.marker(driverCoords, { icon: myLocIcon }).addTo(layer);
+        bounds.push(driverCoords);
+      }
+
+      const routeCoords: L.LatLngExpression[] = [startCoord];
+      for (const ord of timelineOrders) {
+        const fallback = postalCoords[(ord.postal_code || '').trim()];
+        const lat = ord.lat ?? fallback?.lat ?? null;
+        const lng = ord.lng ?? fallback?.lng ?? null;
+        if (lat !== null && lng !== null) {
+          routeCoords.push([lat, lng]);
+        }
+      }
+      if (routeCoords.length > 1) {
+        L.polyline(routeCoords, {
+          color: '#166534',
+          weight: 3.5,
+          opacity: 0.85,
+          dashArray: '6, 6',
+        }).addTo(layer);
+      }
+    }
 
     const keyGroups: Record<string, Array<{ ord: DriverOrder; lat: number; lng: number }>> = {};
     for (const ord of ordersToPlot) {
@@ -404,7 +520,6 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       keyGroups[k].push({ ord, lat, lng });
     }
 
-    const bounds: L.LatLngExpression[] = [WAREHOUSE_COORDS];
     Object.values(keyGroups).forEach((group) => {
       const n = group.length;
       group.forEach(({ ord, lat, lng }, i) => {
@@ -416,16 +531,25 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         const isOut = ord.fulfillment_status === 'Out for Delivery';
         const isReady = ord.fulfillment_status === 'Ready to Delivery';
         const isMine = !ord.last_handled_by || ord.last_handled_by === actorName;
-        // Gray = not ready / held by other driver; Orange = ready to load; Blue = loaded / out
+        const isActivePhase = ord.driver_phase === 'heading' || ord.driver_phase === 'arrived';
+        // Gray = not ready / held by other driver; Orange = ready to load; Teal/Green = active stop; Blue = loaded / out
         const pinColor = isLoadedOrOut
           ? isMine
-            ? '#2563EB'
+            ? ord.driver_phase === 'arrived'
+              ? '#0D9488'
+              : ord.driver_phase === 'heading'
+                ? '#166534'
+                : '#2563EB'
             : '#64748B'
           : isReady
             ? '#E28B54'
             : '#64748B';
         const isSelected = selectedMapOrder?.doc_number === ord.doc_number;
-        const border = isSelected ? '2.5px solid #1C2818' : '1.5px solid #FFFFFF';
+        const border = isSelected
+          ? '2.5px solid #1C2818'
+          : isActivePhase
+            ? '2.5px solid #FACC15'
+            : '1.5px solid #FFFFFF';
 
         const icon = L.divIcon({
           html: `<div style="background:${pinColor};border:${border};border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:#fff;box-shadow:0 2px 5px rgba(0,0,0,0.35);">${
@@ -528,6 +652,9 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   }, [
     route.view,
     jobOn,
+    timelineOrders,
+    timelineStart,
+    driverCoords,
     myLoadedOrders,
     data.in_progress,
     data.pending,
@@ -547,10 +674,10 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     if (route.view === 'map' && !confirmSlide && leafletMapRef.current) {
       const id = window.setTimeout(() => {
         leafletMapRef.current?.invalidateSize();
-      }, 60);
+      }, 240);
       return () => window.clearTimeout(id);
     }
-  }, [route.view, confirmSlide, isMapFullscreen]);
+  }, [route.view, confirmSlide, isMapFullscreen, isMapCollapsed]);
 
   useEffect(() => {
     return () => {
@@ -561,12 +688,6 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       }
     };
   }, [route.view]);
-
-  const timelineOrders = useMemo(() => {
-    if (!jobOn) return [];
-    const start = timelineStart === 'warehouse' ? WAREHOUSE_COORDS : driverCoords;
-    return sortRouteNearestNeighbor(start, myLoadedOrders, postalCoords);
-  }, [jobOn, timelineStart, driverCoords, myLoadedOrders, postalCoords]);
 
   const allOrders = useMemo(
     () => [...data.in_progress, ...data.pending, ...data.complete],
@@ -657,11 +778,13 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const handleLoadOrder = async (ord: DriverOrder) => {
     setSubmitting(true);
     try {
-      await startDriverOrder(ord.doc_number, actorName);
+      const res = await startDriverOrder(ord.doc_number, actorName);
       notifications.show({
-        color: 'green',
-        title: 'Goods Loaded',
-        message: `${ord.do_number} loaded onto your vehicle.`,
+        color: res.queued ? 'orange' : 'green',
+        title: res.queued ? 'Queued for Sync' : 'Goods Loaded',
+        message: res.queued
+          ? `${ord.do_number} saved offline — will sync automatically when signal returns.`
+          : `${ord.do_number} loaded onto your vehicle.`,
       });
       await loadOrders();
     } catch (err) {
@@ -679,11 +802,13 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const handleUnload = async (ord: DriverOrder) => {
     setSubmitting(true);
     try {
-      await unloadDriverOrder(ord.doc_number, actorName);
+      const res = await unloadDriverOrder(ord.doc_number, actorName);
       notifications.show({
-        color: 'gray',
-        title: 'Order Unloaded',
-        message: `${ord.do_number} moved back to Pending.`,
+        color: res.queued ? 'orange' : 'gray',
+        title: res.queued ? 'Queued for Sync' : 'Order Unloaded',
+        message: res.queued
+          ? `${ord.do_number} saved offline — will sync automatically when signal returns.`
+          : `${ord.do_number} moved back to Pending.`,
       });
       await loadOrders();
     } catch (err) {
@@ -694,6 +819,93 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       });
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const snapshotCardRects = () => {
+    const rects: Record<string, number> = {};
+    for (const [docNum, el] of Object.entries(cardElsRef.current)) {
+      if (el) rects[docNum] = el.getBoundingClientRect().top;
+    }
+    cardRectsBeforeFlipRef.current = rects;
+  };
+
+  const handleDriverPhase = async (
+    ord: DriverOrder,
+    nextPhase: 'heading' | 'arrived' | null,
+    cancelReason?: string
+  ) => {
+    const prevData = data;
+    const prevPinned = sortPinnedDoc;
+    const now = Date.now();
+    const shouldDelayReorder =
+      nextPhase === 'heading' && ord.driver_phase !== 'arrived' && sortPinnedDoc !== ord.doc_number;
+
+    if (phaseReorderTimerRef.current !== null) {
+      window.clearTimeout(phaseReorderTimerRef.current);
+      phaseReorderTimerRef.current = null;
+    }
+
+    setData((prev) => ({
+      ...prev,
+      in_progress: prev.in_progress.map((o) => {
+        if (o.doc_number === ord.doc_number) {
+          return {
+            ...o,
+            driver_phase: nextPhase,
+            driver_phase_at: nextPhase ? now : null,
+          };
+        }
+        if (
+          (nextPhase === 'heading' || nextPhase === 'arrived') &&
+          (!o.last_handled_by || o.last_handled_by === actorName) &&
+          (o.driver_phase === 'heading' || o.driver_phase === 'arrived')
+        ) {
+          return { ...o, driver_phase: null, driver_phase_at: null };
+        }
+        return o;
+      }),
+    }));
+
+    if (shouldDelayReorder) {
+      phaseReorderTimerRef.current = window.setTimeout(() => {
+        phaseReorderTimerRef.current = null;
+        snapshotCardRects();
+        setSortPinnedDoc(ord.doc_number);
+      }, 290);
+    } else if (nextPhase === null) {
+      snapshotCardRects();
+      setSortPinnedDoc(null);
+    } else if (nextPhase === 'heading' || nextPhase === 'arrived') {
+      if (sortPinnedDoc !== ord.doc_number) {
+        snapshotCardRects();
+        setSortPinnedDoc(ord.doc_number);
+      }
+    }
+
+    try {
+      const res = await setDriverOrderPhase(ord.doc_number, nextPhase, actorName, cancelReason);
+      if (!res.queued) {
+        if (shouldDelayReorder) {
+          window.setTimeout(() => {
+            void loadOrders();
+          }, 720);
+        } else {
+          await loadOrders();
+        }
+      }
+    } catch (err) {
+      if (phaseReorderTimerRef.current !== null) {
+        window.clearTimeout(phaseReorderTimerRef.current);
+        phaseReorderTimerRef.current = null;
+      }
+      setData(prevData);
+      setSortPinnedDoc(prevPinned);
+      notifications.show({
+        color: 'red',
+        title: 'Status Update Failed',
+        message: err instanceof Error ? err.message : 'Could not update stop status',
+      });
     }
   };
 
@@ -897,7 +1109,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
 
     setSubmitting(true);
     try {
-      await deliverDriverOrder(
+      const res = await deliverDriverOrder(
         order.doc_number,
         actorName,
         submittedSignDo,
@@ -905,9 +1117,11 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         itemDeliveries
       );
       notifications.show({
-        color: 'green',
-        title: 'Goods Delivered',
-        message: `${order.do_number} delivered & GDN generated.`,
+        color: res.queued ? 'orange' : 'green',
+        title: res.queued ? 'Queued for Sync' : 'Goods Delivered',
+        message: res.queued
+          ? `${order.do_number} POD saved offline — will sync automatically when signal returns.`
+          : `${order.do_number} delivered & GDN generated.`,
       });
       setSignedDoUrl('');
       setSupportUrls([]);
@@ -986,7 +1200,10 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   // Prepare Full-Page Load / Unload / Take RTV / Return RTV overlay
   const confirmSlideOverlay = (() => {
     if (!confirmSlide) return null;
-    const isOrder = confirmSlide.kind === 'load' || confirmSlide.kind === 'unload';
+    const isOrder =
+      confirmSlide.kind === 'load' ||
+      confirmSlide.kind === 'unload' ||
+      confirmSlide.kind === 'inspect';
     const ord = isOrder ? confirmSlide.order : null;
     const ro = !isOrder ? confirmSlide.returnOrder : null;
     const isReverse = confirmSlide.kind === 'unload' || confirmSlide.kind === 'return-rtv';
@@ -1021,7 +1238,10 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           mark={ord ? ord.mark : ro ? ro.mark : ''}
           items={ord ? ord.items : ro ? ro.items : []}
           pickerImages={
-            confirmSlide.kind === 'load' && ord?.supporting_images ? ord.supporting_images : []
+            (confirmSlide.kind === 'load' || confirmSlide.kind === 'inspect') &&
+            ord?.picking_photos
+              ? ord.picking_photos
+              : []
           }
           onImageClick={openItemPreview}
           promptText={
@@ -1045,12 +1265,15 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           direction={isReverse ? 'rtl' : 'ltr'}
           color={isReverse ? '#DC2626' : '#166534'}
           cancelLabel={
-            confirmSlide.kind === 'load'
-              ? 'Cancel Load'
-              : confirmSlide.kind === 'unload'
-                ? 'Cancel Unload'
-                : 'Cancel'
+            confirmSlide.kind === 'inspect'
+              ? 'Back'
+              : confirmSlide.kind === 'load'
+                ? 'Cancel Load'
+                : confirmSlide.kind === 'unload'
+                  ? 'Cancel Unload'
+                  : 'Cancel'
           }
+          hideSlide={confirmSlide.kind === 'inspect'}
           loading={submitting}
           onBack={() => setConfirmSlide(null)}
           onRefresh={loadOrders}
@@ -1071,7 +1294,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               } finally {
                 setSubmitting(false);
               }
-            } else {
+            } else if (confirmSlide.kind === 'return-rtv') {
               setSubmitting(true);
               try {
                 await releaseDriverReturn(confirmSlide.returnOrder.doc_number, actorName);
@@ -1594,13 +1817,14 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             {/* Top Half: Free-Slide Google Street Map */}
             <Box
               w="100%"
-              h={isMapFullscreen ? '100%' : '44%'}
+              h={isMapFullscreen ? '100%' : isMapCollapsed ? '10%' : '44%'}
               style={{
                 position: 'relative',
                 flexShrink: 0,
                 isolation: 'isolate',
                 zIndex: 1,
                 borderBottom: isMapFullscreen ? 'none' : '1px solid #E2E8F0',
+                transition: 'height 220ms ease',
               }}
             >
               <Box ref={mapContainerRef} w="100%" h="100%" />
@@ -1608,7 +1832,10 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 variant="default"
                 size="md"
                 radius="md"
-                onClick={() => setIsMapFullscreen((v) => !v)}
+                onClick={() => {
+                  setIsMapFullscreen((v) => !v);
+                  setIsMapCollapsed(false);
+                }}
                 aria-label="Toggle Fullscreen"
                 style={{
                   position: 'absolute',
@@ -1620,6 +1847,27 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               >
                 {isMapFullscreen ? <IconMinimize size={16} /> : <IconMaximize size={16} />}
               </ActionIcon>
+              {!isMapFullscreen && (
+                <Button
+                  size="xs"
+                  radius="xl"
+                  variant="default"
+                  leftSection={
+                    isMapCollapsed ? <IconChevronDown size={14} /> : <IconChevronUp size={14} />
+                  }
+                  onClick={() => setIsMapCollapsed((v) => !v)}
+                  style={{
+                    position: 'absolute',
+                    bottom: 8,
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    zIndex: 20,
+                    boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
+                  }}
+                >
+                  {isMapCollapsed ? 'Open Map' : 'Close Map'}
+                </Button>
+              )}
             </Box>
 
             {/* Bottom Half: OFF Mode (Load / Details) OR ON Mode (Route Timeline) */}
@@ -1690,7 +1938,13 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                         {(() => {
                           let prevCoord =
                             timelineStart === 'warehouse' ? WAREHOUSE_COORDS : driverCoords;
-                          return timelineOrders.map((ord) => {
+                          const arrivedOrder =
+                            timelineOrders.find((o) => o.driver_phase === 'arrived') || null;
+                          const activeHeadingOrder =
+                            timelineOrders.find((o) => o.driver_phase === 'heading') || null;
+                          const displayOrders = arrivedOrder ? [arrivedOrder] : timelineOrders;
+
+                          return displayOrders.map((ord) => {
                             const ordCoord = getCoordsForOrder(ord, postalCoords);
                             const distKm = calculateDistanceKm(
                               prevCoord[0],
@@ -1699,6 +1953,18 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                               ordCoord[1]
                             );
                             prevCoord = ordCoord;
+
+                            const isOtherDimmed = Boolean(
+                              !arrivedOrder &&
+                                activeHeadingOrder &&
+                                activeHeadingOrder.doc_number !== ord.doc_number
+                            );
+                            const phaseIndex =
+                              ord.driver_phase === 'arrived'
+                                ? 2
+                                : ord.driver_phase === 'heading'
+                                  ? 1
+                                  : 0;
 
                             return (
                               <React.Fragment key={ord.doc_number}>
@@ -1712,55 +1978,156 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                     ~{distKm.toFixed(1)} km
                                   </Text>
                                 </Group>
-                                <OrderCard
-                                  variant="full"
-                                  doNumber={ord.do_number}
-                                  poNumber={ord.po_number}
-                                  chainName={ord.chain_name}
-                                  locationName={ord.location_name}
-                                  mark={ord.mark}
-                                  subMeta={`${ord.zone} · ${ord.delivery_address}${ord.delivery_instruction ? ` · ${ord.delivery_instruction}` : ''}`}
-                                  onClick={() => openDeliverPage(ord)}
-                                  footerActions={
-                                    <>
-                                      {ord.do_img_url && (
-                                        <Button
-                                          size="compact-xs"
-                                          variant="default"
-                                          onClick={() =>
-                                            openItemPreview(
-                                              ord.do_img_url!,
-                                              `DO Paper — ${ord.do_number}`
-                                            )
-                                          }
-                                        >
-                                          DO Paper
-                                        </Button>
-                                      )}
-                                      <Button
-                                        size="compact-xs"
-                                        variant="light"
-                                        color="hsgGreen"
-                                        leftSection={<IconNavigation size={13} />}
-                                        onClick={() => openGoogleMaps(ord, postalCoords)}
-                                      >
-                                        Navigate
-                                      </Button>
-                                      <Button
-                                        size="compact-xs"
-                                        color="hsgGreen"
-                                        onClick={() => openDeliverPage(ord)}
-                                      >
-                                        Deliver Goods
-                                      </Button>
-                                    </>
+                                <Box
+                                  ref={(el) => {
+                                    cardElsRef.current[ord.doc_number] = el;
+                                  }}
+                                  style={
+                                    isOtherDimmed
+                                      ? {
+                                          position: 'relative',
+                                          opacity: 0.62,
+                                          filter: 'grayscale(0.55)',
+                                          transition: 'opacity 250ms ease-in-out, filter 250ms ease-in-out',
+                                        }
+                                      : {
+                                          position: 'relative',
+                                          transition: 'opacity 250ms ease-in-out, filter 250ms ease-in-out',
+                                        }
                                   }
-                                />
+                                >
+                                  <OrderCard
+                                    variant="full"
+                                    doNumber={ord.do_number}
+                                    poNumber={ord.po_number}
+                                    chainName={ord.chain_name}
+                                    locationName={ord.location_name}
+                                    mark={ord.mark}
+                                    fullAddress
+                                    copyAddressText={formatDriverCopyAddress(ord)}
+                                    subMeta={`${ord.zone} · ${formatDriverCopyAddress(ord)}${ord.delivery_instruction ? ` · ${ord.delivery_instruction}` : ''}`}
+                                    onClick={() => openDeliverPage(ord)}
+                                    footerActions={
+                                      <Stack gap="xs" w="100%">
+                                        {ord.do_img_url && (
+                                          <Button
+                                            size="xs"
+                                            variant="default"
+                                            fullWidth
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              openItemPreview(
+                                                ord.do_img_url!,
+                                                `DO Paper — ${ord.do_number}`
+                                              );
+                                            }}
+                                          >
+                                            DO Paper
+                                          </Button>
+                                        )}
+                                        <Box style={{ width: '100%', overflow: 'hidden' }}>
+                                          <Box
+                                            style={{
+                                              display: 'flex',
+                                              width: '100%',
+                                              transform: `translateX(-${phaseIndex * 100}%)`,
+                                              transition: 'transform 280ms ease-in-out',
+                                            }}
+                                          >
+                                            {/* Phase 1: Full-width I'm Heading Here */}
+                                            <Box style={{ flex: '0 0 100%', width: '100%' }}>
+                                              <Button
+                                                size="sm"
+                                                fullWidth
+                                                fz={13}
+                                                color="hsgGreen"
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  void handleDriverPhase(ord, 'heading');
+                                                }}
+                                              >
+                                                I&apos;m Heading Here
+                                              </Button>
+                                            </Box>
+
+                                            {/* Phase 2: Navigate (40%) | I'm Arrived (60%) */}
+                                            <Box
+                                              style={{
+                                                flex: '0 0 100%',
+                                                width: '100%',
+                                                display: 'flex',
+                                                gap: 8,
+                                              }}
+                                            >
+                                              <Button
+                                                size="sm"
+                                                px={8}
+                                                fz={12}
+                                                variant="light"
+                                                color="hsgGreen"
+                                                leftSection={<IconNavigation size={15} />}
+                                                style={{ flex: '0 0 40%' }}
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  openGoogleMaps(ord, postalCoords);
+                                                }}
+                                              >
+                                                Navigate
+                                              </Button>
+                                              <Button
+                                                size="sm"
+                                                px={8}
+                                                fz={13}
+                                                color="teal"
+                                                style={{ flex: 1 }}
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  void handleDriverPhase(ord, 'arrived');
+                                                }}
+                                              >
+                                                I&apos;m Arrived
+                                              </Button>
+                                            </Box>
+
+                                            {/* Phase 3: Full-width I'm Not Arrived Yet */}
+                                            <Box style={{ flex: '0 0 100%', width: '100%' }}>
+                                              <Button
+                                                size="sm"
+                                                fullWidth
+                                                fz={13}
+                                                variant="default"
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  void handleDriverPhase(ord, 'heading');
+                                                }}
+                                              >
+                                                I&apos;m Not Arrived Yet
+                                              </Button>
+                                            </Box>
+                                          </Box>
+                                        </Box>
+                                      </Stack>
+                                    }
+                                  />
+                                </Box>
                               </React.Fragment>
                             );
                           });
                         })()}
                       </Stack>
+                    )}
+
+                    {!timelineOrders.some((o) => o.driver_phase === 'arrived') && (
+                      <Text
+                        size="xs"
+                        c="dimmed"
+                        ta="center"
+                        pt="sm"
+                        mt="xs"
+                        style={{ borderTop: '1px solid #E2E8F0', lineHeight: 1.45 }}
+                      >
+                        Done delivering? If you still have postponed or pending goods in your vehicle, switch the toggle OFF and Unload them back to Pending.
+                      </Text>
                     )}
                   </Stack>
                 ) : selectedMapOrder ? (
@@ -1775,82 +2142,70 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                       !selectedMapOrder.last_handled_by ||
                       selectedMapOrder.last_handled_by === actorName;
                     return (
-                      <OrderCard
-                        variant="full"
-                        doNumber={selectedMapOrder.do_number}
-                        poNumber={selectedMapOrder.po_number}
-                        chainName={selectedMapOrder.chain_name}
-                        locationName={selectedMapOrder.location_name}
-                        mark={selectedMapOrder.mark}
-                        subMeta={`${selectedMapOrder.zone} · ${selectedMapOrder.delivery_address}`}
-                        statusLines={
-                          <Text
-                            size="11px"
-                            fw={600}
-                            c={isOut ? '#166534' : isReadyToLoad ? 'orange.8' : 'dimmed'}
-                          >
-                            {isOut
-                              ? isMine
-                                ? isDispatched
-                                  ? 'Out for Delivery'
-                                  : 'Loaded · In Vehicle'
-                                : `Loaded by ${selectedMapOrder.last_handled_by}`
-                              : isReadyToLoad
-                                ? 'Pending · Tap Load Goods to add to vehicle'
-                                : 'Pending Pick · Waiting for Picker'}
-                          </Text>
-                        }
-                        footerActions={
-                          <>
-                            <Group gap="xs">
+                      <Stack gap="xs">
+                        <OrderCard
+                          variant="full"
+                          doNumber={selectedMapOrder.do_number}
+                          poNumber={selectedMapOrder.po_number}
+                          chainName={selectedMapOrder.chain_name}
+                          locationName={selectedMapOrder.location_name}
+                          mark={selectedMapOrder.mark}
+                          fullAddress
+                          copyAddressText={formatDriverCopyAddress(selectedMapOrder)}
+                          subMeta={`${selectedMapOrder.zone} · ${formatDriverCopyAddress(selectedMapOrder)}`}
+                          statusLines={
+                            <Text
+                              size="11px"
+                              fw={600}
+                              c={isOut ? '#166534' : isReadyToLoad ? 'orange.8' : 'dimmed'}
+                            >
+                              {isOut
+                                ? isMine
+                                  ? isDispatched
+                                    ? 'Out for Delivery'
+                                    : 'Loaded · In Vehicle'
+                                  : `Loaded by ${selectedMapOrder.last_handled_by}`
+                                : isReadyToLoad
+                                  ? 'Pending · Tap Load Goods to add to vehicle'
+                                  : 'Pending Pick · Waiting for Picker'}
+                            </Text>
+                          }
+                          footerActions={
+                            <Group gap="xs" w="100%" wrap="nowrap">
                               <Button
-                                size="compact-xs"
-                                variant="subtle"
-                                color="gray"
+                                size="sm"
+                                variant="default"
+                                style={{ flex: 1 }}
                                 onClick={() => setSelectedMapOrder(null)}
                               >
                                 Close
                               </Button>
-                              {isOut && !isDispatched && isMine && (
-                                <Button
-                                  size="compact-xs"
-                                  variant="subtle"
-                                  color="red"
-                                  leftSection={<IconArrowBackUp size={13} />}
-                                  loading={submitting}
-                                  onClick={() =>
-                                    setConfirmSlide({ kind: 'unload', order: selectedMapOrder })
-                                  }
-                                >
-                                  Unload
-                                </Button>
-                              )}
-                            </Group>
-                            <Group gap="xs">
-                              {isDispatched && (
-                                <Button
-                                  size="compact-xs"
-                                  variant="light"
-                                  color="hsgGreen"
-                                  leftSection={<IconNavigation size={13} />}
-                                  onClick={() => openGoogleMaps(selectedMapOrder, postalCoords)}
-                                >
-                                  Navigate
-                                </Button>
-                              )}
                               {isDispatched ? (
                                 <Button
-                                  size="compact-xs"
+                                  size="sm"
                                   color="hsgGreen"
+                                  style={{ flex: 1 }}
                                   disabled={!isMine}
                                   onClick={() => openDeliverPage(selectedMapOrder)}
                                 >
                                   Deliver Goods
                                 </Button>
-                              ) : !isOut && !jobOn && isReadyToLoad ? (
+                              ) : isOut ? (
                                 <Button
-                                  size="compact-xs"
+                                  size="sm"
                                   color="hsgGreen"
+                                  style={{ flex: 1 }}
+                                  onClick={() =>
+                                    setConfirmSlide({ kind: 'inspect', order: selectedMapOrder })
+                                  }
+                                >
+                                  Inspect Goods
+                                </Button>
+                              ) : !jobOn && isReadyToLoad ? (
+                                <Button
+                                  size="sm"
+                                  color="hsgGreen"
+                                  style={{ flex: 1 }}
                                   loading={submitting}
                                   onClick={() =>
                                     setConfirmSlide({ kind: 'load', order: selectedMapOrder })
@@ -1860,9 +2215,23 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                 </Button>
                               ) : null}
                             </Group>
-                          </>
-                        }
-                      />
+                          }
+                        />
+                        {isOut && !isDispatched && isMine && (
+                          <Button
+                            fullWidth
+                            size="sm"
+                            variant="subtle"
+                            color="red"
+                            loading={submitting}
+                            onClick={() =>
+                              setConfirmSlide({ kind: 'unload', order: selectedMapOrder })
+                            }
+                          >
+                            Unload Goods
+                          </Button>
+                        )}
+                      </Stack>
                     );
                   })()
                 ) : selectedMapReturn ? (
@@ -1976,33 +2345,46 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                             </Text>
                             <Stack gap={0} style={{ borderTop: '1px solid #E2E8F0' }}>
                               {myLoadedOrders.map((o) => (
-                                <UnstyledButton
+                                <Group
                                   key={o.doc_number}
-                                  py={7}
+                                  py={6}
+                                  gap="xs"
+                                  justify="space-between"
+                                  wrap="nowrap"
                                   style={{
                                     borderBottom: '1px solid #F1F5F9',
                                     width: '100%',
-                                    display: 'flex',
-                                    justifyContent: 'space-between',
-                                    alignItems: 'center',
-                                  }}
-                                  onClick={() => {
-                                    setSelectedMapReturn(null);
-                                    setSelectedMapOrder(o);
                                   }}
                                 >
-                                  <Group gap="xs" wrap="nowrap" miw={0}>
-                                    <Text size="xs" fw={800} ff="monospace" c="#166534">
-                                      {o.mark}
-                                    </Text>
-                                    <Text size="xs" fw={600} truncate>
-                                      {o.do_number} · {o.location_name || o.chain_name}
-                                    </Text>
-                                  </Group>
-                                  <Text fz={11} c="dimmed" style={{ flexShrink: 0 }}>
-                                    Loaded
-                                  </Text>
-                                </UnstyledButton>
+                                  <UnstyledButton
+                                    style={{ flex: 1, minWidth: 0, textAlign: 'left' }}
+                                    onClick={() => {
+                                      setSelectedMapReturn(null);
+                                      setSelectedMapOrder(o);
+                                    }}
+                                  >
+                                    <Group gap="xs" wrap="nowrap" miw={0}>
+                                      <Text size="xs" fw={800} ff="monospace" c="#166534">
+                                        {o.mark}
+                                      </Text>
+                                      <Text size="xs" fw={600} truncate>
+                                        {o.do_number} · {o.location_name || o.chain_name}
+                                      </Text>
+                                    </Group>
+                                  </UnstyledButton>
+                                  <Button
+                                    size="compact-xs"
+                                    variant="light"
+                                    color="hsgGreen"
+                                    style={{ flexShrink: 0 }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setConfirmSlide({ kind: 'inspect', order: o });
+                                    }}
+                                  >
+                                    Inspect
+                                  </Button>
+                                </Group>
                               ))}
                               {myTakenReturns.map((r) => (
                                 <UnstyledButton
@@ -2133,6 +2515,8 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                       try {
                         await setDriverJobActive(actorName, true);
                         setJobOn(true);
+                        setIsMapFullscreen(false);
+                        setIsMapCollapsed(true);
                         setSelectedMapOrder(null);
                         setSelectedMapReturn(null);
                         await loadOrders();
@@ -2149,6 +2533,40 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   />
                 </Box>
               )}
+
+            {jobOn &&
+              !isMapFullscreen &&
+              (() => {
+                const arrivedOrd = timelineOrders.find((o) => o.driver_phase === 'arrived');
+                if (!arrivedOrd) return null;
+                return (
+                  <Stack
+                    gap="xs"
+                    px="md"
+                    py="sm"
+                    bg="white"
+                    style={{ borderTop: '1px solid #E2E8F0', flexShrink: 0 }}
+                  >
+                    <SlideToConfirmButton
+                      label="Process Deliver Goods"
+                      direction="ltr"
+                      color="#166534"
+                      disabled={submitting}
+                      onConfirm={() => openDeliverPage(arrivedOrd)}
+                    />
+                    <SlideToConfirmButton
+                      label="Cancel This Delivery"
+                      direction="rtl"
+                      color="#DC2626"
+                      disabled={submitting}
+                      onConfirm={() => {
+                        setCancelReasonText('');
+                        setCancelReasonModal(arrivedOrd);
+                      }}
+                    />
+                  </Stack>
+                );
+              })()}
           </>
         </Box>
 
@@ -2253,7 +2671,9 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   locationName={ord.location_name}
                   mark={ord.mark}
                   rightMeta={relTime}
-                  subMeta={`${ord.zone} · Delivery ${formatDMY(ord.delivery_date)}`}
+                  fullAddress
+                  copyAddressText={formatDriverCopyAddress(ord)}
+                  subMeta={`${ord.zone} · Delivery ${formatDMY(ord.delivery_date)} · ${formatDriverCopyAddress(ord)}`}
                   onClick={() => {
                     if (isDispatched && isMine) {
                       openDeliverPage(ord);
@@ -2437,6 +2857,8 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 try {
                   await setDriverJobActive(actorName, true);
                   setJobOn(true);
+                  setIsMapFullscreen(false);
+                  setIsMapCollapsed(true);
                   setSelectedMapOrder(null);
                   setSelectedMapReturn(null);
                   setStartConfirmOpen(false);
@@ -2456,6 +2878,84 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             </Button>
           </Group>
         </Stack>
+      </Modal>
+
+      {/* Cancel Delivery Reason Modal */}
+      <Modal
+        opened={Boolean(cancelReasonModal)}
+        onClose={() => {
+          setCancelReasonModal(null);
+          setCancelReasonText('');
+        }}
+        title={`Cancel Delivery — ${cancelReasonModal?.do_number || ''}`}
+        size="sm"
+        centered
+      >
+        {cancelReasonModal && (
+          <Stack gap="sm">
+            <Text size="xs" c="dimmed">
+              Select a reason or write your own. This order will stay Out for Delivery so you can
+              re-attempt later, and the reason will be saved in driver logs.
+            </Text>
+            <Group gap={6}>
+              {CANCEL_DELIVERY_REASONS.map((preset) => {
+                const isSelected = cancelReasonText.trim() === preset;
+                return (
+                  <Button
+                    key={preset}
+                    size="compact-xs"
+                    variant={isSelected ? 'filled' : 'default'}
+                    color={isSelected ? 'red' : undefined}
+                    onClick={() => setCancelReasonText(preset)}
+                  >
+                    {preset}
+                  </Button>
+                );
+              })}
+            </Group>
+            <Textarea
+              label="Reason"
+              placeholder="Enter reason for cancelling this delivery..."
+              minRows={2}
+              autosize
+              value={cancelReasonText}
+              onChange={(e) => setCancelReasonText(e.currentTarget.value)}
+            />
+            <Group justify="flex-end" gap="xs">
+              <Button
+                variant="default"
+                size="xs"
+                onClick={() => {
+                  setCancelReasonModal(null);
+                  setCancelReasonText('');
+                }}
+              >
+                Back
+              </Button>
+              <Button
+                color="red"
+                size="xs"
+                disabled={!cancelReasonText.trim() || submitting}
+                loading={submitting}
+                onClick={async () => {
+                  const target = cancelReasonModal;
+                  const reason = cancelReasonText.trim();
+                  if (!target || !reason) return;
+                  setCancelReasonModal(null);
+                  setCancelReasonText('');
+                  await handleDriverPhase(target, null, reason);
+                  notifications.show({
+                    color: 'orange',
+                    title: 'Delivery Cancelled',
+                    message: `${target.do_number} kept Out for Delivery — reason logged.`,
+                  });
+                }}
+              >
+                Confirm Cancel
+              </Button>
+            </Group>
+          </Stack>
+        )}
       </Modal>
 
       {/* Logs Modal */}
