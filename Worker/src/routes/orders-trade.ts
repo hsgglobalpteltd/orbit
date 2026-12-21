@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { checkAndReserveStockForDo } from "../lib/stock-gate";
 import { sendToFulfillment } from "../lib/fulfillment-gate";
+import { searchOneMapPin } from "../lib/onemap";
 import {
   createUnifiedInvoice,
   formatInvoiceDisplay,
@@ -244,7 +245,11 @@ async function resolveBuyerIdForLookup(
 }
 
 export async function resolveBuyerAddressLatLng(
-  env: SupabaseEnv,
+  env: SupabaseEnv & {
+    CACHE_KV?: KVNamespace;
+    ONEMAP_EMAIL?: string;
+    ONEMAP_PASSWORD?: string;
+  },
   buyerDetails?: {
     buyer_id?: string;
     buyer_code?: string;
@@ -282,25 +287,45 @@ export async function resolveBuyerAddressLatLng(
       : [];
 
   const withCoords = addrs.filter((a) => String(a.lat_lng || "").trim().length > 0);
-  if (withCoords.length === 0) return "";
+  if (withCoords.length > 0) {
+    const addressId = String(buyerDetails?.address_id || "").trim();
+    if (addressId) {
+      const byId = withCoords.find((a) => a.id === addressId);
+      if (byId?.lat_lng) return String(byId.lat_lng).trim();
+    }
 
-  const addressId = String(buyerDetails?.address_id || "").trim();
-  if (addressId) {
-    const byId = withCoords.find((a) => a.id === addressId);
-    if (byId?.lat_lng) return String(byId.lat_lng).trim();
+    if (p.length >= 5) {
+      const byPostal = withCoords.find((a) => normPostal(a.postal_code) === p);
+      if (byPostal?.lat_lng) return String(byPostal.lat_lng).trim();
+    }
+    const loc = normText(buyerDetails?.location_name);
+    if (loc.length >= 3) {
+      const byLoc = withCoords.find((a) => {
+        const n = normText(a.location_name);
+        return n && (n.includes(loc) || loc.includes(n));
+      });
+      if (byLoc?.lat_lng) return String(byLoc.lat_lng).trim();
+    }
   }
 
-  if (p.length >= 5) {
-    const byPostal = withCoords.find((a) => normPostal(a.postal_code) === p);
-    if (byPostal?.lat_lng) return String(byPostal.lat_lng).trim();
-  }
-  const loc = normText(buyerDetails?.location_name);
-  if (loc.length >= 3) {
-    const byLoc = withCoords.find((a) => {
-      const n = normText(a.location_name);
-      return n && (n.includes(loc) || loc.includes(n));
-    });
-    if (byLoc?.lat_lng) return String(byLoc.lat_lng).trim();
+  // Fallback: auto-geocode via OneMap when postal_code or delivery_address is available
+  const rawPostal = String(buyerDetails?.postal_code || "").trim();
+  const rawAddr = String(buyerDetails?.delivery_address || "").trim();
+  const rawLoc = String(buyerDetails?.location_name || "").trim();
+  if (rawPostal || rawAddr) {
+    try {
+      const pin = await searchOneMapPin(env, {
+        postalCode: rawPostal,
+        address: rawAddr,
+        locationName: rawLoc,
+      });
+      if (pin?.lat_lng) {
+        await syncLatLngToBuyerRegistry(env, buyerDetails, pin.lat_lng).catch(() => {});
+        return pin.lat_lng;
+      }
+    } catch {
+      // Do not block DO issuance if OneMap lookup fails
+    }
   }
   return "";
 }
@@ -458,6 +483,19 @@ ordersRoutes.use("*", async (c, next) => {
 const PO_OCR_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"];
 const CARTON_UOM_REGEX =
   /^(CT|CTS|CRT|CTN|CTNS|CARTON|CARTONS|CS|CASE|CASES|BOX|BOXES|CRATE|OUTER|MASTER)$/i;
+
+function extractPackFromUom(uom: string): number {
+  const m = String(uom || "")
+    .trim()
+    .match(
+      /^(\d{1,4})\s*[x×*]\s*(?:\d+(?:\.\d+)?\s*(?:G|GM|GR|KG|ML|L|LTR|OZ|PC|PCS|EA|S|PK|PACK)?)$/i
+    );
+  if (m) {
+    const n = parseInt(m[1], 10);
+    if (n > 1) return n;
+  }
+  return 0;
+}
 
 function normalizeSkuKey(val: unknown): string {
   return String(val || "").trim().toUpperCase();
@@ -2121,6 +2159,8 @@ Rules:
     product_name: string;
     uom: string;
     pack_size: string;
+    cost_price: number | null;
+    market_price: number | null;
   }> = [];
 
   for (const p of allProducts || []) {
@@ -2131,9 +2171,19 @@ Rules:
     ).trim();
     const uom = String(p.uom || p.UOM || "CTN").trim();
     const packSize = String(p.pack_size || p["Pack Size"] || p.pcs_per_ctn || "").trim();
+    const rawLand = p.land_price ?? p.cost_price;
+    const costPrice = rawLand != null && Number.isFinite(Number(rawLand)) ? Number(rawLand) : null;
+    const marketPrice = p.market_price != null && Number.isFinite(Number(p.market_price)) ? Number(p.market_price) : null;
 
     productBySku.set(normalizeSkuKey(sku), p);
-    catalogProducts.push({ sku, product_name: productName, uom, pack_size: packSize });
+    catalogProducts.push({
+      sku,
+      product_name: productName,
+      uom,
+      pack_size: packSize,
+      cost_price: costPrice,
+      market_price: marketPrice,
+    });
 
     for (const bcField of [p.single_barcode, p.carton_barcode, p.barcode, p.ean13]) {
       const bc = normalizeSkuKey(bcField);
@@ -2327,24 +2377,27 @@ Rules:
             ).trim()
           : description;
 
-      // Resolve packing count across different PO UOM/packing formats
+      // Resolve packing count across different PO UOM/packing formats (e.g. 10X200G -> 10)
+      const uomPack = extractPackFromUom(rawUom);
       const descPack = extractPackCountFromDescription(description);
       const listingPack = matchedListing ? parsePositiveNumber(matchedListing.pack_size) : 0;
       const prodPack = matchedProduct
         ? parsePositiveNumber(matchedProduct.pack_size || matchedProduct["Pack Size"] || matchedProduct.pcs_per_ctn)
         : 0;
       const effectivePacking =
-        ocrPacking > 1
-          ? ocrPacking
-          : descPack > 1
-            ? descPack
-            : listingPack > 1
-              ? listingPack
-              : prodPack > 1
-                ? prodPack
-                : 1;
+        uomPack > 1
+          ? uomPack
+          : ocrPacking > 1
+            ? ocrPacking
+            : descPack > 1
+              ? descPack
+              : listingPack > 1
+                ? listingPack
+                : prodPack > 1
+                  ? prodPack
+                  : 1;
 
-      const isCartonUom = CARTON_UOM_REGEX.test(rawUom);
+      const isCartonUom = CARTON_UOM_REGEX.test(rawUom) || uomPack > 1;
       const convertedQty = isCartonUom && effectivePacking > 1 ? rawQty * effectivePacking : rawQty;
       const computedUnitPrice =
         convertedQty > 0 && totalAmount > 0

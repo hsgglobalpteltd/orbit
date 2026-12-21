@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { cachedTableMirror, invalidateKvKeys, invalidateTableCache, supabaseQuery, type SupabaseEnv } from "../lib/supabase";
+import { getOneMapDriveRoute } from "../lib/onemap";
 import type { AppEnv } from "./users";
 import { getZoneFromPostcode, uploadPickerProofToR2 } from "./picker";
 import {
@@ -898,4 +899,43 @@ driverRoutes.post("/job", async (c) => {
     orders_updated: ordersToUpdate.length,
     returns_updated: returnsToUpdate.length,
   });
+});
+
+// POST /api/driver/route — Batch fastest normal driving route legs via OneMap (with 7d CACHE_KV)
+driverRoutes.post("/route", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    legs?: Array<{
+      start?: { lat?: number; lng?: number };
+      end?: { lat?: number; lng?: number };
+    }>;
+  };
+  const rawLegs = Array.isArray(body.legs) ? body.legs.slice(0, 25) : [];
+  if (rawLegs.length === 0) {
+    return c.json({ legs: [] });
+  }
+
+  const settled = await Promise.allSettled(
+    rawLegs.map((leg) => {
+      const sLat = Number(leg?.start?.lat);
+      const sLng = Number(leg?.start?.lng);
+      const eLat = Number(leg?.end?.lat);
+      const eLng = Number(leg?.end?.lng);
+      if (
+        !Number.isFinite(sLat) ||
+        !Number.isFinite(sLng) ||
+        !Number.isFinite(eLat) ||
+        !Number.isFinite(eLng)
+      ) {
+        return Promise.resolve(null);
+      }
+      return getOneMapDriveRoute(
+        c.env,
+        { lat: sLat, lng: sLng },
+        { lat: eLat, lng: eLng }
+      );
+    })
+  );
+
+  const legs = settled.map((r) => (r.status === "fulfilled" ? r.value : null));
+  return c.json({ legs });
 });

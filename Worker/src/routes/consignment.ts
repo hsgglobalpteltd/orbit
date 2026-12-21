@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+﻿import { Hono } from "hono";
 import { checkAndReserveStockForDo } from "../lib/stock-gate";
 import { sendToFulfillment } from "../lib/fulfillment-gate";
 import {
@@ -10,6 +10,7 @@ import {
 import type { AppEnv } from "./users";
 import { resolveSessionAccount } from "./auth";
 import { uploadPickerProofToR2 } from "./picker";
+import { resolveBuyerAddressLatLng } from "./orders-trade";
 
 export interface ConsignmentSheetRecord {
   id: string;
@@ -789,7 +790,7 @@ consignmentRoutes.patch("/goods/:id", async (c) => {
   if (typeof body.product_name === "string" && body.product_name.trim()) {
     const nextName = body.product_name.trim().toUpperCase();
     if (nextName !== (existing.product_name || "")) {
-      changes.push(`Name: ${existing.product_name || "-"} → ${nextName}`);
+      changes.push(`Name: ${existing.product_name || "-"} â†’ ${nextName}`);
     }
     patch.product_name = nextName;
   }
@@ -803,7 +804,7 @@ consignmentRoutes.patch("/goods/:id", async (c) => {
   if (typeof body.barcode === "string") {
     const nextBarcode = body.barcode.trim();
     if (nextBarcode !== (existing.barcode || "")) {
-      changes.push(`Barcode: ${existing.barcode || "-"} → ${nextBarcode || "-"}`);
+      changes.push(`Barcode: ${existing.barcode || "-"} â†’ ${nextBarcode || "-"}`);
     }
     patch.barcode = nextBarcode;
   }
@@ -811,7 +812,7 @@ consignmentRoutes.patch("/goods/:id", async (c) => {
     const nextPrice = round2(Number(body.unit_price) || 0);
     if (nextPrice !== round2(Number(existing.unit_price) || 0)) {
       changes.push(
-        `RSP: $${Number(existing.unit_price || 0).toFixed(2)} → $${nextPrice.toFixed(2)}`
+        `RSP: $${Number(existing.unit_price || 0).toFixed(2)} â†’ $${nextPrice.toFixed(2)}`
       );
     }
     patch.unit_price = nextPrice;
@@ -832,7 +833,7 @@ consignmentRoutes.patch("/goods/:id", async (c) => {
     if (typeof body.sku === "string" && body.sku.trim()) {
       const nextSku = body.sku.trim().toUpperCase();
       if (nextSku !== (existing.sku || "")) {
-        changes.push(`SKU: ${existing.sku || "-"} → ${nextSku}`);
+        changes.push(`SKU: ${existing.sku || "-"} â†’ ${nextSku}`);
       }
       patch.sku = nextSku;
     }
@@ -853,14 +854,14 @@ consignmentRoutes.patch("/goods/:id", async (c) => {
         patch.assigned_sku = "";
       }
       if (nextSupId !== (existing.supplier_id || "")) {
-        changes.push(`Owner: ${existing.supplier_name || "-"} → ${String(patch.supplier_name)}`);
+        changes.push(`Owner: ${existing.supplier_name || "-"} â†’ ${String(patch.supplier_name)}`);
       }
     }
     if (typeof body.assigned_sku === "string") {
       const targetSup = String(patch.supplier_id || existing.supplier_id || "HSG");
       const nextAssigned = targetSup === "HSG" ? body.assigned_sku.trim().toUpperCase() : "";
       if (nextAssigned !== (existing.assigned_sku || "")) {
-        changes.push(`Assigned SKU: ${existing.assigned_sku || "-"} → ${nextAssigned || "-"}`);
+        changes.push(`Assigned SKU: ${existing.assigned_sku || "-"} â†’ ${nextAssigned || "-"}`);
       }
       patch.assigned_sku = nextAssigned;
     }
@@ -1026,6 +1027,7 @@ consignmentRoutes.post("/orders", async (c) => {
 
   const cleanItems = items.map((it) => ({
     sku: String(it.sku || "").trim().toUpperCase(),
+    stock_number: String((it as unknown as Record<string, unknown>).stock_number || "").trim().toUpperCase(),
     barcode: String(it.barcode || "").trim(),
     product_name: String(it.product_name || it.sku || "").trim().toUpperCase(),
     uom: String(it.uom || "EA").trim() || "EA",
@@ -1115,6 +1117,7 @@ consignmentRoutes.patch("/orders/:id", async (c) => {
     const cleanItems = (body.items as ConsignmentLineItem[])
       .map((it) => ({
         sku: String(it.sku || "").trim().toUpperCase(),
+        stock_number: String((it as unknown as Record<string, unknown>).stock_number || "").trim().toUpperCase(),
         barcode: String(it.barcode || "").trim(),
         product_name: String(it.product_name || it.sku || "").trim().toUpperCase(),
         uom: String(it.uom || "EA").trim() || "EA",
@@ -1172,13 +1175,18 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
   const now = Date.now();
   const isReturn = String(existing.order_type || "CO") === "COR";
   const doNumber = String(existing.ref_document?.do_number || `DO-${existing.doc_number}`);
+  const parsedDeliveryMs = existing.delivery_date ? new Date(existing.delivery_date).getTime() : 0;
+  const orderDateMs = Number(
+    existing.order_date || (Number.isFinite(parsedDeliveryMs) && parsedDeliveryMs > 0 ? parsedDeliveryMs : 0) || existing.created_at || now
+  );
+  let beforeCutoff = false;
 
   if (!isReturn) {
     const stockGate = await checkAndReserveStockForDo(c.env, {
       channel: "trade-consignment",
       doc_number: existing.doc_number,
       do_number: doNumber,
-      create_date: Number(existing.order_date || now),
+      create_date: orderDateMs,
       items: (Array.isArray(existing.items) ? existing.items : []) as Array<Record<string, unknown>>,
       action_by: actorName,
       reserve_on_hold: true,
@@ -1187,6 +1195,7 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
     if (!stockGate.ok) {
       return c.json({ error: stockGate.error, insufficient_items: stockGate.insufficient }, 400);
     }
+    beforeCutoff = Boolean(stockGate.before_cutoff);
   }
 
   const nextRef = {
@@ -1199,9 +1208,11 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
   const nextLogs = [
     ...(Array.isArray(existing.logs) ? existing.logs : []),
     {
-      action: "Sent to Fulfillment (MF)",
+      action: "Issue DO (Sent to Fulfillment)",
       actionBy: actorName,
-      remark: `Auto-generated ${doNumber}`,
+      remark: beforeCutoff
+        ? `${doNumber} issued (before stock cutoff â€” no stock reservation)`
+        : `Issued ${doNumber}`,
       timestamp: now,
     },
   ];
@@ -1218,6 +1229,17 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
     single: true,
   });
 
+  const resolvedLatLng =
+    String((existing as unknown as Record<string, unknown>).lat_lng || "").trim() ||
+    (await resolveBuyerAddressLatLng(c.env, {
+      buyer_id: existing.buyer_id,
+      buyer_name: existing.buyer_name,
+      address_id: existing.outlet_id || undefined,
+      postal_code: existing.postal_code || undefined,
+      location_name: existing.outlet_name || undefined,
+      delivery_address: existing.delivery_address || undefined,
+    }));
+
   await sendToFulfillment(c.env, {
     type: isReturn ? "Return" : "Deliver",
     source_channel: "trade-consignment",
@@ -1233,7 +1255,7 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
     location_name: String(existing.outlet_name || ""),
     delivery_address: String(existing.delivery_address || ""),
     postal_code: String(existing.postal_code || ""),
-    lat_lng: String((existing as unknown as Record<string, unknown>).lat_lng || ""),
+    lat_lng: resolvedLatLng,
     buyer_details: {
       buyer_name: existing.buyer_name || "",
       chain_name: existing.chain_name || "",
@@ -1249,6 +1271,118 @@ consignmentRoutes.post("/orders/:id/send-to-mf", async (c) => {
     invalidateTableCache(c.env, "orders_consignment"),
     invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
   ]);
+  return c.json({ order: updated });
+});
+
+consignmentRoutes.post("/orders/:id/revoke-do", async (c) => {
+  const id = c.req.param("id");
+  const session = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  const actorName = session?.name || "Admin";
+  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
+    filters: { id },
+    single: true,
+  });
+  if (!existing) return c.json({ error: "Order not found." }, 404);
+  if ((existing.supplier_id || "HSG") !== "HSG") {
+    return c.json({ error: "Only HSG Global consignment orders have DO in Fulfillment." }, 400);
+  }
+  if (existing.status === "Delivered" || existing.status === "Collected") {
+    return c.json({ error: "Cannot revoke DO after order is Delivered." }, 400);
+  }
+
+  const now = Date.now();
+  const prevDo = String(existing.ref_document?.do_number || "");
+  await Promise.all([
+    supabaseQuery(c.env, "orders_fulfillment", {
+      method: "DELETE",
+      filters: { consignment_order_id: existing.doc_number },
+    }),
+    supabaseQuery(c.env, "orders_fulfillment", {
+      method: "DELETE",
+      filters: { id: `MF-CO-${existing.doc_number}` },
+    }),
+  ]);
+
+  const nextRef: Record<string, unknown> = { ...(existing.ref_document || {}) };
+  delete nextRef.do_number;
+  delete nextRef.fulfillment_status;
+  delete nextRef.sent_to_mf_at;
+  delete nextRef.sent_to_mf_by;
+
+  const nextLogs = [
+    ...(Array.isArray(existing.logs) ? existing.logs : []),
+    {
+      action: "DO Revoked",
+      actionBy: actorName,
+      remark: `${prevDo || existing.doc_number} revoked and returned to Pending`,
+      timestamp: now,
+    },
+  ];
+
+  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
+    method: "PATCH",
+    filters: { id },
+    body: {
+      status: "Pending",
+      ref_document: nextRef,
+      logs: nextLogs,
+      updated_at: now,
+    },
+    single: true,
+  });
+
+  await Promise.all([
+    invalidateTableCache(c.env, "orders_consignment"),
+    invalidateTableCache(c.env, "orders_fulfillment_hydrated"),
+    invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
+  ]);
+  return c.json({ order: updated });
+});
+
+consignmentRoutes.post("/orders/:id/note", async (c) => {
+  const id = c.req.param("id");
+  const session = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  const body = (await c.req.json().catch(() => ({}))) as { note?: string };
+  const noteText = typeof body.note === "string" ? body.note.trim() : "";
+  if (!noteText) return c.json({ error: "Note is required." }, 400);
+
+  const actorName = session?.name || "Admin";
+  const existing = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
+    filters: { id },
+    single: true,
+  });
+  if (!existing) return c.json({ error: "Order not found." }, 404);
+
+  const now = Date.now();
+  const prevNotes = Array.isArray(existing.ref_document?.notes)
+    ? (existing.ref_document!.notes as Array<Record<string, unknown>>)
+    : [];
+  const nextRef: Record<string, unknown> = {
+    ...(existing.ref_document || {}),
+    notes: [...prevNotes, { text: noteText, by: actorName, at: now }],
+  };
+  const nextLogs = [
+    ...(Array.isArray(existing.logs) ? existing.logs : []),
+    {
+      action: "Note Added",
+      actionBy: actorName,
+      remark: noteText,
+      timestamp: now,
+    },
+  ];
+
+  const updated = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
+    method: "PATCH",
+    filters: { id },
+    body: {
+      ref_document: nextRef,
+      logs: nextLogs,
+      updated_at: now,
+    },
+    single: true,
+  });
+
+  await invalidateTableCache(c.env, "orders_consignment");
   return c.json({ order: updated });
 });
 
@@ -1700,6 +1834,7 @@ consignmentRoutes.post("/scan-sales", async (c) => {
 
   const cleanItems = items.map((it) => ({
     sku: String(it.sku || "").trim().toUpperCase(),
+    stock_number: String((it as unknown as Record<string, unknown>).stock_number || "").trim().toUpperCase(),
     barcode: String(it.barcode || "").trim(),
     product_name: String(it.product_name || it.sku || "").trim().toUpperCase(),
     qty: Math.max(0, Number(it.qty) || 0),

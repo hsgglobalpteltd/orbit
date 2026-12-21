@@ -44,6 +44,7 @@ export interface UnifiedProductOption {
   packing?: number;
   default_price?: number;
   uom?: string;
+  default_remark?: string;
 }
 
 export interface UnifiedVendorGoodOption {
@@ -107,6 +108,7 @@ export interface UnifiedOrderFormModalProps {
   invNumberLabel?: string;
   invNumberRequired?: boolean;
   lockAccount?: boolean;
+  hideCustomAccount?: boolean;
   hideBilling?: boolean;
   headerNotice?: ReactNode;
   initialValue?: Partial<UnifiedOrderFormValue>;
@@ -134,13 +136,16 @@ function todayYmd(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function defaultFormValue(init?: Partial<UnifiedOrderFormValue>): UnifiedOrderFormValue {
+function defaultFormValue(
+  init?: Partial<UnifiedOrderFormValue>,
+  hideCustomAccount = false
+): UnifiedOrderFormValue {
   return {
     po_number: init?.po_number || "",
     do_number: init?.do_number || "",
     inv_number: init?.inv_number || "",
     order_date: init?.order_date || todayYmd(),
-    account_key: init?.account_key || CUSTOM_ACCOUNT,
+    account_key: init?.account_key ?? (hideCustomAccount ? "" : CUSTOM_ACCOUNT),
     buyer_id: init?.buyer_id || "",
     chain_id: init?.chain_id || "",
     chain_name: init?.chain_name || "",
@@ -178,6 +183,7 @@ export function UnifiedOrderFormModal({
   invNumberLabel = "Invoice Number",
   invNumberRequired = false,
   lockAccount = false,
+  hideCustomAccount = false,
   hideBilling = false,
   headerNotice,
   initialValue,
@@ -188,7 +194,9 @@ export function UnifiedOrderFormModal({
   onBuyerChange,
   onSubmit,
 }: UnifiedOrderFormModalProps) {
-  const [form, setForm] = useState<UnifiedOrderFormValue>(() => defaultFormValue(initialValue));
+  const [form, setForm] = useState<UnifiedOrderFormValue>(() =>
+    defaultFormValue(initialValue, hideCustomAccount)
+  );
   const [addressPickerOpen, setAddressPickerOpen] = useState(false);
   const [addressSearch, setAddressSearch] = useState("");
 
@@ -206,14 +214,14 @@ export function UnifiedOrderFormModal({
 
   useEffect(() => {
     if (opened) {
-      setForm(defaultFormValue(initialValue));
+      setForm(defaultFormValue(initialValue, hideCustomAccount));
     }
-  }, [opened, initialValue]);
+  }, [opened, initialValue, hideCustomAccount]);
 
   const accountOptions = useMemo(() => {
-    const opts: Array<{ value: string; label: string }> = [
-      { value: CUSTOM_ACCOUNT, label: "Custom Recipient" },
-    ];
+    const opts: Array<{ value: string; label: string }> = hideCustomAccount
+      ? []
+      : [{ value: CUSTOM_ACCOUNT, label: "Custom Recipient" }];
     for (const b of buyers) {
       const chains = Array.isArray(b.chains) ? b.chains.filter((c) => c.chain_name?.trim()) : [];
       if (chains.length > 0) {
@@ -231,7 +239,7 @@ export function UnifiedOrderFormModal({
       }
     }
     return opts;
-  }, [buyers]);
+  }, [buyers, hideCustomAccount]);
 
   const selectedBuyer = useMemo(
     () => buyers.find((b) => b.id === form.buyer_id) || null,
@@ -398,6 +406,9 @@ export function UnifiedOrderFormModal({
       setLineCustomSku("");
       setLineDesc(found.product_name);
       setLinePacking(found.packing && found.packing > 0 ? found.packing : 1);
+      if (found.default_remark) {
+        setLineRemarkText(found.default_remark);
+      }
       const buyerSpecific = form.buyer_id ? getCatalogPrice?.(form.buyer_id, found.sku) : undefined;
       if (buyerSpecific !== undefined && Number.isFinite(buyerSpecific)) {
         setLinePrice(Number(buyerSpecific));
@@ -553,8 +564,9 @@ export function UnifiedOrderFormModal({
               size="xs"
               searchable
               disabled={lockAccount}
+              placeholder={hideCustomAccount ? "Select registered buyer..." : undefined}
               data={accountOptions}
-              value={form.account_key}
+              value={form.account_key || null}
               onChange={handleAccountChange}
             />
 

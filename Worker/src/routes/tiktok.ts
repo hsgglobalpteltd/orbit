@@ -286,7 +286,7 @@ tiktokRoutes.get("/orders", async (c) => {
     );
   }
 
-  if (shopId && shopId !== "all") {
+  if (shopId && shopId.toLowerCase() !== "all") {
     normalized = normalized.filter((o) => o.shop_id === shopId);
   }
 
@@ -1057,7 +1057,7 @@ tiktokRoutes.get("/sync-stream", async (c) => {
   });
 });
 
-// GET /api/tiktok/orders/:id/awb-pdf
+// GET /api/orders/retail-tiktok/orders/:id/awb-pdf
 tiktokRoutes.get("/orders/:id/awb-pdf", async (c) => {
   const orderId = c.req.param("id");
   const existing = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
@@ -1069,12 +1069,11 @@ tiktokRoutes.get("/orders/:id/awb-pdf", async (c) => {
   }
 
   const raw = safeParseJson<Record<string, unknown>>(existing.raw_data, {});
-  const shopId = String(raw.shop_id || "").trim();
   const shopName = String(raw.shop_name || "Unknown").replace(/[\\/:*?"<>|]/g, "_").trim();
-  const r2Key = `tiktok/awb/${shopName}/${orderId}.pdf`;
 
+  const orbitKey = `tiktok/awb/${shopName}/${orderId}.pdf`;
   if (c.env.R2_BUCKET) {
-    const cachedObj = await c.env.R2_BUCKET.get(r2Key);
+    const cachedObj = await c.env.R2_BUCKET.get(orbitKey);
     if (cachedObj) {
       const headers = new Headers();
       headers.set("Content-Type", "application/pdf");
@@ -1083,6 +1082,43 @@ tiktokRoutes.get("/orders/:id/awb-pdf", async (c) => {
     }
   }
 
+  if (c.env.IB_R2_BUCKET) {
+    const ibKeys = [
+      `Tiktok AWB/${shopName}/${orderId}.pdf`,
+      `Tiktok AWB/Unknown Shop/${orderId}.pdf`,
+      orbitKey,
+    ];
+    for (const key of ibKeys) {
+      const ibObj = await c.env.IB_R2_BUCKET.get(key);
+      if (ibObj) {
+        const headers = new Headers();
+        headers.set("Content-Type", "application/pdf");
+        headers.set("Content-Disposition", `inline; filename="${orderId}.pdf"`);
+        return new Response(ibObj.body, { status: 200, headers });
+      }
+    }
+  }
+
+  return c.json(
+    { error: `AWB PDF not found in storage for order ${orderId} (${shopName}).` },
+    404
+  );
+});
+
+// POST /api/orders/retail-tiktok/orders/:id/generate-awb
+// Ships package on TikTok Open API if tracking number is missing, updates DB + KV, returns order (no PDF opened)
+tiktokRoutes.post("/orders/:id/generate-awb", async (c) => {
+  const orderId = c.req.param("id");
+  const existing = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+    filters: { id: orderId },
+    single: true,
+  });
+  if (!existing) {
+    return c.json({ error: "TikTok order not found." }, 404);
+  }
+
+  const raw = safeParseJson<Record<string, unknown>>(existing.raw_data, {});
+  const shopId = String(raw.shop_id || "").trim();
   if (!shopId) {
     return c.json({ error: "Shop ID missing on this TikTok order." }, 400);
   }
@@ -1102,21 +1138,13 @@ tiktokRoutes.get("/orders/:id/awb-pdf", async (c) => {
   if (!shopAuth?.access_token) {
     return c.json({ error: "TikTok shop access token not found." }, 400);
   }
-
-  const appKey = String(
-    apiRows?.find((r) => r.id === "Tiktok_App_Key")?.key || ""
-  ).trim();
-  const appSecret = String(
-    apiRows?.find((r) => r.id === "Tiktok_App_Secret")?.key || ""
-  ).trim();
+  const appKey = String(apiRows?.find((r) => r.id === "Tiktok_App_Key")?.key || "").trim();
+  const appSecret = String(apiRows?.find((r) => r.id === "Tiktok_App_Secret")?.key || "").trim();
   if (!appKey || !appSecret) {
     return c.json({ error: "TikTok API credentials not configured." }, 400);
   }
 
-  const pkgList = Array.isArray(raw.package_list) ? raw.package_list : [];
-  let pkgId = String((pkgList[0] as Record<string, unknown> | undefined)?.id || "").trim();
-
-  if (!pkgId) {
+  const fetchLatestTikTokOrder = async () => {
     const orderPath = "/order/202309/orders";
     const orderParams: Record<string, string> = {
       app_key: appKey,
@@ -1124,73 +1152,100 @@ tiktokRoutes.get("/orders/:id/awb-pdf", async (c) => {
       ids: orderId,
     };
     if (shopAuth.shop_cipher) orderParams.shop_cipher = shopAuth.shop_cipher;
-    const orderSign = await generateTikTokSignature(orderPath, orderParams, appSecret);
+    const sign = await generateTikTokSignature(orderPath, orderParams, appSecret);
     const qs = Object.entries(orderParams)
       .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
-      .concat(`sign=${orderSign}`)
+      .concat(`sign=${sign}`)
       .join("&");
     const ordRes = await fetch(`https://open-api.tiktokglobalshop.com${orderPath}?${qs}`, {
-      headers: { "x-tts-access-token": shopAuth.access_token },
+      headers: { "x-tts-access-token": shopAuth.access_token! },
     });
     const ordJson = (await ordRes.json().catch(() => ({}))) as {
-      data?: { orders?: Array<{ packages?: Array<{ id?: string }> }> };
+      data?: { orders?: Array<Record<string, unknown>> };
     };
-    pkgId = String(ordJson.data?.orders?.[0]?.packages?.[0]?.id || "").trim();
-  }
-
-  if (!pkgId) {
-    return c.json({ error: "No package ID found for this order (AWB not created yet)." }, 404);
-  }
-
-  const docPath = `/fulfillment/202309/packages/${pkgId}/shipping_documents`;
-  const docParams: Record<string, string> = {
-    app_key: appKey,
-    timestamp: Math.floor(Date.now() / 1000).toString(),
-    document_type: "SHIPPING_LABEL_AND_PACKING_SLIP",
-    document_size: "A6",
-    document_format: "PDF",
-  };
-  if (shopAuth.shop_cipher) docParams.shop_cipher = shopAuth.shop_cipher;
-  const docSign = await generateTikTokSignature(docPath, docParams, appSecret);
-  const docQs = Object.entries(docParams)
-    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
-    .concat(`sign=${docSign}`)
-    .join("&");
-
-  const docRes = await fetch(`https://open-api.tiktokglobalshop.com${docPath}?${docQs}`, {
-    headers: { "x-tts-access-token": shopAuth.access_token },
-  });
-  const docJson = (await docRes.json().catch(() => ({}))) as {
-    code?: number;
-    message?: string;
-    data?: { doc_url?: string };
+    return ordJson.data?.orders?.[0] || null;
   };
 
-  if (docJson.code !== 0 || !docJson.data?.doc_url) {
+  let detail = await fetchLatestTikTokOrder();
+  let trackingNumber = String(detail?.tracking_number || raw.tracking_number || "").trim();
+  let packages = Array.isArray(detail?.packages)
+    ? (detail!.packages as Array<Record<string, unknown>>)
+    : Array.isArray(raw.package_list)
+      ? (raw.package_list as Array<Record<string, unknown>>)
+      : [];
+  const packageId = String(packages[0]?.id || "").trim();
+  const ttStatus = String(detail?.status || raw.actual_status || "").toUpperCase();
+
+  if (!trackingNumber && packageId && (ttStatus === "AWAITING_SHIPMENT" || !ttStatus)) {
+    const shipPath = `/fulfillment/202309/packages/${packageId}/ship`;
+    const shipParams: Record<string, string> = {
+      app_key: appKey,
+      timestamp: Math.floor(Date.now() / 1000).toString(),
+      ...(shopAuth.shop_cipher ? { shop_cipher: shopAuth.shop_cipher } : {}),
+    };
+    const shipBody = { handover_method: "PICKUP" };
+    const shipSign = await generateTikTokSignature(shipPath, shipParams, appSecret, shipBody);
+    const shipQs = new URLSearchParams({ ...shipParams, sign: shipSign }).toString();
+    const shipRes = await fetch(`https://open-api.tiktokglobalshop.com${shipPath}?${shipQs}`, {
+      method: "POST",
+      headers: {
+        "x-tts-access-token": shopAuth.access_token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(shipBody),
+    });
+    const shipJson = (await shipRes.json().catch(() => ({}))) as {
+      code?: number;
+      message?: string;
+    };
+    if (!shipRes.ok || (shipJson.code !== undefined && shipJson.code !== 0)) {
+      return c.json(
+        { error: shipJson.message || `TikTok ship failed (code ${shipJson.code ?? shipRes.status}).` },
+        502
+      );
+    }
+    const refreshed = await fetchLatestTikTokOrder();
+    if (refreshed) {
+      detail = refreshed;
+      trackingNumber = String(refreshed.tracking_number || "").trim();
+      if (Array.isArray(refreshed.packages)) {
+        packages = refreshed.packages as Array<Record<string, unknown>>;
+      }
+    }
+  }
+
+  if (!trackingNumber) {
     return c.json(
-      { error: docJson.message || "Failed to retrieve AWB PDF from TikTok." },
-      400
+      { error: "TikTok did not return a tracking number yet. Please try again in a moment." },
+      409
     );
   }
 
-  const pdfRes = await fetch(docJson.data.doc_url);
-  if (!pdfRes.ok) {
-    return c.json({ error: "Failed to download AWB PDF document." }, 502);
-  }
-  const pdfBytes = await pdfRes.arrayBuffer();
+  const now = Date.now();
+  const nextRaw: Record<string, unknown> = {
+    ...raw,
+    tracking_number: trackingNumber,
+    package_list: packages,
+    ...(detail?.status ? { actual_status: detail.status } : {}),
+    ...(detail?.shipping_provider ? { shipping_provider: detail.shipping_provider } : {}),
+  };
 
-  if (c.env.R2_BUCKET) {
-    await c.env.R2_BUCKET.put(r2Key, pdfBytes, {
-      httpMetadata: { contentType: "application/pdf" },
-    }).catch(() => {});
-  }
-
-  return new Response(pdfBytes, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/pdf",
-      "Content-Disposition": `inline; filename="${orderId}.pdf"`,
+  const updated = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+    method: "PATCH",
+    filters: { id: orderId },
+    body: {
+      raw_data: JSON.stringify(nextRaw),
+      updated_at: now,
     },
+    single: true,
+  });
+
+  await invalidateTiktokOrdersCache(c.env);
+
+  return c.json({
+    ok: true,
+    tracking_number: trackingNumber,
+    order: updated ? normalizeOrder(updated) : undefined,
   });
 });
 

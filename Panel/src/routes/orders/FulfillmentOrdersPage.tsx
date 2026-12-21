@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { generateFulfillmentPrintDocument } from "@/lib/fulfillmentPrint";
 import { CollectFulfillmentPanel } from "./FulfillmentReturnsPage";
 import { FulfillmentMapPanel } from "./FulfillmentMapPanel";
 import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -17,7 +18,7 @@ import {
   IconSearch,
   IconTrash,
 } from "@tabler/icons-react";
-import { PasswordInput } from "@mantine/core";
+import { Alert, PasswordInput } from "@mantine/core";
 import { lookupSingaporePin } from "../../lib/geocode";
 import {
   ActionIcon,
@@ -57,6 +58,7 @@ import {
   fetchOrdersSetting,
   updateNonSalesDo,
   updateOrderFulfillment,
+  verifyOwnPassword,
   type OrderNonSalesRecord,
   type OrderRecord,
 } from "@/lib/api";
@@ -65,6 +67,7 @@ import {
   generateB2BPdfBlobUrl,
   generateB2CDoAndOrPdfBlobUrl,
   generateCustomPrintPackPdfBlobUrl,
+  generateMergedConsignmentDoAndCoPdfBlobUrl,
   generateMergedDoAndInvPdfBlobUrl,
   generateNonSalesPdfBlobUrl,
   generateOriginalPoPdfBlobUrl,
@@ -162,6 +165,10 @@ export function ManageFulfillmentPage() {
   const [overwriteOrder, setOverwriteOrder] = useState<OrderRecord | null>(null);
   const [overwriteStage, setOverwriteStage] = useState<FulfillmentStage>("Ready to Pick");
   const [overwriteHandler, setOverwriteHandler] = useState("");
+  const [overwriteConfirmChecked, setOverwriteConfirmChecked] = useState(false);
+  const [overwritePassword, setOverwritePassword] = useState("");
+  const [overwritePasswordError, setOverwritePasswordError] = useState("");
+  const [isVerifyingOverwrite, setIsVerifyingOverwrite] = useState(false);
   const [confirmDeliveryOrder, setConfirmDeliveryOrder] = useState<OrderRecord | null>(null);
   const [confirmDeliveryHandler, setConfirmDeliveryHandler] = useState("");
   const [confirmDeliveryItems, setConfirmDeliveryItems] = useState<
@@ -372,15 +379,27 @@ export function ManageFulfillmentPage() {
       }>({ queryKey: ["orders", "fulfillment"] });
       const prevConfirmOrder = confirmDeliveryOrder;
 
-      queryClient.setQueriesData<{
-        orders: OrderRecord[];
-        total: number;
-        page: number;
-        limit: number;
-        total_pages: number;
-      }>({ queryKey: ["orders", "fulfillment"] }, (old) => {
-        if (!old || !Array.isArray(old.orders)) return old;
-        return {
+      for (const [qKey, old] of prevList) {
+        if (!old || !Array.isArray(old.orders)) continue;
+        const qTab = Array.isArray(qKey) ? qKey[2] : undefined;
+        const movesOutOfPending =
+          qTab === "Pending" && vars.fulfillment_status === "Delivered";
+        const movesOutOfDelivered =
+          qTab === "Delivered" &&
+          Boolean(vars.fulfillment_status) &&
+          vars.fulfillment_status !== "Delivered";
+
+        if (movesOutOfPending || movesOutOfDelivered) {
+          const hadTarget = old.orders.some((o) => o.doc_number === vars.docNumber);
+          queryClient.setQueryData(qKey, {
+            ...old,
+            orders: old.orders.filter((o) => o.doc_number !== vars.docNumber),
+            total: hadTarget ? Math.max(0, Number(old.total || 0) - 1) : old.total,
+          });
+          continue;
+        }
+
+        queryClient.setQueryData(qKey, {
           ...old,
           orders: old.orders.map((o) => {
             if (o.doc_number !== vars.docNumber) return o;
@@ -401,30 +420,30 @@ export function ManageFulfillmentPage() {
               ...(vars.buyer_details
                 ? { buyer_details: { ...(o.buyer_details || {}), ...vars.buyer_details } }
                 : {}),
-                  ...(vars.fulfillment_status === "Delivered"
-                    ? {
-                        pod_details: {
-                          ...(o.pod_details || {}),
-                          delivered_at: o.pod_details?.delivered_at || Date.now(),
-                          ...(vars.proof_photos_base64 && vars.proof_photos_base64.length > 0
-                            ? {
-                                signed_paper_img: vars.proof_photos_base64[0],
-                                ...(vars.proof_photos_base64.length > 1
-                                  ? {
-                                      supporting_images: [
-                                        ...(o.pod_details?.supporting_images || []),
-                                        ...vars.proof_photos_base64.slice(1),
-                                      ],
-                                    }
-                                  : {}),
-                              }
-                            : {}),
-                          ...(optimisticDiscrepancies.length > 0
-                            ? { discrepancies: optimisticDiscrepancies }
-                            : {}),
-                        },
-                      }
-                    : {}),
+              ...(vars.fulfillment_status === "Delivered"
+                ? {
+                    pod_details: {
+                      ...(o.pod_details || {}),
+                      delivered_at: o.pod_details?.delivered_at || Date.now(),
+                      ...(vars.proof_photos_base64 && vars.proof_photos_base64.length > 0
+                        ? {
+                            signed_paper_img: vars.proof_photos_base64[0],
+                            ...(vars.proof_photos_base64.length > 1
+                              ? {
+                                  supporting_images: [
+                                    ...(o.pod_details?.supporting_images || []),
+                                    ...vars.proof_photos_base64.slice(1),
+                                  ],
+                                }
+                              : {}),
+                          }
+                        : {}),
+                      ...(optimisticDiscrepancies.length > 0
+                        ? { discrepancies: optimisticDiscrepancies }
+                        : {}),
+                    },
+                  }
+                : {}),
               ref_document: {
                 ...(o.ref_document || {}),
                 ...(vars.deliver_method ? { deliver_method: vars.deliver_method } : {}),
@@ -434,8 +453,8 @@ export function ManageFulfillmentPage() {
               },
             };
           }),
-        };
-      });
+        });
+      }
 
       setOverwriteOrder(null);
       setConfirmDeliveryOrder(null);
@@ -591,51 +610,20 @@ export function ManageFulfillmentPage() {
       if (viewer?.blobUrl) {
         URL.revokeObjectURL(viewer.blobUrl);
       }
-      if (
-        order.channel === "Non-Sales" ||
-        order.doc_number.startsWith("NSO") ||
-        order.doc_number.startsWith("SOV-DO-")
-      ) {
-        setViewer({ title: `Delivery Order — ${order.doc_number}`, blobUrl: null, loading: true });
-        const res = await fetchNonSalesDos({ search: order.doc_number });
-        const found =
-          (res.items || []).find((r) => r.do_number === order.doc_number) || res.items?.[0];
-        if (!found) throw new Error("Non-Sales Order not found.");
-        const blobUrl = await generateNonSalesPdfBlobUrl(found, "DO");
-        setViewer({
-          title: `Delivery Order — ${found.do_number}`,
-          blobUrl,
-          loading: false,
-        });
-        return;
-      }
       setViewer({
         title:
           order.channel === "B2C"
             ? `DO & OR — ${order.doc_number}`
-            : `Print Document — ${order.po_number}`,
+            : `Print Document — ${order.po_number || order.doc_number}`,
         blobUrl: null,
         loading: true,
       });
       const snapshotOrder = snapshotOrderForPdf(order);
-      if (order.channel === "B2C") {
-        const blobUrl = await generateB2CDoAndOrPdfBlobUrl(snapshotOrder, mark);
-        setViewer({
-          title: `DO & OR — ${order.doc_number}`,
-          blobUrl,
-          loading: false,
-        });
-        return;
-      }
       const printCfg = ordersSettingQuery.data?.setting?.b2b_print_config;
-      const blobUrl = printCfg?.enabled
-        ? await generateCustomPrintPackPdfBlobUrl([{ order: snapshotOrder, mark }], printCfg)
-        : snapshotOrder.ref_document?.po_snapshot_urls?.length
-          ? await generateCustomPrintPackPdfBlobUrl([{ order: snapshotOrder, mark }], null)
-          : await generateMergedDoAndInvPdfBlobUrl(snapshotOrder);
+      const result = await generateFulfillmentPrintDocument(snapshotOrder, mark, printCfg);
       setViewer({
-        title: `Print Document — ${order.po_number}`,
-        blobUrl,
+        title: result.title,
+        blobUrl: result.blobUrl,
         loading: false,
       });
     } catch (err) {
@@ -903,6 +891,9 @@ export function ManageFulfillmentPage() {
     const current = (order.fulfillment_status || "Ready to Pick") as FulfillmentStage;
     setOverwriteStage(FULFILLMENT_STAGES.includes(current) ? current : "Ready to Pick");
     setOverwriteHandler(order.last_handled_by || actorName);
+    setOverwriteConfirmChecked(false);
+    setOverwritePassword("");
+    setOverwritePasswordError("");
     setOverwriteOrder(order);
   };
 
@@ -1544,58 +1535,133 @@ export function ManageFulfillmentPage() {
       {/* Overwrite Fulfillment Status Modal */}
       <Modal
         opened={Boolean(overwriteOrder)}
-        onClose={() => setOverwriteOrder(null)}
+        onClose={() => {
+          setOverwriteOrder(null);
+          setOverwriteConfirmChecked(false);
+          setOverwritePassword("");
+          setOverwritePasswordError("");
+        }}
         title={`Overwrite Fulfillment Status — ${overwriteOrder?.po_number || ""}`}
         size="sm"
         centered
       >
-        {overwriteOrder && (
-          <Stack gap="sm">
-            <Select
-              label="Fulfillment Status"
-              data={FULFILLMENT_STAGES}
-              value={overwriteStage}
-              onChange={(val) => {
-                if (val) setOverwriteStage(val as FulfillmentStage);
-              }}
-            />
-            <TextInput
-              label="Handled By"
-              placeholder="Picker / Driver / Operator name"
-              value={overwriteHandler}
-              onChange={(e) => setOverwriteHandler(e.currentTarget.value)}
-            />
-            <Group justify="flex-end" mt="xs">
-              <Button variant="default" onClick={() => setOverwriteOrder(null)}>
-                Cancel
-              </Button>
-              <Button
-                loading={updateFulfillmentMutation.isPending}
-                onClick={() => {
-                  if (
-                    overwriteStage === "Delivered" &&
-                    overwriteOrder.fulfillment_status !== "Delivered"
-                  ) {
-                    openConfirmDeliveryModal(
-                      overwriteOrder,
-                      overwriteHandler.trim() || actorName
-                    );
-                    return;
-                  }
-                  updateFulfillmentMutation.mutate({
-                    docNumber: overwriteOrder.doc_number,
-                    fulfillment_status: overwriteStage,
-                    last_handled_by: overwriteHandler.trim() || actorName,
-                  });
-                }}
-              >
-                {overwriteStage === "Delivered" && overwriteOrder.fulfillment_status !== "Delivered"
-                  ? "Next: Confirm Delivery"
-                  : "Save Status"}
-              </Button>
-            </Group>
-          </Stack>
-        )}
+        {overwriteOrder &&
+          (() => {
+            const fromDelivered = overwriteOrder.fulfillment_status === "Delivered";
+            const toDelivered = overwriteStage === "Delivered";
+            const isBigDeliveredTransition =
+              (fromDelivered && !toDelivered) || (!fromDelivered && toDelivered);
+            return (
+              <Stack gap="sm">
+                <Select
+                  label="Fulfillment Status"
+                  data={FULFILLMENT_STAGES}
+                  value={overwriteStage}
+                  onChange={(val) => {
+                    if (val) {
+                      setOverwriteStage(val as FulfillmentStage);
+                      setOverwriteConfirmChecked(false);
+                      setOverwritePasswordError("");
+                    }
+                  }}
+                />
+                <TextInput
+                  label="Handled By"
+                  placeholder="Picker / Driver / Operator name"
+                  value={overwriteHandler}
+                  onChange={(e) => setOverwriteHandler(e.currentTarget.value)}
+                />
+                {isBigDeliveredTransition && (
+                  <Stack gap="xs">
+                    <Alert
+                      color="orange"
+                      variant="light"
+                      icon={<IconAlertTriangle size={16} />}
+                      title="Confirmation & Password Required"
+                    >
+                      <Text size="xs">
+                        {fromDelivered
+                          ? "This order is already Delivered (GDN attached). Changing it back will move it out of the Delivered tab and reopen fulfillment."
+                          : "Marking this order as Delivered is a final step and will move it to the Delivered tab."}
+                      </Text>
+                    </Alert>
+                    <Checkbox
+                      size="xs"
+                      label="I confirm I want to overwrite this Delivered status"
+                      checked={overwriteConfirmChecked}
+                      onChange={(e) => setOverwriteConfirmChecked(e.currentTarget.checked)}
+                    />
+                    <PasswordInput
+                      size="xs"
+                      label="Re-enter Your Password"
+                      placeholder="Enter account password to authorize"
+                      value={overwritePassword}
+                      error={overwritePasswordError}
+                      onChange={(e) => {
+                        setOverwritePassword(e.currentTarget.value);
+                        if (overwritePasswordError) setOverwritePasswordError("");
+                      }}
+                    />
+                  </Stack>
+                )}
+                <Group justify="flex-end" mt="xs">
+                  <Button
+                    variant="default"
+                    onClick={() => {
+                      setOverwriteOrder(null);
+                      setOverwriteConfirmChecked(false);
+                      setOverwritePassword("");
+                      setOverwritePasswordError("");
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    loading={updateFulfillmentMutation.isPending || isVerifyingOverwrite}
+                    disabled={
+                      isBigDeliveredTransition &&
+                      (!overwriteConfirmChecked || !overwritePassword.trim())
+                    }
+                    onClick={async () => {
+                      if (isBigDeliveredTransition) {
+                        if (!overwriteConfirmChecked) return;
+                        if (!overwritePassword.trim()) {
+                          setOverwritePasswordError("Password is required.");
+                          return;
+                        }
+                        setIsVerifyingOverwrite(true);
+                        try {
+                          await verifyOwnPassword(overwritePassword);
+                        } catch (err) {
+                          setOverwritePasswordError(
+                            err instanceof Error ? err.message : "Incorrect password."
+                          );
+                          setIsVerifyingOverwrite(false);
+                          return;
+                        }
+                        setIsVerifyingOverwrite(false);
+                      }
+
+                      if (toDelivered && !fromDelivered) {
+                        openConfirmDeliveryModal(
+                          overwriteOrder,
+                          overwriteHandler.trim() || actorName
+                        );
+                        return;
+                      }
+                      updateFulfillmentMutation.mutate({
+                        docNumber: overwriteOrder.doc_number,
+                        fulfillment_status: overwriteStage,
+                        last_handled_by: overwriteHandler.trim() || actorName,
+                      });
+                    }}
+                  >
+                    {toDelivered && !fromDelivered ? "Next: Confirm Delivery" : "Save Status"}
+                  </Button>
+                </Group>
+              </Stack>
+            );
+          })()}
       </Modal>
 
       {/* Confirm Delivery Modal — Item Quantities + Multi-Image Upload / Paste Mode or Password */}

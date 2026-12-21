@@ -128,6 +128,8 @@ buyerListingRoutes.get("/catalog", async (c) => {
     .map((r) => {
       const brand = String(r.brand || "").trim();
       if (brand) brandSet.add(brand);
+      const rawLand = r.land_price ?? r.cost_price;
+      const rawMarket = r.market_price;
       return {
         id: String(r.id || "").trim(),
         sku: String(r.sku || "").trim(),
@@ -135,8 +137,9 @@ buyerListingRoutes.get("/catalog", async (c) => {
         brand,
         uom: String(r.uom || "CTN").trim(),
         pack_size: String(r.pack_size || "").trim(),
-        cost_price: null,
-        market_price: null,
+        cost_price: rawLand != null && Number.isFinite(Number(rawLand)) ? Number(rawLand) : null,
+        market_price:
+          rawMarket != null && Number.isFinite(Number(rawMarket)) ? Number(rawMarket) : null,
       };
     })
     .filter((p) => p.sku)
@@ -531,12 +534,18 @@ buyerListingRoutes.post("/quick-register", async (c) => {
   const buyerSku = typeof body.buyer_sku === "string" ? body.buyer_sku.trim() : "";
   const uom = typeof body.uom === "string" && body.uom.trim() ? body.uom.trim() : "CTN";
   const packSize = typeof body.pack_size === "string" ? body.pack_size.trim() : "";
+  const listingType =
+    typeof body.listing_type === "string" && body.listing_type.trim()
+      ? body.listing_type.trim()
+      : "Permanent";
   const buyerPrice = toNullableNumber(body.buyer_price);
+  const costPriceInput = toNullableNumber(body.cost_price);
+  const marketPriceInput = toNullableNumber(body.market_price);
   const actionBy =
     typeof body.action_by === "string" && body.action_by ? body.action_by : "Operator";
 
-  if (!buyerId || !productSku) {
-    return c.json({ error: "Buyer and Product SKU are required." }, 400);
+  if (!buyerId || !productSku || !buyerSku) {
+    return c.json({ error: "Buyer, Product SKU, and Buyer SKU are required." }, 400);
   }
 
   const now = Date.now();
@@ -600,6 +609,18 @@ buyerListingRoutes.post("/quick-register", async (c) => {
 
   const resolvedName = productName || productSku;
   const quickProductId = await resolveCatalogProductId(c.env, body.product_id, productSku);
+  let resolvedCostPrice = costPriceInput;
+  if (resolvedCostPrice == null) {
+    const catRows = await supabaseQuery<Array<{ land_price?: number | null; cost_price?: number | null }>>(
+      c.env,
+      "catalog_products",
+      { filters: { sku: productSku }, limit: 1 }
+    );
+    const catLand = catRows?.[0]?.land_price ?? catRows?.[0]?.cost_price;
+    if (catLand != null) {
+      resolvedCostPrice = toNullableNumber(catLand);
+    }
+  }
   const id = `BPSI_${targetSheet.id}_${productSku}_permanent_${now.toString(36)}`;
   const initialLogs: PriceLogEntry[] = [
     {
@@ -622,12 +643,12 @@ buyerListingRoutes.post("/quick-register", async (c) => {
         product_sku: productSku,
         product_name: resolvedName,
         buyer_sku: buyerSku,
-        cost_price: null,
+        cost_price: resolvedCostPrice,
         buyer_price: buyerPrice,
-        market_price: null,
+        market_price: marketPriceInput,
         uom,
         pack_size: packSize,
-        listing_type: "Permanent",
+        listing_type: listingType,
         status: "active",
         price_logs: initialLogs,
         created_at: now,

@@ -387,3 +387,23 @@ export async function setDriverJobActive(
   }
   return res.json();
 }
+
+export interface DriverRouteLeg {
+  positions: Array<[number, number]>;
+  distance_km: number;
+  duration_min: number;
+}
+
+export async function fetchDriverRoadRoutes(
+  legs: Array<{ start: { lat: number; lng: number }; end: { lat: number; lng: number } }>
+): Promise<Array<DriverRouteLeg | null>> {
+  if (legs.length === 0) return [];
+  const res = await fetch(`${WORKER_URL}/api/driver/route`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ legs }),
+  });
+  if (!res.ok) return legs.map(() => null);
+  const data = (await res.json()) as { legs?: Array<DriverRouteLeg | null> };
+  return Array.isArray(data?.legs) ? data.legs : legs.map(() => null);
+}

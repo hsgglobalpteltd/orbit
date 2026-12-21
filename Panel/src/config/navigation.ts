@@ -27,7 +27,7 @@ export const NAV_SECTIONS: NavSection[] = [
     id: "home",
     label: "Dashboard",
     icon: IconLayoutDashboard,
-    links: [{ label: "Overview", to: "/" }],
+    links: [{ label: "Pending Task", to: "/" }],
   },
   {
     id: "orders",

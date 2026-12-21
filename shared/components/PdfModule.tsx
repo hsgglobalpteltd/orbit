@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import {
   Box,
   Center,
@@ -33,6 +33,7 @@ export interface PdfModuleProps {
   size?: ModalProps["size"];
   height?: string;
   fullScreen?: boolean;
+  onPrint?: () => void;
 }
 
 /**
@@ -56,8 +57,23 @@ export function PdfModule({
   size = "xl",
   height = "80vh",
   fullScreen = false,
+  onPrint,
 }: PdfModuleProps) {
   const srcUrl = blobUrl ?? pdfUrl ?? null;
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const onPrintRef = useRef(onPrint);
+  onPrintRef.current = onPrint;
+
+  useEffect(() => {
+    if (!opened || !srcUrl) return;
+    const handlePrint = () => {
+      onPrintRef.current?.();
+    };
+    window.addEventListener("afterprint", handlePrint);
+    return () => {
+      window.removeEventListener("afterprint", handlePrint);
+    };
+  }, [opened, srcUrl]);
   const hasTabs = Boolean(tabs && tabs.length > 0);
   const headerNode = hasTabs ? (
     <Tabs
@@ -115,9 +131,21 @@ export function PdfModule({
             </Center>
           ) : srcUrl ? (
             <iframe
+              ref={iframeRef}
               src={srcUrl}
               title={typeof title === "string" && iframeTitle === "Document Preview" ? title : iframeTitle}
               style={{ width: "100%", height: "100%", border: 0, display: "block" }}
+              onLoad={() => {
+                try {
+                  const win = iframeRef.current?.contentWindow;
+                  if (!win) return;
+                  const handleIframePrint = () => onPrintRef.current?.();
+                  win.addEventListener("afterprint", handleIframePrint);
+                  win.addEventListener("beforeprint", handleIframePrint);
+                } catch {
+                  // Cross-origin iframe; parent afterprint handles fallback
+                }
+              }}
             />
           ) : (
             <Center h="100%" p="xl">

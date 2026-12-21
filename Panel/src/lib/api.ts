@@ -1,6 +1,8 @@
 import { getAuthToken, getOrCreateSessionId, type SessionUser } from "./session";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+const API_BASE =
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV ? "" : "https://orbit.hsgglobalpteltd.workers.dev");
 
 export class ApiError extends Error {
   status: number;
@@ -946,6 +948,8 @@ export interface ParsePoResponse {
     product_name: string;
     uom: string;
     pack_size: string;
+    cost_price?: number | null;
+    market_price?: number | null;
   }>;
   has_listing_sheet?: boolean;
   sheet_count?: number;
@@ -1582,10 +1586,13 @@ export function quickRegisterBuyerListingItem(payload: {
   buyer_name?: string;
   product_sku: string;
   product_name?: string;
-  buyer_sku?: string;
+  buyer_sku: string;
+  cost_price?: number | null;
   buyer_price?: number | null;
+  market_price?: number | null;
   uom?: string;
   pack_size?: string;
+  listing_type?: string;
   action_by?: string;
 }) {
   return apiFetch<{
@@ -2918,6 +2925,16 @@ export async function fetchTiktokAwbBlobUrl(orderId: string): Promise<string> {
   return URL.createObjectURL(blob);
 }
 
+export function generateTiktokOrderAwb(orderId: string) {
+  return apiFetch<{
+    ok: boolean;
+    tracking_number: string;
+    order?: TiktokOrderRecord;
+  }>(`/api/orders/retail-tiktok/orders/${encodeURIComponent(orderId)}/generate-awb`, {
+    method: "POST",
+  });
+}
+
 export interface ConsignmentSheetRecord {
   id: string;
   name: string;
@@ -3009,6 +3026,7 @@ export interface ConsignmentOrderRecord {
     fulfillment_status?: string;
     delivered_at?: number;
     driver_name?: string;
+    notes?: Array<{ text: string; by: string; at: number }>;
     [key: string]: unknown;
   };
   remark: string;
@@ -3166,6 +3184,23 @@ export function completeConsignmentOrder(id: string) {
   return apiFetch<{ order: ConsignmentOrderRecord }>(
     `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}/complete`,
     { method: "POST" }
+  );
+}
+
+export function revokeConsignmentDo(id: string) {
+  return apiFetch<{ order: ConsignmentOrderRecord }>(
+    `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}/revoke-do`,
+    { method: "POST" }
+  );
+}
+
+export function addConsignmentOrderNote(id: string, note: string) {
+  return apiFetch<{ order: ConsignmentOrderRecord }>(
+    `/api/orders/trade-consignment/orders/${encodeURIComponent(id)}/note`,
+    {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }
   );
 }
 

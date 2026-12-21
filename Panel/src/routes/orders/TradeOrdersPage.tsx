@@ -10,6 +10,10 @@ import { PdfModule } from "../../../../shared/components/PdfModule";
 import { TablePaginationFooter } from "../../../../shared/components/DataTable";
 import { ExpandableSearchInput } from "../../../../shared/components/ExpandableSearchInput";
 import { ReturnOrdersPanel } from "./ReturnOrdersPage";
+import {
+  PoListingReviewModal,
+  type PoListingCatalogProduct,
+} from "@/components/PoListingReviewModal";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useDebouncedValue } from "@mantine/hooks";
 import {
@@ -265,13 +269,22 @@ export function TradeOrdersPage() {
   // Upload PO OCR & Multi-PO Draft state
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const uploadPdfBlobUrl = useMemo(() => {
+    if (!uploadFile) return null;
+    return URL.createObjectURL(uploadFile);
+  }, [uploadFile]);
+
+  useEffect(() => {
+    return () => {
+      if (uploadPdfBlobUrl) URL.revokeObjectURL(uploadPdfBlobUrl);
+    };
+  }, [uploadPdfBlobUrl]);
   const [selectedBuyerId, setSelectedBuyerId] = useState<string | null>(null);
   const [isParsingPo, setIsParsingPo] = useState(false);
   const [draftPos, setDraftPos] = useState<DraftPoState[]>([]);
   const [activeDraftIdx, setActiveDraftIdx] = useState(0);
-  const [catalogProducts, setCatalogProducts] = useState<
-    Array<{ sku: string; product_name: string; uom: string; pack_size: string }>
-  >([]);
+  const [catalogProducts, setCatalogProducts] = useState<PoListingCatalogProduct[]>([]);
+  const [listingReviewOpen, setListingReviewOpen] = useState(false);
   const [saveAddrChainId, setSaveAddrChainId] = useState<string | null>(null);
   const [saveAddrLocType, setSaveAddrLocType] = useState<"Outlet" | "DC">("Outlet");
   const [isSavingNewAddr, setIsSavingNewAddr] = useState(false);
@@ -690,7 +703,9 @@ export function TradeOrdersPage() {
       bill_to: buyer?.buyer_name || "",
       billing_address: billingAddr?.address || "",
       payment_terms: termsLabel,
-      items: (draft.items || []).map((it) => {
+      items: (draft.items || [])
+        .filter((it) => !it.exclude_from_do)
+        .map((it) => {
         const sku = String(it.sku || "").trim();
         const rawPack = Number(it.packing || 1);
         const rawTax = String((it as { tax_type?: string }).tax_type || "SR9");
@@ -883,7 +898,18 @@ export function TradeOrdersPage() {
         }
       );
 
-      if (unifiedPoMode !== "upload") {
+      if (unifiedPoMode === "upload") {
+        const remaining = draftPos.filter((_, i) => i !== activeDraftIdx);
+        if (remaining.length > 0 && selectedBuyerId) {
+          const nextIdx = Math.min(activeDraftIdx, remaining.length - 1);
+          setDraftPos(remaining);
+          setActiveDraftIdx(nextIdx);
+          setUnifiedPoInitialValue(buildDraftInitialValue(remaining[nextIdx], selectedBuyerId));
+        } else {
+          setUnifiedPoOpen(false);
+          resetUploadModal();
+        }
+      } else {
         setUnifiedPoOpen(false);
       }
       return { prevQueries, tempDoc: optimisticOrder.doc_number };
@@ -903,21 +929,6 @@ export function TradeOrdersPage() {
       );
       queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
       if (res.kind === "upload") {
-        const remaining = draftPos.filter((_, i) => i !== activeDraftIdx);
-        if (remaining.length > 0 && selectedBuyerId) {
-          const nextIdx = Math.min(activeDraftIdx, remaining.length - 1);
-          setDraftPos(remaining);
-          setActiveDraftIdx(nextIdx);
-          setUnifiedPoInitialValue(buildDraftInitialValue(remaining[nextIdx], selectedBuyerId));
-          notifications.show({
-            color: "green",
-            title: "PO Registered",
-            message: `Registered ${res.order.po_number}. Loaded next PO (${remaining.length} remaining).`,
-          });
-          return;
-        }
-        setUnifiedPoOpen(false);
-        resetUploadModal();
         notifications.show({
           color: "green",
           title: "PO Registered",
@@ -926,7 +937,6 @@ export function TradeOrdersPage() {
         return;
       }
 
-      setUnifiedPoOpen(false);
       setEditingOrderDocNumber(null);
       notifications.show({
         color: "green",
@@ -1464,18 +1474,50 @@ export function TradeOrdersPage() {
       }
       return updatedOrders;
     },
+    onMutate: async (drafts) => {
+      await queryClient.cancelQueries({ queryKey: ["orders", "B2B"] });
+      const prev = queryClient.getQueriesData<{ orders: OrderRecord[]; total: number }>({
+        queryKey: ["orders", "B2B"],
+      });
+      const draftByDoc = new Map(drafts.map((d) => [d.doc_number, d]));
+      queryClient.setQueriesData<{ orders: OrderRecord[]; total: number }>(
+        { queryKey: ["orders", "B2B"] },
+        (old) =>
+          old
+            ? {
+                ...old,
+                orders: old.orders.map((o) => {
+                  const d = draftByDoc.get(o.doc_number);
+                  if (!d) return o;
+                  return {
+                    ...o,
+                    ref_document: {
+                      ...(o.ref_document || {}),
+                      do_number: d.do_number.trim(),
+                      ...(flowMode === "final_to_finance" && !o.ref_document?.inv_number
+                        ? { inv_number: d.do_number.trim() }
+                        : {}),
+                    },
+                  };
+                }),
+              }
+            : old
+      );
+      setBulkDoDrafts([]);
+      setSelectedDocNumbers([]);
+      return { prev };
+    },
     onSuccess: (orders) => {
       queryClient.invalidateQueries({ queryKey: ["orders", "B2B"] });
       queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
-      setBulkDoDrafts([]);
-      setSelectedDocNumbers([]);
       notifications.show({
         color: "green",
         title: flowMode === "final_to_finance" ? "DO's & INV's Generated" : "Delivery Orders Saved",
         message: `Processed ${orders.length} order${orders.length === 1 ? "" : "s"}.`,
       });
     },
-    onError: (err: Error) => {
+    onError: (err: Error, _v, ctx) => {
+      if (ctx?.prev) ctx.prev.forEach(([k, d]) => queryClient.setQueryData(k, d));
       notifications.show({
         color: "red",
         title: "Bulk Generate Failed",
@@ -1830,12 +1872,42 @@ export function TradeOrdersPage() {
       }
       return doRes;
     },
+    onMutate: async (payload) => {
+      await queryClient.cancelQueries({ queryKey: ["orders", "B2B"] });
+      const prev = queryClient.getQueriesData<{ orders: OrderRecord[]; total: number }>({
+        queryKey: ["orders", "B2B"],
+      });
+      queryClient.setQueriesData<{ orders: OrderRecord[]; total: number }>(
+        { queryKey: ["orders", "B2B"] },
+        (old) =>
+          old
+            ? {
+                ...old,
+                orders: old.orders.map((o) =>
+                  o.doc_number === payload.docNumber
+                    ? {
+                        ...o,
+                        ref_document: {
+                          ...(o.ref_document || {}),
+                          do_number: payload.doNumber,
+                          ...(flowMode === "final_to_finance" && !o.ref_document?.inv_number
+                            ? { inv_number: payload.doNumber }
+                            : {}),
+                        },
+                      }
+                    : o
+                ),
+              }
+            : old
+      );
+      setDoModalOrder(null);
+      return { prev };
+    },
     onSuccess: (res) => {
       void syncOrderDoSnapshot(res.order);
       queryClient.invalidateQueries({ queryKey: ["orders", "B2B"] });
       queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
       queryClient.invalidateQueries({ queryKey: ["million-do-queue"] });
-      setDoModalOrder(null);
       notifications.show({
         color: "green",
         title:
@@ -1846,7 +1918,8 @@ export function TradeOrdersPage() {
             : `DO ${res.order.ref_document?.do_number || ""} saved for ${res.order.po_number}.`,
       });
     },
-    onError: (err: Error) => {
+    onError: (err: Error, _v, ctx) => {
+      if (ctx?.prev) ctx.prev.forEach(([k, d]) => queryClient.setQueryData(k, d));
       notifyApiError(err, "Save DO Failed");
     },
   });
@@ -2096,6 +2169,11 @@ export function TradeOrdersPage() {
           message: "Could not detect any purchase orders in the uploaded PDF.",
         });
       } else {
+        const hasUnlistedItems = mapped.some((po) =>
+          (po.items || []).some(
+            (it) => !it.exclude_from_do && !String(it.sku || "").trim()
+          )
+        );
         if (mapped.some((p) => p.buyer_mismatch)) {
           const firstMismatch = mapped.find((p) => p.buyer_mismatch);
           notifications.show({
@@ -2107,7 +2185,13 @@ export function TradeOrdersPage() {
           notifications.show({
             color: "yellow",
             title: "No Listing Sheet",
-            message: `"${buyerObj?.buyer_name || "Selected buyer"}" has no listing sheet yet.`,
+            message: `"${buyerObj?.buyer_name || "Selected buyer"}" has no listing sheet yet. Review & register items below.`,
+          });
+        } else if (hasUnlistedItems) {
+          notifications.show({
+            color: "yellow",
+            title: "Unlisted Items Detected",
+            message: "Review extracted PO items and register or skip unlisted goods first.",
           });
         } else {
           notifications.show({
@@ -2116,13 +2200,17 @@ export function TradeOrdersPage() {
             message: `Extracted ${mapped.length} PO${mapped.length === 1 ? "" : "s"} from PDF.`,
           });
         }
-        // Close the small Upload PO modal and load directly into UnifiedOrderFormModal
         setUploadModalOpen(false);
         setUnifiedPoMode("upload");
         setEditingOrderDocNumber(null);
         setUnifiedActiveBuyerId(bId);
-        setUnifiedPoInitialValue(buildDraftInitialValue(mapped[0], bId));
-        setUnifiedPoOpen(true);
+        if (res.has_listing_sheet === false || hasUnlistedItems) {
+          // Open dedicated PO Listing Review Modal before UnifiedOrderFormModal
+          setListingReviewOpen(true);
+        } else {
+          setUnifiedPoInitialValue(buildDraftInitialValue(mapped[0], bId));
+          setUnifiedPoOpen(true);
+        }
       }
     } catch (err) {
       notifications.show({
@@ -5012,6 +5100,102 @@ export function TradeOrdersPage() {
         </Stack>
       </Modal>
 
+      {/* PO Listing Review Modal (Before Order Form when buyer has no sheet or unlisted goods) */}
+      <PoListingReviewModal
+        opened={listingReviewOpen}
+        buyerId={selectedBuyerId}
+        buyerName={selectedBuyer?.buyer_name || ""}
+        hasListingSheet={hasListingSheet !== false}
+        isCreatingSheet={isCreatingSheet}
+        onCreateListingSheet={handleCreateListingSheet}
+        draftPos={draftPos}
+        catalogProducts={catalogProducts}
+        actorName={actorName}
+        onRegisterItemSuccess={({
+          matchBuyerSku,
+          matchDescription,
+          sku,
+          product_name,
+          buyer_sku,
+          buyer_price,
+          pack_size,
+        }) => {
+          setHasListingSheet(true);
+          void queryClient.invalidateQueries({ queryKey: ["buyer-price-sheets"] });
+          const targetBuyerSku = matchBuyerSku.trim().toUpperCase();
+          const targetDesc = matchDescription.trim().toUpperCase();
+          setDraftPos((prev) =>
+            prev.map((po) => ({
+              ...po,
+              items: (po.items || []).map((it) => {
+                const sameBuyerSku =
+                  targetBuyerSku &&
+                  String(it.buyer_sku || "").trim().toUpperCase() === targetBuyerSku;
+                const sameDesc =
+                  !targetBuyerSku &&
+                  targetDesc &&
+                  String(it.description || it.product_name || "").trim().toUpperCase() ===
+                    targetDesc;
+                if (!sameBuyerSku && !sameDesc) return it;
+                const parsedPack = Number(String(pack_size || "").match(/(\d+)/)?.[1] || 1);
+                const isCarton = /\b(ctn|carton|case|cs|box|ct)\b/i.test(String(it.raw_uom || ""));
+                const nextQty =
+                  !it.is_carton_converted && isCarton && parsedPack > 1
+                    ? Math.max(1, Math.round(Number(it.raw_qty || it.qty || 1) * parsedPack))
+                    : it.qty;
+                return {
+                  ...it,
+                  sku,
+                  product_name,
+                  buyer_sku,
+                  matched: true,
+                  qty: nextQty,
+                  ...(Number.isFinite(parsedPack) && parsedPack > 1
+                    ? { packing: parsedPack, ...(isCarton ? { is_carton_converted: true } : {}) }
+                    : {}),
+                  unit_price: buyer_price ?? it.unit_price,
+                };
+              }),
+            }))
+          );
+        }}
+        onSkipItemByKey={(matchBuyerSku, matchDescription) => {
+          const targetBuyerSku = matchBuyerSku.trim().toUpperCase();
+          const targetDesc = matchDescription.trim().toUpperCase();
+          setDraftPos((prev) =>
+            prev.map((po) => ({
+              ...po,
+              items: (po.items || []).map((it) => {
+                const sameBuyerSku =
+                  targetBuyerSku &&
+                  String(it.buyer_sku || "").trim().toUpperCase() === targetBuyerSku;
+                const sameDesc =
+                  !targetBuyerSku &&
+                  targetDesc &&
+                  String(it.description || it.product_name || "").trim().toUpperCase() ===
+                    targetDesc;
+                if (!sameBuyerSku && !sameDesc) return it;
+                return { ...it, exclude_from_do: true };
+              }),
+            }))
+          );
+        }}
+        onContinueToOrderForm={() => {
+          setListingReviewOpen(false);
+          if (draftPos.length > 0 && selectedBuyerId) {
+            setUnifiedPoMode("upload");
+            setEditingOrderDocNumber(null);
+            setUnifiedActiveBuyerId(selectedBuyerId);
+            setUnifiedPoInitialValue(buildDraftInitialValue(draftPos[0], selectedBuyerId));
+            setUnifiedPoOpen(true);
+          }
+        }}
+        onCancel={() => {
+          setListingReviewOpen(false);
+          resetUploadModal();
+        }}
+      />
+
       {/* Unified B2B PO Modal (Upload PO Pre-filled, Custom Order, and Edit PO) */}
       <UnifiedOrderFormModal
         opened={unifiedPoOpen}
@@ -5042,50 +5226,76 @@ export function TradeOrdersPage() {
         showPoFields
         lockAccount={unifiedPoMode === "edit"}
         headerNotice={
-          unifiedPoMode === "upload" && (draftPos.length > 1 || draftPos[activeDraftIdx]?.already_exists) ? (
+          unifiedPoMode === "upload" &&
+          (uploadPdfBlobUrl || draftPos.length > 1 || draftPos[activeDraftIdx]?.already_exists) ? (
             <Stack gap={6} mb={4}>
-              {draftPos[activeDraftIdx]?.already_exists && (
-                <Text size="xs" c="red" fw={600}>
-                  PO &ldquo;{draftPos[activeDraftIdx].purchase_order_number}&rdquo; already exists in the system.
-                </Text>
-              )}
-              {draftPos.length > 1 && (
-                <Group justify="space-between" align="center">
-                  <Text size="xs" fw={600}>
-                    PO {activeDraftIdx + 1} of {draftPos.length}
-                  </Text>
-                  <Group gap={6}>
-                    <Button
-                      size="xs"
-                      variant="default"
-                      disabled={activeDraftIdx <= 0}
-                      onClick={() => {
-                        const prevIdx = Math.max(0, activeDraftIdx - 1);
-                        setActiveDraftIdx(prevIdx);
-                        if (selectedBuyerId && draftPos[prevIdx]) {
-                          setUnifiedPoInitialValue(buildDraftInitialValue(draftPos[prevIdx], selectedBuyerId));
-                        }
-                      }}
-                    >
-                      Prev
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="default"
-                      disabled={activeDraftIdx >= draftPos.length - 1}
-                      onClick={() => {
-                        const nextIdx = Math.min(draftPos.length - 1, activeDraftIdx + 1);
-                        setActiveDraftIdx(nextIdx);
-                        if (selectedBuyerId && draftPos[nextIdx]) {
-                          setUnifiedPoInitialValue(buildDraftInitialValue(draftPos[nextIdx], selectedBuyerId));
-                        }
-                      }}
-                    >
-                      Next
-                    </Button>
-                  </Group>
+              <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+                <Group gap="xs">
+                  {draftPos.length > 1 && (
+                    <Text size="xs" fw={600}>
+                      PO {activeDraftIdx + 1} of {draftPos.length}
+                    </Text>
+                  )}
+                  {draftPos[activeDraftIdx]?.already_exists && (
+                    <Text size="xs" c="red" fw={600}>
+                      PO &ldquo;{draftPos[activeDraftIdx].purchase_order_number}&rdquo; already exists in the system.
+                    </Text>
+                  )}
                 </Group>
-              )}
+                <Group gap={6}>
+                  {uploadPdfBlobUrl && (
+                    <Button
+                      size="xs"
+                      variant="default"
+                      onClick={() => {
+                        const firstPage = draftPos[activeDraftIdx]?.page_numbers?.[0];
+                        const targetUrl =
+                          firstPage && firstPage > 0
+                            ? `${uploadPdfBlobUrl}#page=${firstPage}`
+                            : uploadPdfBlobUrl;
+                        window.open(targetUrl, "_blank", "noopener,noreferrer");
+                      }}
+                    >
+                      View PO PDF
+                      {draftPos[activeDraftIdx]?.page_numbers?.[0]
+                        ? ` (Page ${draftPos[activeDraftIdx].page_numbers[0]})`
+                        : ""}
+                    </Button>
+                  )}
+                  {draftPos.length > 1 && (
+                    <>
+                      <Button
+                        size="xs"
+                        variant="default"
+                        disabled={activeDraftIdx <= 0}
+                        onClick={() => {
+                          const prevIdx = Math.max(0, activeDraftIdx - 1);
+                          setActiveDraftIdx(prevIdx);
+                          if (selectedBuyerId && draftPos[prevIdx]) {
+                            setUnifiedPoInitialValue(buildDraftInitialValue(draftPos[prevIdx], selectedBuyerId));
+                          }
+                        }}
+                      >
+                        Prev
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="default"
+                        disabled={activeDraftIdx >= draftPos.length - 1}
+                        onClick={() => {
+                          const nextIdx = Math.min(draftPos.length - 1, activeDraftIdx + 1);
+                          setActiveDraftIdx(nextIdx);
+                          if (selectedBuyerId && draftPos[nextIdx]) {
+                            setUnifiedPoInitialValue(buildDraftInitialValue(draftPos[nextIdx], selectedBuyerId));
+                          }
+                        }}
+                      >
+                        Next
+                      </Button>
+                    </>
+                  )}
+                </Group>
+              </Group>
             </Stack>
           ) : undefined
         }

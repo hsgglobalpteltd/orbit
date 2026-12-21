@@ -9,6 +9,7 @@ import {
   type SupabaseEnv,
 } from "../lib/supabase";
 import { propagateLatLngToPendingOrders } from "./orders-trade";
+import { searchOneMapPin } from "../lib/onemap";
 import type { AppEnv } from "./users";
 
 function parseCompanyDetails(raw: unknown) {
@@ -22,68 +23,6 @@ function parseCompanyDetails(raw: unknown) {
     email: typeof obj.email === "string" ? obj.email.trim() : "",
     phone: typeof obj.phone === "string" ? obj.phone.trim() : "",
   };
-}
-
-const PIN_LOOKUP_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"];
-
-async function resolveGeminiApiKey(env: SupabaseEnv): Promise<string | null> {
-  const rows = await supabaseQuery<Array<Record<string, unknown>>>(env, "setting_api", {
-    filters: { id: "Gemini_API" },
-  });
-  const row = Array.isArray(rows) ? rows[0] : undefined;
-  const key = row ? String(row.key || row.Key || "").trim() : "";
-  return key || null;
-}
-
-function parsePinJsonFromText(rawText: string): {
-  lat: number;
-  lng: number;
-  place_name: string;
-} | null {
-  const clean = rawText.replace(/```json\s*/gi, "").replace(/```\s*/g, "").trim();
-  const tryParse = (str: string): Record<string, unknown> | null => {
-    try {
-      const v = JSON.parse(str);
-      return v && typeof v === "object" && !Array.isArray(v)
-        ? (v as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  };
-  let obj = tryParse(clean);
-  if (!obj) {
-    const first = clean.indexOf("{");
-    const last = clean.lastIndexOf("}");
-    if (first !== -1 && last > first) {
-      obj = tryParse(clean.slice(first, last + 1));
-    }
-  }
-  if (obj) {
-    const lat = Number(obj.lat ?? obj.latitude);
-    const lng = Number(obj.lng ?? obj.lon ?? obj.longitude);
-    const placeName = String(obj.place_name || obj.name || "").trim();
-    if (
-      Number.isFinite(lat) &&
-      Number.isFinite(lng) &&
-      lat >= 1.15 &&
-      lat <= 1.48 &&
-      lng >= 103.6 &&
-      lng <= 104.1
-    ) {
-      return { lat, lng, place_name: placeName };
-    }
-  }
-  // Fallback: extract Singapore coordinate pair from free text if model added prose
-  const match = clean.match(/\b(1\.\d{3,8})\s*[,\s]+\s*(10[34]\.\d{3,8})\b/);
-  if (match) {
-    const lat = Number(match[1]);
-    const lng = Number(match[2]);
-    if (lat >= 1.15 && lat <= 1.48 && lng >= 103.6 && lng <= 104.1) {
-      return { lat, lng, place_name: "" };
-    }
-  }
-  return null;
 }
 
 export interface BuyerRegistryRecord {
@@ -166,7 +105,7 @@ buyersRoutes.use("*", async (c, next) => {
   }
 });
 
-// POST /api/buyers/lookup-pin — Grounded Gemini lookup for exact Singapore building lat/lng
+// POST /api/buyers/lookup-pin — Official Singapore OneMap lookup for exact building lat/lng
 buyersRoutes.post("/lookup-pin", async (c) => {
   const body = await readJsonBody(c);
   const locationName =
@@ -183,95 +122,28 @@ buyersRoutes.post("/lookup-pin", async (c) => {
     );
   }
 
-  const apiKey = await resolveGeminiApiKey(c.env);
-  if (!apiKey) {
-    return c.json({ error: "Gemini API key is not configured in settings." }, 500);
-  }
-
-  const addressLines = [
-    locationName ? `Location / Outlet Name: ${locationName}` : "",
-    deliveryAddress ? `Address: ${deliveryAddress}` : "",
-    postalCode ? `Singapore Postal Code: ${postalCode}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  const prompt = `Find the EXACT GPS latitude and longitude (WGS84 decimal degrees) of this Singapore building / outlet address using live Google Maps / Google Search results. Do NOT guess from memory.
-
-${addressLines}
-
-Rules:
-- Return ONLY a single valid JSON object with no markdown fences and no extra explanation:
-  {"lat": 1.323648, "lng": 103.677806, "place_name": "Verified Building or Mall Name"}
-- Prioritize the exact street address and 6-digit Singapore postal code building coordinates (e.g. loading bay / building center), NOT a rough district centroid.
-- Coordinates MUST be inside Singapore (lat between 1.15 and 1.48, lng between 103.60 and 104.10).
-- If the exact location cannot be verified, return {"lat": null, "lng": null, "place_name": ""}.`;
-
-  const toolConfigs: Array<Array<Record<string, unknown>>> = [
-    [{ googleMaps: {} }, { googleSearch: {} }],
-    [{ googleSearch: {} }],
-  ];
-
-  let lastError = "";
-  for (const model of PIN_LOOKUP_MODELS) {
-    for (const tools of toolConfigs) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-          apiKey
-        )}`;
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            tools,
-            generationConfig: { temperature: 0 },
-          }),
-        });
-        if (!res.ok) {
-          const errText = await res.text();
-          lastError = `${model} (${res.status}): ${errText.slice(0, 180)}`;
-          // If googleMaps tool is unsupported (400), try next toolConfig on same model
-          continue;
-        }
-        const resJson = (await res.json()) as {
-          candidates?: Array<{
-            content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-          }>;
-        };
-        const parts = resJson?.candidates?.[0]?.content?.parts || [];
-        const text = parts
-          .filter((p) => !p.thought && typeof p.text === "string")
-          .map((p) => p.text)
-          .join("\n")
-          .trim();
-
-        const parsed = parsePinJsonFromText(text);
-        if (parsed) {
-          const latLng = `${parsed.lat.toFixed(6)}, ${parsed.lng.toFixed(6)}`;
-          return c.json({
-            lat_lng: latLng,
-            lat: parsed.lat,
-            lng: parsed.lng,
-            place_name: parsed.place_name || locationName || deliveryAddress,
-          });
-        }
-        // Valid response but could not verify coordinates — stop retrying same model
-        break;
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-      }
+  try {
+    const result = await searchOneMapPin(c.env, {
+      postalCode,
+      address: deliveryAddress,
+      locationName,
+    });
+    if (result) {
+      return c.json({
+        lat_lng: result.lat_lng,
+        lat: result.lat,
+        lng: result.lng,
+        place_name: result.place_name,
+      });
     }
+    return c.json(
+      { error: "Could not find verified Singapore coordinates for this address." },
+      404
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ error: `OneMap lookup failed (${msg})` }, 502);
   }
-
-  return c.json(
-    {
-      error: lastError
-        ? `Could not resolve coordinates (${lastError})`
-        : "Could not find verified Singapore coordinates for this address.",
-    },
-    404
-  );
 });
 
 // GET /api/buyers (supports optional ?search=&page=&limit= for server pagination)

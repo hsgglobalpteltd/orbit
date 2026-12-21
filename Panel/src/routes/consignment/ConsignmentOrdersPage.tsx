@@ -36,8 +36,13 @@ import { PdfModule } from "../../../../shared/components/PdfModule";
 import { TableSplitButton } from "../../../../shared/components/TableSplitButton";
 import { SplitActionButton } from "../../../../shared/components/SplitActionButton";
 import { ConsignmentScanSalesPanel } from "./ConsignmentScanSalesPage";
-import { buildConsignmentOrderPdfBlobUrl } from "../../../../shared/lib/pdfGenerator";
 import {
+  buildConsignmentOrderPdfBlobUrl,
+  generateB2BPdfBlobUrl,
+  generateReturnPdfBlobUrl,
+} from "../../../../shared/lib/pdfGenerator";
+import {
+  addConsignmentOrderNote,
   createConsignmentOrder,
   deleteConsignmentOrder,
   fetchAllBuyerLocations,
@@ -47,10 +52,13 @@ import {
   fetchConsignmentOrders,
   fetchSuppliers,
   generateConsignmentGdn,
+  revokeConsignmentDo,
   revokeConsignmentGdn,
   sendConsignmentOrderToMf,
   updateConsignmentOrder,
   type ConsignmentOrderRecord,
+  type OrderRecord,
+  type ReturnOrderRecord,
 } from "@/lib/api";
 
 function formatOrderDateDdMmYyyy(raw: string | undefined, fallbackTs: number): string {
@@ -119,6 +127,10 @@ export function ConsignmentOrdersPage() {
   const [gdnTarget, setGdnTarget] = useState<ConsignmentOrderRecord | null>(null);
   const [gdnProofImages, setGdnProofImages] = useState<string[]>([]);
   const [revokeTarget, setRevokeTarget] = useState<ConsignmentOrderRecord | null>(null);
+  const [revokeDoTarget, setRevokeDoTarget] = useState<ConsignmentOrderRecord | null>(null);
+  const [addNoteTarget, setAddNoteTarget] = useState<ConsignmentOrderRecord | null>(null);
+  const [addNoteText, setAddNoteText] = useState("");
+  const [viewNoteTarget, setViewNoteTarget] = useState<ConsignmentOrderRecord | null>(null);
   const [pdfModal, setPdfModal] = useState<{
     open: boolean;
     title: string;
@@ -170,9 +182,11 @@ export function ConsignmentOrdersPage() {
 
   const availableGoods = useMemo(
     () =>
-      (goodsQuery.data?.goods || []).filter(
-        (g) => g.supplier_id === formSupplierId && (!formBuyerId || g.buyer_id === formBuyerId)
-      ),
+      !formBuyerId
+        ? []
+        : (goodsQuery.data?.goods || []).filter(
+            (g) => g.supplier_id === formSupplierId && g.buyer_id === formBuyerId
+          ),
     [goodsQuery.data, formSupplierId, formBuyerId]
   );
 
@@ -268,7 +282,33 @@ export function ConsignmentOrdersPage() {
       loading: true,
     });
     try {
-      const url = await buildConsignmentOrderPdfBlobUrl(order);
+      const buyerGoods = (goodsQuery.data?.goods || []).filter(
+        (g) => !order.buyer_id || g.buyer_id === order.buyer_id
+      );
+      const enrichedOrder: ConsignmentOrderRecord = {
+        ...order,
+        items: (order.items || []).map((it) => {
+          const rec = it as unknown as Record<string, unknown>;
+          const skuTrim = String(it.sku || "").trim();
+          const stockTrim = String(rec.stock_number || "").trim();
+          const nameLow = String(it.product_name || "").trim().toLowerCase();
+          const matched = buyerGoods.find(
+            (g) =>
+              (stockTrim && g.sku === stockTrim) ||
+              (skuTrim && (g.assigned_sku === skuTrim || g.sku === skuTrim)) ||
+              (nameLow && g.product_name.trim().toLowerCase() === nameLow)
+          );
+          return matched
+            ? {
+                ...it,
+                stock_number: stockTrim || matched.sku,
+                barcode: it.barcode || matched.barcode || "",
+                product_name: matched.product_name || it.product_name,
+              }
+            : it;
+        }),
+      };
+      const url = await buildConsignmentOrderPdfBlobUrl(enrichedOrder);
       setPdfModal((p) => ({ ...p, url, loading: false }));
     } catch (err) {
       setPdfModal({ open: false, title: "", url: null, loading: false });
@@ -323,15 +363,126 @@ export function ConsignmentOrdersPage() {
     }));
   }, [goodsQuery.data, buyersQuery.data, allBuyerLocationsQuery.data, formSupplierId]);
 
+  const openConsignmentRefPdf = async (
+    o: ConsignmentOrderRecord,
+    docType: "DO" | "GDN" | "GRTN",
+    docNum: string
+  ) => {
+    const titleLabel =
+      docType === "DO"
+        ? `Delivery Order — ${docNum}`
+        : docType === "GDN"
+          ? `Goods Delivery Note — ${docNum}`
+          : `Goods Return Note — ${docNum}`;
+    setPdfModal({ open: true, title: titleLabel, url: null, loading: true });
+    try {
+      const proofImages = Array.isArray(o.ref_document?.proof_images)
+        ? (o.ref_document?.proof_images as string[])
+        : [];
+      const buyerGoods = (goodsQuery.data?.goods || []).filter(
+        (g) => !o.buyer_id || g.buyer_id === o.buyer_id
+      );
+      const items = (o.items || []).map((it) => {
+        const rec = it as unknown as Record<string, unknown>;
+        const skuTrim = String(it.sku || "").trim();
+        const stockTrim = String(rec.stock_number || "").trim();
+        const nameLow = String(it.product_name || "").trim().toLowerCase();
+        const matched = buyerGoods.find(
+          (g) =>
+            (stockTrim && g.sku === stockTrim) ||
+            (skuTrim && (g.assigned_sku === skuTrim || g.sku === skuTrim)) ||
+            (nameLow && g.product_name.trim().toLowerCase() === nameLow)
+        );
+        return {
+          sku: it.sku,
+          stock_number: stockTrim || matched?.sku || "",
+          barcode: String(it.barcode || matched?.barcode || ""),
+          product_name: it.product_name,
+          uom: it.uom || "EA",
+          qty: Number(it.qty || 0),
+          packing: Number(it.packing || 1),
+          remark: it.remark || "",
+          unit_price: Number(it.unit_price || 0),
+        };
+      });
+      const buyerDetails = {
+        buyer_id: o.buyer_id,
+        buyer_name: o.buyer_name,
+        chain_name: o.chain_name || o.buyer_name,
+        location_name: o.outlet_name || "",
+        delivery_address: o.delivery_address || "",
+        address_id: o.outlet_id || "",
+      };
+      const createTs = Number(o.created_at || Date.now());
+      const deliveryTs = o.delivery_date ? new Date(o.delivery_date).getTime() : createTs;
+
+      let blobUrl: string;
+      if (docType === "GRTN") {
+        const roRec: ReturnOrderRecord = {
+          doc_number: docNum,
+          rtv_number: o.doc_number,
+          channel: "Consignment",
+          source: o.source || "OP",
+          status: o.status,
+          create_date: createTs,
+          pickup_date: deliveryTs,
+          final_cn: {},
+          logs: [],
+          created_by: o.created_by || "System",
+          updated_at: Number(o.updated_at || createTs),
+          buyer_details: buyerDetails,
+          return_items: { rtv_items: items, grtn_items: items },
+          pod_details: proofImages.length > 0 ? { supporting_images: proofImages } : undefined,
+          ref_document: {
+            grtn_number: docNum,
+          },
+        };
+        blobUrl = await generateReturnPdfBlobUrl(roRec, "GRTN");
+      } else {
+        const orderRec: OrderRecord = {
+          doc_number: docNum,
+          po_number: o.doc_number,
+          channel: "Consignment",
+          source: o.source || "OP",
+          status: o.status,
+          create_date: createTs,
+          delivery_date: deliveryTs,
+          final_invoice: {},
+          logs: [],
+          created_by: o.created_by || "System",
+          updated_at: Number(o.updated_at || createTs),
+          buyer_details: buyerDetails,
+          order_items: { po_items: items, do_items: items, gdn_items: items },
+          pod_details: proofImages.length > 0 ? { supporting_images: proofImages } : undefined,
+          ref_document: {
+            do_number: String(o.ref_document?.do_number || (docType === "DO" ? docNum : "")),
+            gdn_number: String(o.ref_document?.gdn_number || o.gdn_number || (docType === "GDN" ? docNum : "")),
+          },
+        };
+        blobUrl = await generateB2BPdfBlobUrl(orderRec, docType);
+      }
+      setPdfModal((p) => ({ ...p, url: blobUrl, loading: false }));
+    } catch (err) {
+      setPdfModal({ open: false, title: "", url: null, loading: false });
+      notifications.show({
+        color: "red",
+        title: `${docType} PDF Failed`,
+        message: err instanceof Error ? err.message : `Could not open ${docType} PDF.`,
+      });
+    }
+  };
+
   const unifiedCatalogProducts = useMemo<UnifiedProductOption[]>(() => {
     const seen = new Set<string>();
     const out: UnifiedProductOption[] = [];
     for (const g of availableGoods) {
       if (formSupplierId !== "HSG") continue;
-      if (!g.sku || seen.has(g.sku)) continue;
-      seen.add(g.sku);
+      // Only show products assigned to Catalog Goods (assigned_sku) when Product Own By HSG Global Pte Ltd
+      const origSku = String(g.assigned_sku || "").trim();
+      if (!origSku || seen.has(origSku)) continue;
+      seen.add(origSku);
       out.push({
-        sku: g.sku,
+        sku: origSku,
         product_name: g.product_name,
         packing: Math.max(1, Number(g.packing) || 1),
         default_price: Number(g.unit_price) || 0,
@@ -342,21 +493,21 @@ export function ConsignmentOrdersPage() {
   }, [availableGoods, formSupplierId]);
 
   const unifiedVendorGoods = useMemo<UnifiedVendorGoodOption[]>(() => {
-    return (goodsQuery.data?.goods || [])
-      .filter((g) => g.supplier_id !== "HSG" && (!formSupplierId || formSupplierId === "HSG" || g.supplier_id === formSupplierId))
-      .map((g) => ({
-        id: g.id,
-        sku: g.sku,
-        product_name: g.product_name,
-        unit_price: Number(g.unit_price) || 0,
-      }));
-  }, [goodsQuery.data, formSupplierId]);
+    if (formSupplierId === "HSG") return [];
+    return availableGoods.map((g) => ({
+      id: g.id,
+      sku: g.sku,
+      product_name: g.product_name,
+      unit_price: Number(g.unit_price) || 0,
+    }));
+  }, [availableGoods, formSupplierId]);
 
   const coInitialValue = useMemo<Partial<UnifiedOrderFormValue> | undefined>(() => {
     if (!createType) return undefined;
     if (!editingOrder) {
       return {
-        account_key: "__CUSTOM__",
+        account_key: "",
+        buyer_id: "",
         delivery_date: new Date().toISOString().slice(0, 10),
         chargeable: "NC",
         items: [],
@@ -414,18 +565,30 @@ export function ConsignmentOrdersPage() {
       if (!createType) throw new Error("Missing order type.");
       const buyerIdToUse = val.buyer_id || formBuyerId;
       if (!buyerIdToUse) throw new Error("Select a Buyer account.");
+      const buyerGoods = (goodsQuery.data?.goods || []).filter(
+        (g) => !buyerIdToUse || g.buyer_id === buyerIdToUse
+      );
       const clean = val.items
         .filter((i) => (i.sku.trim() || i.product_name.trim()) && i.qty > 0)
         .map((i) => {
-          const matchedGood = (goodsQuery.data?.goods || []).find(
-            (g) =>
-              (i.sku && g.sku === i.sku) ||
-              g.product_name.trim().toLowerCase() === i.product_name.trim().toLowerCase()
-          );
+          const skuTrim = i.sku.trim();
+          const nameLow = i.product_name.trim().toLowerCase();
+          const matchedGood =
+            buyerGoods.find(
+              (g) =>
+                (skuTrim && (g.assigned_sku === skuTrim || g.sku === skuTrim)) ||
+                (nameLow && g.product_name.trim().toLowerCase() === nameLow)
+            ) ||
+            (goodsQuery.data?.goods || []).find(
+              (g) =>
+                (skuTrim && (g.assigned_sku === skuTrim || g.sku === skuTrim)) ||
+                (nameLow && g.product_name.trim().toLowerCase() === nameLow)
+            );
           return {
             sku: i.sku_mode === "vendor" ? matchedGood?.sku || i.sku || "VENDOR" : i.sku,
+            stock_number: matchedGood?.sku || "",
             barcode: matchedGood?.barcode || "",
-            product_name: i.product_name,
+            product_name: matchedGood?.product_name || i.product_name,
             uom: "EA",
             qty: i.qty,
             packing: i.packing ?? 1,
@@ -515,6 +678,41 @@ export function ConsignmentOrdersPage() {
     },
     onError: (err: Error) => {
       notifications.show({ color: "red", title: "Failed", message: err.message });
+    },
+  });
+
+  const revokeDoMutation = useMutation({
+    mutationFn: (id: string) => revokeConsignmentDo(id),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["consignment-orders"] });
+      queryClient.invalidateQueries({ queryKey: ["orders", "fulfillment"] });
+      queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
+      setRevokeDoTarget(null);
+      notifications.show({
+        color: "orange",
+        title: "DO Revoked",
+        message: `${res.order.doc_number} returned to Pending.`,
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({ color: "red", title: "Revoke DO Failed", message: err.message });
+    },
+  });
+
+  const addNoteMutation = useMutation({
+    mutationFn: ({ id, note }: { id: string; note: string }) => addConsignmentOrderNote(id, note),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["consignment-orders"] });
+      setAddNoteTarget(null);
+      setAddNoteText("");
+      notifications.show({
+        color: "green",
+        title: "Note Saved",
+        message: "Note added to consignment order.",
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({ color: "red", title: "Save Note Failed", message: err.message });
     },
   });
 
@@ -622,47 +820,46 @@ export function ConsignmentOrdersPage() {
             }}
             header={
               <Table.Tr>
-                <Table.Th w={145} style={{ whiteSpace: "nowrap" }}>Doc Number</Table.Th>
+                <Table.Th w={95} style={{ whiteSpace: "nowrap" }}>Type</Table.Th>
+                <Table.Th w={155} style={{ whiteSpace: "nowrap" }}>Consignment No</Table.Th>
                 <Table.Th w={105} style={{ whiteSpace: "nowrap" }}>Date</Table.Th>
-                <Table.Th w={175} style={{ whiteSpace: "nowrap" }}>Supplier</Table.Th>
-                <Table.Th style={{ whiteSpace: "nowrap" }}>Location Store</Table.Th>
-                <Table.Th w={170} style={{ whiteSpace: "nowrap" }}>Ref Document</Table.Th>
-                <Table.Th w={175} style={{ whiteSpace: "nowrap" }}>Action</Table.Th>
+                <Table.Th w={170} style={{ whiteSpace: "nowrap" }}>Supplier</Table.Th>
+                <Table.Th style={{ whiteSpace: "nowrap" }}>Deliver to</Table.Th>
+                <Table.Th w={180} style={{ whiteSpace: "nowrap" }}>Ref Document</Table.Th>
+                <Table.Th w={150} style={{ whiteSpace: "nowrap" }}>Action</Table.Th>
               </Table.Tr>
             }
           >
             {paginated.map((o) => {
               const isHsg = (o.supplier_id || "HSG") === "HSG";
               const isReturn = o.order_type === "COR";
+              const isDelivered = o.status === "Delivered" || o.status === "Collected";
               const refDo = String(o.ref_document?.do_number || "");
               const refGdn = String(o.ref_document?.gdn_number || o.gdn_number || "");
               const refGrtn = String(o.ref_document?.grtn_number || o.grtn_number || "");
               const refProofs = Array.isArray(o.ref_document?.proof_images)
                 ? (o.ref_document?.proof_images as string[])
                 : [];
-              const refDocs = [refDo, refGdn, refGrtn].filter(Boolean);
               const locationStore = `${o.chain_name || o.buyer_name}${o.outlet_name ? ` - ${o.outlet_name}` : ""}`;
 
               return (
                 <Table.Tr key={o.id}>
                   <Table.Td>
-                    <Stack gap={0}>
-                      <Anchor
-                        component="button"
-                        type="button"
-                        underline="never"
-                        size="xs"
-                        ff="monospace"
-                        fw={700}
-                        ta="left"
-                        onClick={() => void openOrderPdf(o)}
-                      >
-                        {o.doc_number}
-                      </Anchor>
-                      <Text size="10px" c="dimmed" lh={1.1}>
-                        {isReturn ? "Return" : "Delivery"}
-                      </Text>
-                    </Stack>
+                    <Text size="xs" fw={500}>
+                      {isReturn ? "Return" : "Delivery"}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td>
+                    <Anchor
+                      component="button"
+                      type="button"
+                      underline="never"
+                      size="xs"
+                      fw={700}
+                      onClick={() => void openOrderPdf(o)}
+                    >
+                      {o.doc_number}
+                    </Anchor>
                   </Table.Td>
                   <Table.Td>
                     <Text size="xs">
@@ -680,25 +877,68 @@ export function ConsignmentOrdersPage() {
                     </Text>
                   </Table.Td>
                   <Table.Td>
-                    <Text size="xs" ff="monospace" c={refDocs.length > 0 ? undefined : "dimmed"}>
-                      {refDocs.length > 0 ? refDocs.join(" / ") : "-"}
-                    </Text>
+                    {!refDo && !refGdn && !refGrtn ? (
+                      <Text size="xs" c="dimmed">
+                        -
+                      </Text>
+                    ) : (
+                      <Group gap="sm">
+                        {refDo && (
+                          <Anchor
+                            component="button"
+                            type="button"
+                            underline="never"
+                            size="xs"
+                            fw={700}
+                            c="var(--mantine-color-text)"
+                            title={refDo}
+                            onClick={() => void openConsignmentRefPdf(o, "DO", refDo)}
+                          >
+                            DO
+                          </Anchor>
+                        )}
+                        {refGdn && (
+                          <Anchor
+                            component="button"
+                            type="button"
+                            underline="never"
+                            size="xs"
+                            fw={700}
+                            c="var(--mantine-color-text)"
+                            title={refGdn}
+                            onClick={() => void openConsignmentRefPdf(o, "GDN", refGdn)}
+                          >
+                            GDN
+                          </Anchor>
+                        )}
+                        {refGrtn && (
+                          <Anchor
+                            component="button"
+                            type="button"
+                            underline="never"
+                            size="xs"
+                            fw={700}
+                            c="var(--mantine-color-text)"
+                            title={refGrtn}
+                            onClick={() => void openConsignmentRefPdf(o, "GRTN", refGrtn)}
+                          >
+                            GRTN
+                          </Anchor>
+                        )}
+                      </Group>
+                    )}
                   </Table.Td>
                   <Table.Td>
                     {o.status === "Pending" && isHsg ? (
                       <TableSplitButton
-                        label="Send to Fulfillment"
+                        label="Issue DO"
                         onClick={() => sendToMfMutation.mutate(o.id)}
                       >
-                        <Menu.Item onClick={() => setLogsTarget(o)}>Logs</Menu.Item>
-                        <Menu.Item onClick={() => void openOrderPdf(o)}>Print PDF</Menu.Item>
-                        <Menu.Item onClick={() => openEditModal(o)}>Edit</Menu.Item>
-                        <Menu.Item
-                          color="red"
-                          onClick={() => setDeleteTarget(o)}
-                        >
-                          Delete
+                        <Menu.Item onClick={() => openEditModal(o)}>Edit Order</Menu.Item>
+                        <Menu.Item color="red" onClick={() => setDeleteTarget(o)}>
+                          Delete Order
                         </Menu.Item>
+                        <Menu.Item onClick={() => setLogsTarget(o)}>Logs</Menu.Item>
                       </TableSplitButton>
                     ) : o.status === "Pending" && !isHsg ? (
                       <TableSplitButton
@@ -708,45 +948,50 @@ export function ConsignmentOrdersPage() {
                           setGdnProofImages([]);
                         }}
                       >
+                        <Menu.Item onClick={() => openEditModal(o)}>Edit Order</Menu.Item>
+                        <Menu.Item color="red" onClick={() => setDeleteTarget(o)}>
+                          Delete Order
+                        </Menu.Item>
                         <Menu.Item onClick={() => setLogsTarget(o)}>Logs</Menu.Item>
-                        <Menu.Item onClick={() => void openOrderPdf(o)}>Print PDF</Menu.Item>
-                        <Menu.Item onClick={() => openEditModal(o)}>Edit</Menu.Item>
-                        <Menu.Item
-                          color="red"
-                          onClick={() => setDeleteTarget(o)}
-                        >
-                          Delete
+                      </TableSplitButton>
+                    ) : isHsg && !isDelivered ? (
+                      <TableSplitButton
+                        label="Logs"
+                        onClick={() => setLogsTarget(o)}
+                      >
+                        <Menu.Item color="orange" onClick={() => setRevokeDoTarget(o)}>
+                          Revoke DO
                         </Menu.Item>
                       </TableSplitButton>
-                    ) : !isHsg && (o.status === "Delivered" || o.status === "Collected") ? (
+                    ) : isDelivered ? (
                       <TableSplitButton
-                        label={refProofs.length > 0 ? "View Proof" : "Print PDF"}
-                        onClick={() =>
-                          refProofs.length > 0
-                            ? setProofTarget(o)
-                            : void openOrderPdf(o)
-                        }
+                        label="Logs"
+                        onClick={() => setLogsTarget(o)}
                       >
-                        <Menu.Item onClick={() => setLogsTarget(o)}>Logs</Menu.Item>
-                        <Menu.Item onClick={() => void openOrderPdf(o)}>Print PDF</Menu.Item>
                         <Menu.Item
-                          color="orange"
-                          onClick={() => setRevokeTarget(o)}
+                          onClick={() => {
+                            setAddNoteText("");
+                            setAddNoteTarget(o);
+                          }}
                         >
-                          {isReturn ? "Revoke GRTN" : "Revoke GDN"}
+                          Add Note
                         </Menu.Item>
+                        <Menu.Item onClick={() => setViewNoteTarget(o)}>View Note</Menu.Item>
+                        {refProofs.length > 0 && (
+                          <Menu.Item onClick={() => setProofTarget(o)}>View Proof</Menu.Item>
+                        )}
+                        {!isHsg && (
+                          <Menu.Item color="orange" onClick={() => setRevokeTarget(o)}>
+                            {isReturn ? "Revoke GRTN" : "Revoke GDN"}
+                          </Menu.Item>
+                        )}
                       </TableSplitButton>
                     ) : (
                       <TableSplitButton
-                        label="Print PDF"
-                        onClick={() => void openOrderPdf(o)}
+                        label="Logs"
+                        onClick={() => setLogsTarget(o)}
                       >
-                        <Menu.Item onClick={() => setLogsTarget(o)}>Logs</Menu.Item>
-                        {refProofs.length > 0 && (
-                          <Menu.Item onClick={() => setProofTarget(o)}>
-                            View Proof
-                          </Menu.Item>
-                        )}
+                        <Menu.Item onClick={() => void openOrderPdf(o)}>Print PDF</Menu.Item>
                       </TableSplitButton>
                     )}
                   </Table.Td>
@@ -779,6 +1024,7 @@ export function ConsignmentOrdersPage() {
             }
             submitLoading={saveOrderMutation.isPending}
             hideBilling
+            hideCustomAccount
             headerNotice={
               <Select
                 label="Supplier"
@@ -951,6 +1197,107 @@ export function ConsignmentOrdersPage() {
             loading={revokeGdnMutation.isPending}
             onConfirm={() => revokeTarget && revokeGdnMutation.mutate(revokeTarget.id)}
           />
+
+          <ConfirmModal
+            opened={Boolean(revokeDoTarget)}
+            onClose={() => setRevokeDoTarget(null)}
+            title="Revoke DO"
+            message={`Revoke DO for ${revokeDoTarget?.doc_number || ""}? Order will be removed from Manage Fulfillment and reverted to Pending.`}
+            confirmLabel="Revoke DO"
+            confirmColor="orange"
+            loading={revokeDoMutation.isPending}
+            onConfirm={() => revokeDoTarget && revokeDoMutation.mutate(revokeDoTarget.id)}
+          />
+
+          <Modal
+            opened={Boolean(addNoteTarget)}
+            onClose={() => {
+              setAddNoteTarget(null);
+              setAddNoteText("");
+            }}
+            title={`Add Note — ${addNoteTarget?.doc_number || ""}`}
+            size="sm"
+            centered
+          >
+            <Stack gap="sm">
+              <Textarea
+                label="Note"
+                placeholder="Enter note for this consignment order..."
+                minRows={3}
+                autosize
+                value={addNoteText}
+                onChange={(e) => setAddNoteText(e.currentTarget.value)}
+              />
+              <Group justify="flex-end" gap="xs">
+                <Button
+                  variant="default"
+                  size="xs"
+                  onClick={() => {
+                    setAddNoteTarget(null);
+                    setAddNoteText("");
+                  }}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  size="xs"
+                  disabled={!addNoteText.trim()}
+                  loading={addNoteMutation.isPending}
+                  onClick={() =>
+                    addNoteTarget &&
+                    addNoteMutation.mutate({
+                      id: addNoteTarget.id,
+                      note: addNoteText.trim(),
+                    })
+                  }
+                >
+                  Save Note
+                </Button>
+              </Group>
+            </Stack>
+          </Modal>
+
+          <Modal
+            opened={Boolean(viewNoteTarget)}
+            onClose={() => setViewNoteTarget(null)}
+            title={`Notes — ${viewNoteTarget?.doc_number || ""}`}
+            size="sm"
+            centered
+          >
+            <Stack gap="xs">
+              {(Array.isArray(viewNoteTarget?.ref_document?.notes)
+                ? viewNoteTarget.ref_document.notes
+                : []
+              ).length === 0 ? (
+                <Text size="xs" c="dimmed" ta="center" py="md">
+                  No notes added yet.
+                </Text>
+              ) : (
+                (viewNoteTarget?.ref_document?.notes || []).map((n, idx) => (
+                  <Box
+                    key={idx}
+                    p="xs"
+                    style={{
+                      border: "1px solid var(--mantine-color-default-border)",
+                      borderRadius: "var(--mantine-radius-default)",
+                    }}
+                  >
+                    <Text size="xs" fw={500}>
+                      {n.text}
+                    </Text>
+                    <Text size="11px" c="dimmed" mt={2}>
+                      {n.by} · {new Date(n.at).toLocaleString("en-SG", { timeZone: "Asia/Singapore" })}
+                    </Text>
+                  </Box>
+                ))
+              )}
+              <Group justify="flex-end" pt="xs">
+                <Button variant="default" size="xs" onClick={() => setViewNoteTarget(null)}>
+                  Close
+                </Button>
+              </Group>
+            </Stack>
+          </Modal>
 
           <PdfModule
             opened={pdfModal.open}

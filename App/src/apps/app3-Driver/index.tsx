@@ -55,6 +55,7 @@ import {
   fetchDriverJob,
   fetchDriverOrders,
   fetchDriverReturns,
+  fetchDriverRoadRoutes,
   releaseDriverReturn,
   setDriverJobActive,
   setDriverOrderPhase,
@@ -65,6 +66,7 @@ import {
   type DriverOrdersResponse,
   type DriverReturnOrder,
   type DriverReturnsResponse,
+  type DriverRouteLeg,
 } from './api';
 import { CollectReturnView } from './CollectReturnView';
 import { ConfirmItemsSlidePage } from './ConfirmItemsSlidePage';
@@ -232,6 +234,8 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [startConfirmOpen, setStartConfirmOpen] = useState(false);
   const [timelineStart, setTimelineStart] = useState<'warehouse' | 'mylocation'>('warehouse');
   const [driverCoords, setDriverCoords] = useState<[number, number]>(WAREHOUSE_COORDS);
+  const [routeLegs, setRouteLegs] = useState<Array<DriverRouteLeg | null>>([]);
+  const [showRemainingLegs, setShowRemainingLegs] = useState(true);
 
   // Deliver Goods page state
   const [deliverTicks, setDeliverTicks] = useState<Record<string, boolean>>({});
@@ -386,6 +390,39 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     }
   }, [timelineOrders]);
 
+  // Fetch OneMap fastest driving route legs whenever active timeline stops or start point change
+  useEffect(() => {
+    if (!jobOn || timelineOrders.length === 0) {
+      setRouteLegs([]);
+      return;
+    }
+    let cancelled = false;
+    const startPt = timelineStart === 'warehouse' ? WAREHOUSE_COORDS : driverCoords;
+    let prev = startPt;
+    const legsPayload: Array<{
+      start: { lat: number; lng: number };
+      end: { lat: number; lng: number };
+    }> = [];
+    for (const ord of timelineOrders) {
+      const endPt = getCoordsForOrder(ord, postalCoords);
+      legsPayload.push({
+        start: { lat: prev[0], lng: prev[1] },
+        end: { lat: endPt[0], lng: endPt[1] },
+      });
+      prev = endPt;
+    }
+    fetchDriverRoadRoutes(legsPayload)
+      .then((res) => {
+        if (!cancelled) setRouteLegs(res);
+      })
+      .catch(() => {
+        if (!cancelled) setRouteLegs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jobOn, timelineStart, driverCoords, timelineOrders, postalCoords]);
+
   // Sync selectedMapOrder with fresh data after load/unload
   useEffect(() => {
     if (!selectedMapOrder) return;
@@ -483,23 +520,28 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         bounds.push(driverCoords);
       }
 
-      const routeCoords: L.LatLngExpression[] = [startCoord];
-      for (const ord of timelineOrders) {
+      let prevPt: [number, number] = startCoord;
+      timelineOrders.forEach((ord, legIdx) => {
         const fallback = postalCoords[(ord.postal_code || '').trim()];
         const lat = ord.lat ?? fallback?.lat ?? null;
         const lng = ord.lng ?? fallback?.lng ?? null;
-        if (lat !== null && lng !== null) {
-          routeCoords.push([lat, lng]);
+        if (lat === null || lng === null) return;
+        const endPt: [number, number] = [lat, lng];
+        const shouldDraw = legIdx === 0 || showRemainingLegs;
+        if (shouldDraw) {
+          const legRoute = routeLegs[legIdx];
+          const positions: Array<[number, number]> =
+            legRoute && legRoute.positions.length >= 2 ? legRoute.positions : [prevPt, endPt];
+          const isPrimary = legIdx === 0;
+          L.polyline(positions, {
+            color: isPrimary ? '#166534' : '#22C55E',
+            weight: isPrimary ? 4.5 : 3.5,
+            opacity: isPrimary ? 0.95 : 0.65,
+            ...(legRoute ? {} : { dashArray: '6, 6' }),
+          }).addTo(layer);
         }
-      }
-      if (routeCoords.length > 1) {
-        L.polyline(routeCoords, {
-          color: '#166534',
-          weight: 3.5,
-          opacity: 0.85,
-          dashArray: '6, 6',
-        }).addTo(layer);
-      }
+        prevPt = endPt;
+      });
     }
 
     const keyGroups: Record<string, Array<{ ord: DriverOrder; lat: number; lng: number }>> = {};
@@ -550,10 +592,18 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             ? '2.5px solid #FACC15'
             : '1.5px solid #FFFFFF';
 
+        const stopNum = jobOn
+          ? timelineOrders.findIndex((o) => o.doc_number === ord.doc_number) + 1
+          : 0;
+        const stopBadge =
+          stopNum > 0
+            ? `<span style="position:absolute;top:-6px;right:-7px;min-width:16px;height:16px;padding:0 3px;border-radius:999px;background:#1C2818;border:1.5px solid #FFFFFF;color:#FFFFFF;font-size:9px;font-weight:900;display:flex;align-items:center;justify-content:center;line-height:1;box-shadow:0 1px 3px rgba(0,0,0,0.3);">#${stopNum}</span>`
+            : '';
+
         const icon = L.divIcon({
-          html: `<div style="background:${pinColor};border:${border};border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:#fff;box-shadow:0 2px 5px rgba(0,0,0,0.35);">${
+          html: `<div style="position:relative;background:${pinColor};border:${border};border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:#fff;box-shadow:0 2px 5px rgba(0,0,0,0.35);">${
             ord.mark || '•'
-          }</div>`,
+          }${stopBadge}</div>`,
           className: '',
           iconSize: [26, 26],
           iconAnchor: [anchorX, 13],
@@ -652,6 +702,8 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     timelineOrders,
     timelineStart,
     driverCoords,
+    routeLegs,
+    showRemainingLegs,
     myLoadedOrders,
     data.in_progress,
     data.pending,
@@ -1832,6 +1884,24 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               }}
             >
               <Box ref={mapContainerRef} w="100%" h="100%" />
+              {jobOn && !isMapCollapsed && timelineOrders.length > 1 && (
+                <Button
+                  size="compact-xs"
+                  radius="xl"
+                  variant={showRemainingLegs ? 'default' : 'filled'}
+                  color={showRemainingLegs ? undefined : 'hsgGreen'}
+                  onClick={() => setShowRemainingLegs((v) => !v)}
+                  style={{
+                    position: 'absolute',
+                    top: 10,
+                    left: 10,
+                    zIndex: 20,
+                    boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
+                  }}
+                >
+                  {showRemainingLegs ? 'Hide Next Legs' : 'Show All Legs'}
+                </Button>
+              )}
               <ActionIcon
                 variant="default"
                 size="md"
@@ -1948,7 +2018,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                             timelineOrders.find((o) => o.driver_phase === 'heading') || null;
                           const displayOrders = arrivedOrder ? [arrivedOrder] : timelineOrders;
 
-                          return displayOrders.map((ord) => {
+                          return displayOrders.map((ord, displayIdx) => {
                             const ordCoord = getCoordsForOrder(ord, postalCoords);
                             const distKm = calculateDistanceKm(
                               prevCoord[0],
@@ -1957,6 +2027,10 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                               ordCoord[1]
                             );
                             prevCoord = ordCoord;
+                            const legInfo = !arrivedOrder ? routeLegs[displayIdx] : null;
+                            const distanceLabel = legInfo
+                              ? `${legInfo.distance_km.toFixed(1)} km · ~${legInfo.duration_min} min`
+                              : `~${distKm.toFixed(1)} km`;
 
                             const isOtherDimmed = Boolean(
                               !arrivedOrder &&
@@ -1979,7 +2053,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                     style={{ borderLeft: '2px dashed #CBD5E1' }}
                                   />
                                   <Text size="10px" fw={700} c="dimmed">
-                                    ~{distKm.toFixed(1)} km
+                                    {distanceLabel}
                                   </Text>
                                 </Group>
                                 <Box

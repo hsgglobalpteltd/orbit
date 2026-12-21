@@ -6,7 +6,8 @@ import {
   redirect,
 } from "@tanstack/react-router";
 import { isAuthenticated } from "@/lib/session";
-import { AuthShellLayout, BlankHomePage } from "@/routes/_auth";
+import { AuthShellLayout } from "@/routes/_auth";
+import { PendingTaskPage } from "@/routes/dashboard/PendingTaskPage";
 import { LoginPage } from "@/routes/LoginPage";
 import { MyAccountPage } from "@/routes/AccountPage";
 import { UsersPermissionsPage } from "@/routes/settings/UsersSettingsPage";
@@ -75,7 +76,7 @@ const authLayoutRoute = createRoute({
 const indexRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/",
-  component: BlankHomePage,
+  component: PendingTaskPage,
 });
 
 const manageOrdersRoute = createRoute({

@@ -10,6 +10,10 @@ SUPABASE_URL = "https://drbpkdaonnzmpzlfnlfi.supabase.co"
 binding = "R2_BUCKET"
 bucket_name = "orbit-storage"
 
+[[r2_buckets]]
+binding = "IB_R2_BUCKET"
+bucket_name = "ib-storage"
+
 [[kv_namespaces]]
 binding = "CACHE_KV"
 id = "e79e215324854f73b009c0ebc856696b"

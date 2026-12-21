@@ -1367,23 +1367,63 @@ export async function generateOriginalPoPdfBlobUrl(
   return doc.output("bloburl").toString();
 }
 
+function withConsignmentDoRemarks(order: OrderRecord): OrderRecord {
+  const isConsignment =
+    order.channel === "Consignment" ||
+    String(order.po_number || "").startsWith("CO");
+  if (!isConsignment) return order;
+
+  const mapItems = (list: OrderLineItem[] | undefined) =>
+    (Array.isArray(list) ? list : []).map((it) => {
+      const rec = it as unknown as Record<string, unknown>;
+      const stockNo = String(rec.stock_number || "").trim();
+      if (!stockNo) return it;
+      const existingRemark = String(it.remark || "").trim();
+      if (existingRemark.toLowerCase().includes(stockNo.toLowerCase())) return it;
+      const stockNote = `Stock No: ${stockNo}`;
+      const nextRemark = existingRemark ? `${existingRemark}\n${stockNote}` : stockNote;
+      const nextRemarks = Array.isArray(it.remarks)
+        ? [...it.remarks.filter((r) => !/stock\s*no/i.test(String(r))), stockNote]
+        : undefined;
+      return {
+        ...it,
+        remark: nextRemark,
+        ...(nextRemarks ? { remarks: nextRemarks } : {}),
+      };
+    });
+
+  return {
+    ...order,
+    order_items: {
+      ...order.order_items,
+      po_items: mapItems(order.order_items?.po_items),
+      do_items: mapItems(order.order_items?.do_items),
+    },
+  };
+}
+
 export async function generateB2BPdfBlobUrl(
   order: OrderRecord,
-  docType: B2BDocType
+  docType: B2BDocType,
+  mark?: string
 ): Promise<string> {
+  const targetOrder = docType === "DO" ? withConsignmentDoRemarks(order) : order;
   const logoDataUrl = await getOfficialLogoDataUrl();
-  const items = getLineItemsForDoc(order, docType);
-  const qrDataUrl = docType === "INV" ? await buildInvoiceQrDataUrl(order) : null;
-  const gdnImages = docType === "GDN" ? await loadPdfImagesForGdn(order) : undefined;
+  const items = getLineItemsForDoc(targetOrder, docType);
+  const qrDataUrl = docType === "INV" ? await buildInvoiceQrDataUrl(targetOrder) : null;
+  const gdnImages = docType === "GDN" ? await loadPdfImagesForGdn(targetOrder) : undefined;
 
   let rendered = await renderB2BDocumentToPdf(
-    order,
+    targetOrder,
     docType,
     logoDataUrl,
     qrDataUrl,
     0,
     undefined,
-    gdnImages
+    gdnImages,
+    undefined,
+    undefined,
+    mark
   );
   if (
     rendered.corePages > 1 &&
@@ -1391,13 +1431,16 @@ export async function generateB2BPdfBlobUrl(
     (rendered.lastTablePage < rendered.corePages || rendered.lastPageRowCount < 2)
   ) {
     rendered = await renderB2BDocumentToPdf(
-      order,
+      targetOrder,
       docType,
       logoDataUrl,
       qrDataUrl,
       2,
       undefined,
-      gdnImages
+      gdnImages,
+      undefined,
+      undefined,
+      mark
     );
   }
 
@@ -3083,7 +3126,8 @@ export async function syncNonSalesDoSnapshot(record: OrderNonSalesRecord): Promi
 
 export async function generateNonSalesPdfBlobUrl(
   record: OrderNonSalesRecord,
-  docType: "DO" | "GDN" | "SOV"
+  docType: "DO" | "GDN" | "SOV",
+  markLabel?: string
 ): Promise<string> {
   const titleLabel =
     docType === "DO"
@@ -3134,6 +3178,14 @@ export async function generateNonSalesPdfBlobUrl(
   doc.setDrawColor(210, 210, 210);
   doc.setLineWidth(0.3);
   doc.line(margin, 34, pageWidth - margin, 34);
+
+  if (docType === "DO" && markLabel) {
+    const markerUrl = renderMarkerMarkDataUrl(markLabel);
+    if (markerUrl) {
+      const sizeMm = 32;
+      doc.addImage(markerUrl, "PNG", 58 - sizeMm / 2, 224 - sizeMm / 2, sizeMm, sizeMm);
+    }
+  }
 
   let cursorY = 40;
 
@@ -3376,15 +3428,13 @@ function drawConsignmentHeader(
 /**
  * Consignment Order (CO) / Return (COR) / GDN / GRTN PDF — Displays SKU, Buyer SKU, Product Name, and Qty (NO PRICE).
  */
-export async function buildConsignmentOrderPdfBlobUrl(
+async function renderConsignmentOrderToDoc(
+  doc: jsPDF,
   order: ConsignmentOrderRecord,
-  mode: "order" | "delivery" = "order"
-): Promise<string> {
-  const [logoDataUrl, company] = await Promise.all([
-    getOfficialLogoDataUrl(),
-    getSharedCompanyDetails().catch(() => DEFAULT_COMPANY_DETAILS),
-  ]);
-  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  mode: "order" | "delivery",
+  logoDataUrl: string | null,
+  company: SharedCompanyDetails
+): Promise<void> {
   const isReturn = order.order_type === "COR";
   const boxTitle =
     mode === "delivery"
@@ -3447,6 +3497,7 @@ export async function buildConsignmentOrderPdfBlobUrl(
   const rows = (Array.isArray(order.items) ? order.items : []).map((it) => {
     const item = it as {
       sku: string;
+      stock_number?: string;
       barcode?: string;
       product_name: string;
       qty: number;
@@ -3457,11 +3508,15 @@ export async function buildConsignmentOrderPdfBlobUrl(
     const packing = Number(item.packing) || 1;
     const ctn = packing > 0 ? qty / packing : qty;
     const ctnFmt = Number.isInteger(ctn) ? String(ctn) : ctn.toFixed(2);
-    const descText = item.remark?.trim()
-      ? `${(item.product_name || "").toUpperCase()}\n${item.remark.trim()}`
-      : (item.product_name || "").toUpperCase();
+    const rawDesc = (item.product_name || "").replace(/\s+/g, " ").trim().toUpperCase();
+    const cleanRemark = (item.remark || "").trim();
+    const isAutoStockRemark = /^stock\s*no\s*:/i.test(cleanRemark);
+    const descWithRemark =
+      cleanRemark && !isAutoStockRemark ? `${rawDesc} (${cleanRemark})` : rawDesc;
+    const descText =
+      descWithRemark.length > 42 ? `${descWithRemark.slice(0, 39)}...` : descWithRemark;
     return [
-      (item.sku || "").toUpperCase(),
+      (item.stock_number || item.sku || "-").toUpperCase(),
       item.barcode || "-",
       descText,
       `${qty} EA`,
@@ -3469,9 +3524,10 @@ export async function buildConsignmentOrderPdfBlobUrl(
     ];
   });
 
+  const startPage = doc.getNumberOfPages();
   autoTable(doc, {
     startY: y + 3,
-    head: [["SKU", "Barcode", "Description", "Qty", "Carton"]],
+    head: [["Stock Number", "Barcode", "Description", "Qty", "Carton"]],
     body: rows,
     margin: { left: margin, right: margin },
     theme: "grid",
@@ -3492,7 +3548,7 @@ export async function buildConsignmentOrderPdfBlobUrl(
     columnStyles: {
       0: { cellWidth: 28, fontSize: 8 },
       1: { cellWidth: 34, fontSize: 8 },
-      2: { cellWidth: "auto", fontSize: 5.5 },
+      2: { cellWidth: "auto", fontSize: 8, overflow: "ellipsize" },
       3: { cellWidth: 18, halign: "right", fontStyle: "bold", fontSize: 8 },
       4: { cellWidth: 18, halign: "right", fontSize: 8 },
     },
@@ -3508,7 +3564,6 @@ export async function buildConsignmentOrderPdfBlobUrl(
 
   doc.setDrawColor(80, 80, 80);
   doc.setLineWidth(0.3);
-  // Left: Supplier
   doc.line(margin, sigY, margin + 65, sigY);
   doc.setFont("courier", "bold");
   doc.setFontSize(8.5);
@@ -3519,7 +3574,6 @@ export async function buildConsignmentOrderPdfBlobUrl(
   doc.setTextColor(100, 100, 100);
   doc.text("Signature / Stamp / Date", margin, sigY + 8.5);
 
-  // Right: Receiver
   const rightX = 196 - 65;
   doc.line(rightX, sigY, 196, sigY);
   doc.setFont("courier", "bold");
@@ -3532,13 +3586,109 @@ export async function buildConsignmentOrderPdfBlobUrl(
   doc.text("Signature / Stamp / Date", rightX, sigY + 8.5);
 
   const totalPages = doc.getNumberOfPages();
-  for (let p = 2; p <= totalPages; p++) {
+  for (let p = startPage + 1; p <= totalPages; p++) {
     doc.setPage(p);
     drawStandardCompanyHeader(doc, logoDataUrl, company, boxTitle);
   }
-  stampHeaderPageNumbers(doc, margin);
+}
 
+export async function buildConsignmentOrderPdfBlobUrl(
+  order: ConsignmentOrderRecord,
+  mode: "order" | "delivery" = "order"
+): Promise<string> {
+  const [logoDataUrl, company] = await Promise.all([
+    getOfficialLogoDataUrl(),
+    getSharedCompanyDetails().catch(() => DEFAULT_COMPANY_DETAILS),
+  ]);
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  await renderConsignmentOrderToDoc(doc, order, mode, logoDataUrl, company);
+  stampHeaderPageNumbers(doc, 14);
   const blob = doc.output("blob");
+  return URL.createObjectURL(blob);
+}
+
+/**
+ * MF Print Document for Consignment Orders: DO + CO + CO (no INV).
+ */
+export async function generateMergedConsignmentDoAndCoPdfBlobUrl(
+  order: OrderRecord,
+  mark?: string
+): Promise<string> {
+  const [logoDataUrl, company] = await Promise.all([
+    getOfficialLogoDataUrl(),
+    getSharedCompanyDetails().catch(() => DEFAULT_COMPANY_DETAILS),
+  ]);
+  const doOrder = withConsignmentDoRemarks(order);
+  const doItems = getLineItemsForDoc(doOrder, "DO");
+  let doRendered = await renderB2BDocumentToPdf(
+    doOrder,
+    "DO",
+    logoDataUrl,
+    null,
+    0,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    mark
+  );
+  if (
+    doRendered.totalPages > 1 &&
+    doItems.length >= 3 &&
+    (doRendered.lastTablePage < doRendered.totalPages || doRendered.lastPageRowCount < 2)
+  ) {
+    doRendered = await renderB2BDocumentToPdf(
+      doOrder,
+      "DO",
+      logoDataUrl,
+      null,
+      2,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mark
+    );
+  }
+
+  const coDocNumber = order.po_number || order.doc_number;
+  const coRecord: ConsignmentOrderRecord = {
+    id: order.doc_number,
+    order_type: coDocNumber.startsWith("COR") ? "COR" : "CO",
+    doc_number: coDocNumber,
+    supplier_id: "HSG",
+    supplier_name: "HSG Global Pte Ltd",
+    buyer_id: order.buyer_details?.buyer_id || "",
+    buyer_name: order.buyer_details?.buyer_name || order.buyer_details?.chain_name || "",
+    chain_name: order.buyer_details?.chain_name || "",
+    outlet_id: order.buyer_details?.address_id || null,
+    outlet_name: order.buyer_details?.location_name || "",
+    delivery_address: order.buyer_details?.delivery_address || "",
+    delivery_date: "",
+    status: order.fulfillment_status || "Pending",
+    items: doItems.map((it) => {
+      const rec = it as unknown as Record<string, unknown>;
+      return {
+        sku: String(rec.stock_number || it.sku || ""),
+        stock_number: String(rec.stock_number || ""),
+        barcode: String(rec.barcode || ""),
+        product_name: it.product_name,
+        uom: it.uom || "EA",
+        qty: Number(it.qty || 0),
+        packing: Number(it.packing || 1),
+        remark: it.remark || "",
+        unit_price: Number(it.unit_price || 0),
+      };
+    }),
+    created_at: Number(order.create_date || Date.now()),
+  };
+
+  doRendered.doc.addPage();
+  await renderConsignmentOrderToDoc(doRendered.doc, coRecord, "order", logoDataUrl, company);
+  doRendered.doc.addPage();
+  await renderConsignmentOrderToDoc(doRendered.doc, coRecord, "order", logoDataUrl, company);
+
+  const blob = doRendered.doc.output("blob");
   return URL.createObjectURL(blob);
 }
 
