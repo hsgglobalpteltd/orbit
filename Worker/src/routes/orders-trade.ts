@@ -198,7 +198,7 @@ async function readJsonBody(c: {
   }
 }
 
-const HSG_OFFICE_LAT_LNG = "1.3197, 103.8962";
+const HSG_OFFICE_LAT_LNG = "1.3237245661879422, 103.89729355350018";
 
 function isSelfPickupBuyerDetails(buyerDetails?: {
   location_name?: string;

@@ -68,6 +68,7 @@ export interface DriverOrdersResponse {
   pending: DriverOrder[];
   in_progress: DriverOrder[];
   complete: DriverOrder[];
+  not_ready?: DriverOrder[];
 }
 
 export async function fetchDriverOrders(): Promise<DriverOrdersResponse> {
@@ -81,8 +82,14 @@ export async function fetchDriverOrders(): Promise<DriverOrdersResponse> {
       throw new Error(`HTTP ${res.status}`);
     }
     const data = (await res.json()) as DriverOrdersResponse;
-    await cacheOaSnapshot('oa_driver_orders', data);
-    return data;
+    const normalized: DriverOrdersResponse = {
+      pending: Array.isArray(data.pending) ? data.pending : [],
+      in_progress: Array.isArray(data.in_progress) ? data.in_progress : [],
+      complete: Array.isArray(data.complete) ? data.complete : [],
+      not_ready: Array.isArray(data.not_ready) ? data.not_ready : [],
+    };
+    await cacheOaSnapshot('oa_driver_orders', normalized);
+    return normalized;
   } catch (err) {
     const cached = await readOaSnapshot<DriverOrdersResponse>('oa_driver_orders');
     if (cached) return cached;

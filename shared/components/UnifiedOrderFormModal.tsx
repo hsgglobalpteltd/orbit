@@ -210,6 +210,7 @@ export function UnifiedOrderFormModal({
   const [linePacking, setLinePacking] = useState<number | string>("");
   const [linePrice, setLinePrice] = useState<number>(0);
   const [lineTax, setLineTax] = useState<"SR9" | "SR9i" | "ZR">("SR9");
+  const [lineTotal, setLineTotal] = useState<number>(0);
   const [lineRemarkText, setLineRemarkText] = useState("");
 
   useEffect(() => {
@@ -357,6 +358,7 @@ export function UnifiedOrderFormModal({
     setLinePacking("");
     setLinePrice(0);
     setLineTax("SR9");
+    setLineTotal(0);
     setLineRemarkText("");
     setLineModalOpen(true);
   };
@@ -380,6 +382,7 @@ export function UnifiedOrderFormModal({
     setLinePacking(item.sku_mode === "catalog" && item.packing ? item.packing : "");
     setLinePrice(item.unit_price);
     setLineTax(item.tax_type || "SR9");
+    setLineTotal(Math.round(item.qty * item.unit_price * 100) / 100);
     const existingRemark =
       Array.isArray(item.remarks) && item.remarks.length > 0
         ? item.remarks.join("\n")
@@ -411,9 +414,13 @@ export function UnifiedOrderFormModal({
       }
       const buyerSpecific = form.buyer_id ? getCatalogPrice?.(form.buyer_id, found.sku) : undefined;
       if (buyerSpecific !== undefined && Number.isFinite(buyerSpecific)) {
-        setLinePrice(Number(buyerSpecific));
+        const p = Number(buyerSpecific);
+        setLinePrice(p);
+        setLineTotal(Math.round(lineQty * p * 100) / 100);
       } else if (found.default_price !== undefined) {
-        setLinePrice(Number(found.default_price) || 0);
+        const p = Number(found.default_price) || 0;
+        setLinePrice(p);
+        setLineTotal(Math.round(lineQty * p * 100) / 100);
       }
     }
   };
@@ -968,7 +975,9 @@ export function UnifiedOrderFormModal({
                 setLineDesc(name);
                 const found = vendorGoods.find((g) => g.product_name === name);
                 if (found?.unit_price !== undefined) {
-                  setLinePrice(Number(found.unit_price) || 0);
+                  const p = Number(found.unit_price) || 0;
+                  setLinePrice(p);
+                  setLineTotal(Math.round(lineQty * p * 100) / 100);
                 }
               }}
             />
@@ -991,7 +1000,11 @@ export function UnifiedOrderFormModal({
               min={1}
               allowDecimal={false}
               value={lineQty}
-              onChange={(v) => setLineQty(Math.max(1, Number(v || 1)))}
+              onChange={(v) => {
+                const nextQty = Math.max(1, Number(v || 1));
+                setLineQty(nextQty);
+                setLineTotal(Math.round(nextQty * linePrice * 100) / 100);
+              }}
             />
             <NumberInput
               label="Packing"
@@ -1010,9 +1023,13 @@ export function UnifiedOrderFormModal({
               label="Price ($)"
               size="xs"
               min={0}
-              decimalScale={2}
+              decimalScale={4}
               value={linePrice}
-              onChange={(v) => setLinePrice(Number(v || 0))}
+              onChange={(v) => {
+                const nextPrice = Math.max(0, Number(v || 0));
+                setLinePrice(nextPrice);
+                setLineTotal(Math.round(lineQty * nextPrice * 100) / 100);
+              }}
             />
             <Select
               label="Tax Code"
@@ -1024,6 +1041,20 @@ export function UnifiedOrderFormModal({
               ]}
               value={lineTax}
               onChange={(v) => setLineTax((v as "SR9" | "SR9i" | "ZR") || "SR9")}
+            />
+            <NumberInput
+              label="Total ($)"
+              size="xs"
+              min={0}
+              decimalScale={2}
+              value={lineTotal}
+              onChange={(v) => {
+                const nextTotal = Math.max(0, Number(v || 0));
+                setLineTotal(nextTotal);
+                if (lineQty > 0) {
+                  setLinePrice(Math.round((nextTotal / lineQty) * 10000) / 10000);
+                }
+              }}
             />
           </Group>
 

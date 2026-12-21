@@ -70,6 +70,7 @@ import {
 } from './api';
 import { CollectReturnView } from './CollectReturnView';
 import { ConfirmItemsSlidePage } from './ConfirmItemsSlidePage';
+import { PlanRouteView } from './PlanRouteView';
 
 type DriverRoute =
   | { view: 'map' }
@@ -77,10 +78,11 @@ type DriverRoute =
   | { view: 'collect' }
   | { view: 'collect-detail'; docNumber: string }
   | { view: 'complete' }
+  | { view: 'plan-route' }
   | { view: 'deliver'; docNumber: string };
 
 const DELIVER_FILTERS = ['My Jobs', 'Pending', 'All'] as const;
-const WAREHOUSE_COORDS: [number, number] = [1.3197, 103.8962];
+const WAREHOUSE_COORDS: [number, number] = [1.3237245661879422, 103.89729355350018];
 
 function parseDriverPath(): DriverRoute {
   const path = window.location.pathname.replace(/\/+$/, '') || '/';
@@ -99,6 +101,7 @@ function parseDriverPath(): DriverRoute {
   if (path === '/driver/collect') return { view: 'collect' };
   if (path === '/driver/deliver-order') return { view: 'deliver-order' };
   if (path === '/driver/complete') return { view: 'complete' };
+  if (path === '/driver/plan-route') return { view: 'plan-route' };
   return { view: 'map' };
 }
 
@@ -286,7 +289,9 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               ? '/driver/deliver-order'
               : next.view === 'complete'
                 ? '/driver/complete'
-                : '/driver/map';
+                : next.view === 'plan-route'
+                  ? '/driver/plan-route'
+                  : '/driver/map';
     if (window.location.pathname !== targetPath || window.location.hash) {
       window.history.pushState(null, '', targetPath);
     }
@@ -1929,7 +1934,24 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   leftSection={
                     isMapCollapsed ? <IconChevronDown size={14} /> : <IconChevronUp size={14} />
                   }
-                  onClick={() => setIsMapCollapsed((v) => !v)}
+                  onClick={() => {
+                    const nextCollapsed = !isMapCollapsed;
+                    setIsMapCollapsed(nextCollapsed);
+                    if (!nextCollapsed) {
+                      window.setTimeout(() => {
+                        const m = leafletMapRef.current;
+                        if (!m) return;
+                        m.invalidateSize();
+                        m.fitBounds(
+                          [
+                            [1.22, 103.6],
+                            [1.47, 104.04],
+                          ],
+                          { padding: [8, 8], animate: true }
+                        );
+                      }, 260);
+                    }
+                  }}
                   style={{
                     position: 'absolute',
                     bottom: 8,
@@ -2660,6 +2682,12 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           <Center h="100%">
             <Loader size="sm" color="hsgGreen" />
           </Center>
+        ) : route.view === 'plan-route' ? (
+          <PlanRouteView
+            allOrders={[...data.in_progress, ...data.pending, ...(data.not_ready || [])]}
+            postalCoords={postalCoords}
+            userCoords={driverCoords}
+          />
         ) : route.view === 'complete' ? (
           completeGroups.length === 0 ? (
             <Center h="100%" p="xl">
@@ -2897,6 +2925,15 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               <IconChecklist size={20} color={route.view === 'complete' ? '#166534' : '#475569'} />
             ),
             onClick: () => navigate({ view: 'complete' }),
+          },
+          {
+            id: 'plan-route',
+            label: 'Plan Route',
+            active: route.view === 'plan-route',
+            icon: (
+              <IconNavigation size={20} color={route.view === 'plan-route' ? '#166534' : '#475569'} />
+            ),
+            onClick: () => navigate({ view: 'plan-route' }),
           },
         ]}
       />

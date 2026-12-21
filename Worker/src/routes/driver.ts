@@ -224,6 +224,7 @@ driverRoutes.get("/orders", async (c) => {
   const pending: ReturnType<typeof toDriverOrder>[] = [];
   const in_progress: ReturnType<typeof toDriverOrder>[] = [];
   const complete: ReturnType<typeof toDriverOrder>[] = [];
+  const not_ready: ReturnType<typeof toDriverOrder>[] = [];
 
   companyDeliveryRows.forEach((mf, idx) => {
     const item = toDriverOrder(mf, indexToAlphaMark(idx), imageBySku);
@@ -234,10 +235,12 @@ driverRoutes.get("/orders", async (c) => {
       in_progress.push(item);
     } else if (st === "Delivered") {
       complete.push(item);
+    } else if (st === "Ready to Pick" || st === "Picking") {
+      not_ready.push(item);
     }
   });
 
-  return c.json({ pending, in_progress, complete });
+  return c.json({ pending, in_progress, complete, not_ready });
 });
 
 // POST /api/driver/orders/:docNumber/start (Load onto vehicle)
