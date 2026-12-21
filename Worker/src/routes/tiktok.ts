@@ -193,6 +193,7 @@ function normalizeOrder(row: TiktokOrderRow) {
     items,
     packed_by: String(pack.packed_by || raw.packed_by || ""),
     packed_at: Number(pack.packed_at || raw.packed_at || 0),
+    before_pack_at: Number(pack.before_pack_at || raw.before_pack_at || 0),
     proof_photo: String(pack.proof_photo || raw.proof_photo || lastPackLog?.photoUrl || ""),
     before_pack_photo: String(
       pack.before_pack_photo || raw.before_pack_photo || lastBeforeLog?.photoUrl || ""
@@ -1694,6 +1695,7 @@ tiktokRoutes.get("/summary", async (c) => {
         tab: ord.tab,
         packed_by: ord.packed_by,
         packed_at: ord.packed_at,
+        before_pack_at: ord.before_pack_at,
         before_pack_photo: ord.before_pack_photo,
         proof_photo: ord.proof_photo,
         create_time: ord.create_time,

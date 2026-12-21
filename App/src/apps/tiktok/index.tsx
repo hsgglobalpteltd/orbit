@@ -36,7 +36,7 @@ import { Header } from '../../core/ui/Header';
 import { OrderItemCard } from '../../core/ui/OrderItemCard';
 import { useToast } from '../../core/ui/Toast';
 import { WORKER_URL } from '../../core/api/client';
-import { cacheFirstFetch } from '../../../../shared/lib/local-cache';
+import { cacheFirstFetch, writeLocalCache } from '../../../../shared/lib/local-cache';
 
 interface CatalogExpandedItem {
   sku: string;
@@ -56,6 +56,7 @@ interface TiktokOaOrder {
   tab: 'pending' | 'awaiting_collection' | 'in_transit' | 'complete' | 'cancel';
   packed_by?: string;
   packed_at?: number;
+  before_pack_at?: number;
   before_pack_photo?: string;
   proof_photo?: string;
   create_time?: number;
@@ -237,12 +238,16 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         return (await res.json()) as SummaryPayload;
       };
 
-      const data = forceNetwork
-        ? await fetcher()
-        : await cacheFirstFetch<SummaryPayload>('oa_tiktok_summary', fetcher, (fresh) => {
-            setShops(fresh.shops || []);
-            setOrders(fresh.orders || []);
-          });
+      let data: SummaryPayload;
+      if (forceNetwork) {
+        data = await fetcher();
+        writeLocalCache('oa_tiktok_summary', data);
+      } else {
+        data = await cacheFirstFetch<SummaryPayload>('oa_tiktok_summary', fetcher, (fresh) => {
+          setShops(fresh.shops || []);
+          setOrders(fresh.orders || []);
+        });
+      }
 
       setShops(data.shops || []);
       setOrders(data.orders || []);
@@ -447,6 +452,14 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           error?: string;
           message?: string;
           packed_by?: string;
+          photo_url?: string;
+          order?: {
+            before_pack_photo?: string;
+            before_pack_at?: number;
+            proof_photo?: string;
+            packed_by?: string;
+            packed_at?: number;
+          };
         };
         if (!res.ok) {
           if (json.error === 'ORDER_CANCELLED') {
@@ -477,6 +490,17 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         }
         playBeep(true);
         navigator.vibrate?.(50);
+        const nextBeforePhoto = json.photo_url || json.order?.before_pack_photo || photo;
+        const nextBeforeAt = json.order?.before_pack_at || Date.now();
+        setOrders((prev) => {
+          const nextOrders = prev.map((item) =>
+            item.id === ord.id
+              ? { ...item, before_pack_photo: nextBeforePhoto, before_pack_at: nextBeforeAt }
+              : item
+          );
+          writeLocalCache('oa_tiktok_summary', { shops, orders: nextOrders });
+          return nextOrders;
+        });
         setBeforePackOrder(null);
         snappedPhotoRef.current = '';
         setSnappedPhoto('');
@@ -498,7 +522,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         setSubmitting(false);
       }
     },
-    [currentUser?.name, loadSummary, showToast]
+    [currentUser?.name, loadSummary, shops, showToast]
   );
 
   const snapFromLiveVideo = async () => {
@@ -554,6 +578,14 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           error?: string;
           message?: string;
           packed_by?: string;
+          photo_url?: string;
+          order?: {
+            before_pack_photo?: string;
+            before_pack_at?: number;
+            proof_photo?: string;
+            packed_by?: string;
+            packed_at?: number;
+          };
         };
         if (!res.ok) {
           if (json.error === 'BEFORE_PACK_REQUIRED') {
@@ -602,6 +634,24 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         }
         playBeep(true);
         navigator.vibrate?.(60);
+        const nextProofPhoto = json.photo_url || json.order?.proof_photo || photo;
+        const nextPackedAt = json.order?.packed_at || Date.now();
+        const nextPackedBy = json.order?.packed_by || currentUser?.name || 'Staff';
+        setOrders((prev) => {
+          const nextOrders = prev.map((item) =>
+            item.id === ord.id
+              ? {
+                  ...item,
+                  tab: 'awaiting_collection' as const,
+                  proof_photo: nextProofPhoto,
+                  packed_at: nextPackedAt,
+                  packed_by: nextPackedBy,
+                }
+              : item
+          );
+          writeLocalCache('oa_tiktok_summary', { shops, orders: nextOrders });
+          return nextOrders;
+        });
         showToast(`Packed: ${ord.tracking_number || ord.id}`, 'success', 2500);
         setStatusBanner({
           type: 'ok',
@@ -619,7 +669,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         setSubmitting(false);
       }
     },
-    [currentUser?.name, loadSummary, resetToSnap, showToast]
+    [currentUser?.name, loadSummary, resetToSnap, shops, showToast]
   );
 
   const handleScannedCode = useCallback(
@@ -690,7 +740,7 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         return;
       }
 
-      if (!matched.before_pack_photo) {
+      if (!matched.before_pack_photo && !matched.before_pack_at) {
         playBeep(false);
         navigator.vibrate?.([120, 60, 120]);
         showToast(
@@ -990,9 +1040,12 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     const list = orders.filter((o) => {
       if (activeMode === 'before_pack') {
         if (cameraTargetList === 'pending') {
-          return o.tab === 'pending' && !o.before_pack_photo;
+          return o.tab === 'pending' && !o.before_pack_photo && !o.before_pack_at;
         }
-        return (o.tab === 'pending' || o.tab === 'awaiting_collection') && Boolean(o.before_pack_photo);
+        return (
+          (o.tab === 'pending' || o.tab === 'awaiting_collection') &&
+          Boolean(o.before_pack_photo || o.before_pack_at)
+        );
       }
       if (cameraTargetList === 'pending') {
         return o.tab === 'pending';

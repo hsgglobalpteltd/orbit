@@ -32,6 +32,8 @@ export interface ConfirmItemsSlidePageProps {
   color?: string;
   loading?: boolean;
   hideSlide?: boolean;
+  secondaryActionLabel?: string;
+  onSecondaryAction?: () => void;
   onImageClick?: (imageUrl: string, mark: string) => void;
   onBack: () => void;
   onRefresh: () => void;
@@ -65,6 +67,8 @@ export const ConfirmItemsSlidePage: React.FC<ConfirmItemsSlidePageProps> = ({
   color = '#166534',
   loading = false,
   hideSlide = false,
+  secondaryActionLabel,
+  onSecondaryAction,
   onImageClick,
   onBack,
   onRefresh,
@@ -220,16 +224,40 @@ export const ConfirmItemsSlidePage: React.FC<ConfirmItemsSlidePageProps> = ({
             />
           </>
         )}
-        <Button
-          fullWidth
-          size="sm"
-          variant={hideSlide ? 'default' : 'subtle'}
-          color={hideSlide ? undefined : 'red'}
-          disabled={loading}
-          onClick={onBack}
-        >
-          {cancelLabel}
-        </Button>
+        {hideSlide && onSecondaryAction && secondaryActionLabel ? (
+          <Group gap="xs" wrap="nowrap" w="100%">
+            <Button
+              size="sm"
+              variant="default"
+              disabled={loading}
+              style={{ flex: '0 0 60%' }}
+              onClick={onBack}
+            >
+              {cancelLabel}
+            </Button>
+            <Button
+              size="sm"
+              variant="subtle"
+              color="red"
+              loading={loading}
+              style={{ flex: 1 }}
+              onClick={onSecondaryAction}
+            >
+              {secondaryActionLabel}
+            </Button>
+          </Group>
+        ) : (
+          <Button
+            fullWidth
+            size="sm"
+            variant={hideSlide ? 'default' : 'subtle'}
+            color={hideSlide ? undefined : 'red'}
+            disabled={loading}
+            onClick={onBack}
+          >
+            {cancelLabel}
+          </Button>
+        )}
       </Stack>
 
       <Footer showWelcome={false} showLogout={false} compact />

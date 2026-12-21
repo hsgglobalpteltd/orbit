@@ -528,7 +528,6 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         const isLoadedOrOut =
           ord.fulfillment_status === 'Loaded' ||
           ord.fulfillment_status === 'Out for Delivery';
-        const isOut = ord.fulfillment_status === 'Out for Delivery';
         const isReady = ord.fulfillment_status === 'Ready to Delivery';
         const isMine = !ord.last_handled_by || ord.last_handled_by === actorName;
         const isActivePhase = ord.driver_phase === 'heading' || ord.driver_phase === 'arrived';
@@ -562,9 +561,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         const marker = L.marker([lat, lng], { icon });
         marker.on('click', () => {
           map.setView([lat, lng], Math.max(map.getZoom(), 15), { animate: true });
-          if (jobOn && isOut && isMine) {
-            openDeliverPage(ord);
-          } else {
+          if (!jobOn) {
             setSelectedMapReturn(null);
             setSelectedMapOrder(ord);
           }
@@ -884,16 +881,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     }
 
     try {
-      const res = await setDriverOrderPhase(ord.doc_number, nextPhase, actorName, cancelReason);
-      if (!res.queued) {
-        if (shouldDelayReorder) {
-          window.setTimeout(() => {
-            void loadOrders();
-          }, 720);
-        } else {
-          await loadOrders();
-        }
-      }
+      await setDriverOrderPhase(ord.doc_number, nextPhase, actorName, cancelReason);
     } catch (err) {
       if (phaseReorderTimerRef.current !== null) {
         window.clearTimeout(phaseReorderTimerRef.current);
@@ -1266,7 +1254,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           color={isReverse ? '#DC2626' : '#166534'}
           cancelLabel={
             confirmSlide.kind === 'inspect'
-              ? 'Back'
+              ? 'Close Inspect'
               : confirmSlide.kind === 'load'
                 ? 'Cancel Load'
                 : confirmSlide.kind === 'unload'
@@ -1274,6 +1262,22 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   : 'Cancel'
           }
           hideSlide={confirmSlide.kind === 'inspect'}
+          secondaryActionLabel={
+            confirmSlide.kind === 'inspect' &&
+            ord &&
+            ord.fulfillment_status === 'Loaded' &&
+            (!ord.last_handled_by || ord.last_handled_by === actorName)
+              ? 'Unload Goods'
+              : undefined
+          }
+          onSecondaryAction={
+            confirmSlide.kind === 'inspect' &&
+            ord &&
+            ord.fulfillment_status === 'Loaded' &&
+            (!ord.last_handled_by || ord.last_handled_by === actorName)
+              ? () => setConfirmSlide({ kind: 'unload', order: ord })
+              : undefined
+          }
           loading={submitting}
           onBack={() => setConfirmSlide(null)}
           onRefresh={loadOrders}
@@ -2006,7 +2010,6 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                     fullAddress
                                     copyAddressText={formatDriverCopyAddress(ord)}
                                     subMeta={`${ord.zone} · ${formatDriverCopyAddress(ord)}${ord.delivery_instruction ? ` · ${ord.delivery_instruction}` : ''}`}
-                                    onClick={() => openDeliverPage(ord)}
                                     footerActions={
                                       <Stack gap="xs" w="100%">
                                         {ord.do_img_url && (
@@ -2180,17 +2183,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                               >
                                 Close
                               </Button>
-                              {isDispatched ? (
-                                <Button
-                                  size="sm"
-                                  color="hsgGreen"
-                                  style={{ flex: 1 }}
-                                  disabled={!isMine}
-                                  onClick={() => openDeliverPage(selectedMapOrder)}
-                                >
-                                  Deliver Goods
-                                </Button>
-                              ) : isOut ? (
+                              {isOut ? (
                                 <Button
                                   size="sm"
                                   color="hsgGreen"
@@ -2537,34 +2530,42 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             {jobOn &&
               !isMapFullscreen &&
               (() => {
-                const arrivedOrd = timelineOrders.find((o) => o.driver_phase === 'arrived');
-                if (!arrivedOrd) return null;
+                const arrivedOrd = timelineOrders.find((o) => o.driver_phase === 'arrived') || null;
                 return (
-                  <Stack
-                    gap="xs"
-                    px="md"
-                    py="sm"
+                  <Box
                     bg="white"
-                    style={{ borderTop: '1px solid #E2E8F0', flexShrink: 0 }}
+                    style={{
+                      borderTop: arrivedOrd ? '1px solid #E2E8F0' : 'none',
+                      flexShrink: 0,
+                      overflow: 'hidden',
+                      maxHeight: arrivedOrd ? 180 : 0,
+                      opacity: arrivedOrd ? 1 : 0,
+                      pointerEvents: arrivedOrd ? 'auto' : 'none',
+                      transition: 'opacity 240ms ease-in-out, max-height 240ms ease-in-out',
+                    }}
                   >
-                    <SlideToConfirmButton
-                      label="Process Deliver Goods"
-                      direction="ltr"
-                      color="#166534"
-                      disabled={submitting}
-                      onConfirm={() => openDeliverPage(arrivedOrd)}
-                    />
-                    <SlideToConfirmButton
-                      label="Cancel This Delivery"
-                      direction="rtl"
-                      color="#DC2626"
-                      disabled={submitting}
-                      onConfirm={() => {
-                        setCancelReasonText('');
-                        setCancelReasonModal(arrivedOrd);
-                      }}
-                    />
-                  </Stack>
+                    {arrivedOrd && (
+                      <Stack gap="xs" px="md" py="sm">
+                        <SlideToConfirmButton
+                          label="Process Deliver Goods"
+                          direction="ltr"
+                          color="#166534"
+                          disabled={submitting}
+                          onConfirm={() => openDeliverPage(arrivedOrd)}
+                        />
+                        <SlideToConfirmButton
+                          label="Cancel This Delivery"
+                          direction="rtl"
+                          color="#DC2626"
+                          disabled={submitting}
+                          onConfirm={() => {
+                            setCancelReasonText('');
+                            setCancelReasonModal(arrivedOrd);
+                          }}
+                        />
+                      </Stack>
+                    )}
+                  </Box>
                 );
               })()}
           </>
@@ -2674,11 +2675,6 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   fullAddress
                   copyAddressText={formatDriverCopyAddress(ord)}
                   subMeta={`${ord.zone} · Delivery ${formatDMY(ord.delivery_date)} · ${formatDriverCopyAddress(ord)}`}
-                  onClick={() => {
-                    if (isDispatched && isMine) {
-                      openDeliverPage(ord);
-                    }
-                  }}
                   statusLines={
                     <>
                       {ord.fulfillment_type === 'Appointment' && ord.appointment_at && (
@@ -2750,9 +2746,9 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                             size="compact-xs"
                             color="hsgGreen"
                             disabled={!isMine}
-                            onClick={() => openDeliverPage(ord)}
+                            onClick={() => navigate({ view: 'map' })}
                           >
-                            Deliver Goods
+                            Go to Route Map
                           </Button>
                         ) : !isOut && !jobOn && isReadyToLoad ? (
                           <Button

@@ -190,6 +190,7 @@ export async function setDriverOrderPhase(
   actionBy: string,
   cancelReason?: string
 ): Promise<{ queued?: boolean }> {
+  await applyDriverOptimisticPhase(docNumber, phase, actionBy);
   const res = await oaMutationFetch(
     `${WORKER_URL}/api/driver/orders/${encodeURIComponent(docNumber)}/phase`,
     {
@@ -202,7 +203,6 @@ export async function setDriverOrderPhase(
       },
     }
   );
-  if (res.queued) await applyDriverOptimisticPhase(docNumber, phase, actionBy);
   return { queued: Boolean(res.queued) };
 }
 
