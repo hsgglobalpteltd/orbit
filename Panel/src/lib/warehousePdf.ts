@@ -13,7 +13,9 @@ import {
   type WarehouseTransactionRecord,
 } from "./warehouseApi";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+const API_BASE =
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV ? "" : "https://orbit.hsgglobalpteltd.workers.dev");
 
 const TX_LABELS: Record<string, string> = {
   START_QTY: "Start Quantity (Opening)",

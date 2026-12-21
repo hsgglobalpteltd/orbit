@@ -604,6 +604,7 @@ export function saveOrderInvoice(
   docNumber: string,
   payload: {
     inv_number: string;
+    orbit_inv_number?: string;
     tax_type?: "SR9" | "SR9i" | "ZR";
     inv_date?: number;
     billing_address?: string;

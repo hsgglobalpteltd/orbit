@@ -1457,8 +1457,10 @@ export function TradeOrdersPage() {
           !finalOrder.ref_document?.inv_number
         ) {
           const billingAddr = d.buyer_details?.billing_address?.trim() || "";
+          const doMatch = d.do_number.trim().match(/^DO([A-Z0-9]{6})$/i);
           const invRes = await saveOrderInvoice(d.doc_number, {
-            inv_number: d.do_number.trim(),
+            inv_number: "",
+            ...(doMatch ? { orbit_inv_number: `INV${doMatch[1].toUpperCase()}` } : {}),
             billing_address: billingAddr,
             items: cleanItems,
             action_by: actorName,
@@ -1495,7 +1497,11 @@ export function TradeOrdersPage() {
                       ...(o.ref_document || {}),
                       do_number: d.do_number.trim(),
                       ...(flowMode === "final_to_finance" && !o.ref_document?.inv_number
-                        ? { inv_number: d.do_number.trim() }
+                        ? {
+                            inv_number: d.do_number
+                              .trim()
+                              .replace(/^DO([A-Z0-9]{6})$/i, "INV$1"),
+                          }
                         : {}),
                     },
                   };
@@ -1572,7 +1578,14 @@ export function TradeOrdersPage() {
         matched_address_id: null,
         do_number:
           flowMode === "final_to_finance"
-            ? order.doc_number
+            ? (() => {
+                const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+                let code = "";
+                for (let i = 0; i < 6; i++) {
+                  code += chars[Math.floor(Math.random() * chars.length)];
+                }
+                return `DO${code}`;
+              })()
             : millionMatch?.do_number || "",
         items: normalizedSource,
         original_items: normalizedOriginal,
@@ -1863,8 +1876,10 @@ export function TradeOrdersPage() {
         if (!billingAddr) {
           throw new Error("Billing address is required to generate Invoice.");
         }
+        const doMatch = payload.doNumber.trim().match(/^DO([A-Z0-9]{6})$/i);
         return saveOrderInvoice(payload.docNumber, {
-          inv_number: payload.doNumber,
+          inv_number: "",
+          ...(doMatch ? { orbit_inv_number: `INV${doMatch[1].toUpperCase()}` } : {}),
           billing_address: billingAddr,
           items: payload.doItems,
           action_by: actorName,
@@ -1891,7 +1906,11 @@ export function TradeOrdersPage() {
                           ...(o.ref_document || {}),
                           do_number: payload.doNumber,
                           ...(flowMode === "final_to_finance" && !o.ref_document?.inv_number
-                            ? { inv_number: payload.doNumber }
+                            ? {
+                                inv_number: payload.doNumber
+                                  .trim()
+                                  .replace(/^DO([A-Z0-9]{6})$/i, "INV$1"),
+                              }
                             : {}),
                         },
                       }
@@ -2631,7 +2650,14 @@ export function TradeOrdersPage() {
     setDoNumber(
       existingDo ||
         (flowMode === "final_to_finance"
-          ? order.doc_number
+          ? (() => {
+              const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+              let code = "";
+              for (let i = 0; i < 6; i++) {
+                code += chars[Math.floor(Math.random() * chars.length)];
+              }
+              return `DO${code}`;
+            })()
           : millionMatch?.do_number || "")
     );
     setDoLines(

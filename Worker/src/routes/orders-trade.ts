@@ -3529,12 +3529,25 @@ ordersRoutes.patch("/:docNumber/invoice", async (c) => {
   const flowMode = settingRow?.b2b_flow_mode || "finance_first";
   const explicitMillionInv =
     typeof body.million_inv_number === "string" ? body.million_inv_number.trim() : "";
+  const explicitOrbitInv =
+    typeof body.orbit_inv_number === "string" ? body.orbit_inv_number.trim() : "";
   const prevRef = (existing.ref_document || {}) as Record<string, unknown>;
+  const doStr = String(prevRef.do_number || "").trim();
+  const doCodeMatch = doStr.match(/^DO([A-Z0-9]{6})$/i);
   const orbitInvNumber =
-    typeof prevRef.orbit_inv_number === "string" && prevRef.orbit_inv_number.trim()
+    explicitOrbitInv ||
+    (typeof prevRef.orbit_inv_number === "string" && prevRef.orbit_inv_number.trim()
       ? prevRef.orbit_inv_number.trim()
-      : generateOrbitInvNumber();
-  const millionInvNumber = explicitMillionInv || invNumber;
+      : doCodeMatch
+        ? `INV${doCodeMatch[1].toUpperCase()}`
+        : generateOrbitInvNumber());
+  const millionInvNumber =
+    explicitMillionInv ||
+    (flowMode === "final_to_finance" ||
+    invNumber === existing.doc_number ||
+    (doStr && invNumber === doStr)
+      ? ""
+      : invNumber);
   const invDisplay = formatInvoiceDisplay(orbitInvNumber, millionInvNumber);
 
   const now = Date.now();

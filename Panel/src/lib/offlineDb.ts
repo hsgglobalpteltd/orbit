@@ -97,7 +97,9 @@ export async function syncPanelVersions(
 
   await checkAndSyncVersions({
     dbName: PANEL_DB_NAME,
-    apiBase: import.meta.env.VITE_API_BASE_URL || "",
+    apiBase:
+      import.meta.env.VITE_API_BASE_URL ||
+      (import.meta.env.DEV ? "" : "https://orbit.hsgglobalpteltd.workers.dev"),
     getHeaders: () => {
       const token = getAuthToken();
       const headers: Record<string, string> = {
