@@ -3524,22 +3524,27 @@ async function renderConsignmentOrderToDoc(
       qty: number;
       packing?: number;
       remark?: string;
+      rsp?: number;
+      unit_price?: number;
     };
     const qty = Number(item.qty) || 0;
     const packing = Number(item.packing) || 1;
     const ctn = packing > 0 ? qty / packing : qty;
     const ctnFmt = Number.isInteger(ctn) ? String(ctn) : ctn.toFixed(2);
+    const rspVal = Number(item.rsp || item.unit_price || 0);
+    const rspFmt = `$${rspVal.toFixed(2)}`;
     const rawDesc = (item.product_name || "").replace(/\s+/g, " ").trim().toUpperCase();
     const cleanRemark = (item.remark || "").trim();
     const isAutoStockRemark = /^stock\s*no\s*:/i.test(cleanRemark);
     const descWithRemark =
       cleanRemark && !isAutoStockRemark ? `${rawDesc} (${cleanRemark})` : rawDesc;
     const descText =
-      descWithRemark.length > 42 ? `${descWithRemark.slice(0, 39)}...` : descWithRemark;
+      descWithRemark.length > 36 ? `${descWithRemark.slice(0, 33)}...` : descWithRemark;
     return [
       (item.stock_number || item.sku || "-").toUpperCase(),
       item.barcode || "-",
       descText,
+      rspFmt,
       `${qty} EA`,
       `${ctnFmt} CTN`,
     ];
@@ -3548,7 +3553,7 @@ async function renderConsignmentOrderToDoc(
   const startPage = doc.getNumberOfPages();
   autoTable(doc, {
     startY: y + 3,
-    head: [["Stock Number", "Barcode", "Description", "Qty", "Carton"]],
+    head: [["Stock Number", "Barcode", "Description", "RSP", "Qty", "Carton"]],
     body: rows,
     margin: { left: margin, right: margin },
     theme: "grid",
@@ -3567,11 +3572,12 @@ async function renderConsignmentOrderToDoc(
       fontSize: 8,
     },
     columnStyles: {
-      0: { cellWidth: 28, fontSize: 8 },
-      1: { cellWidth: 34, fontSize: 8 },
+      0: { cellWidth: 26, fontSize: 8 },
+      1: { cellWidth: 32, fontSize: 8 },
       2: { cellWidth: "auto", fontSize: 8, overflow: "ellipsize" },
-      3: { cellWidth: 18, halign: "right", fontStyle: "bold", fontSize: 8 },
-      4: { cellWidth: 18, halign: "right", fontSize: 8 },
+      3: { cellWidth: 16, halign: "right", fontSize: 8 },
+      4: { cellWidth: 18, halign: "right", fontStyle: "bold", fontSize: 8 },
+      5: { cellWidth: 18, halign: "right", fontSize: 8 },
     },
   });
 
@@ -3699,6 +3705,7 @@ export async function generateMergedConsignmentDoAndCoPdfBlobUrl(
         packing: Number(it.packing || 1),
         remark: it.remark || "",
         unit_price: Number(it.unit_price || 0),
+        rsp: Number(rec.rsp ?? it.unit_price ?? 0),
       };
     }),
     created_at: Number(order.create_date || Date.now()),

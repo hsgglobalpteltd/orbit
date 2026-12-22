@@ -64,6 +64,7 @@ import {
   createBuyerPriceSheet,
   createOrder,
   deleteOrder,
+  detectPoPages,
   fetchAllBuyerLocations,
   fetchBuyerLocations,
   fetchBuyerPriceSheets,
@@ -271,6 +272,8 @@ export function TradeOrdersPage() {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const attachPoInputRef = useRef<HTMLInputElement | null>(null);
   const attachPoTargetDocRef = useRef<string | null>(null);
+  const bulkReattachInputRef = useRef<HTMLInputElement | null>(null);
+  const [isBulkReattachingPo, setIsBulkReattachingPo] = useState(false);
   const uploadPdfBlobUrl = useMemo(() => {
     if (!uploadFile) return null;
     return URL.createObjectURL(uploadFile);
@@ -2365,14 +2368,26 @@ export function TradeOrdersPage() {
     file: File | null
   ) => {
     if (!file || createdOrders.length === 0) return;
-    for (const ord of createdOrders) {
+    const isMultiPo = draftSnapshot.length > 1;
+    for (let idx = 0; idx < createdOrders.length; idx++) {
+      const ord = createdOrders[idx];
       try {
-        const matchedDraft = draftSnapshot.find(
-          (d) =>
-            d.purchase_order_number.trim().toUpperCase() ===
-            (ord.po_number || "").trim().toUpperCase()
-        );
-        const pages = await renderPdfFilePagesToDataUrls(file, matchedDraft?.page_numbers);
+        const ordPo = (ord.po_number || "").trim().toUpperCase();
+        const matchedDraft =
+          draftSnapshot.find(
+            (d) => d.purchase_order_number.trim().toUpperCase() === ordPo
+          ) ||
+          (createdOrders.length === draftSnapshot.length ? draftSnapshot[idx] : undefined);
+        const pageNums = matchedDraft?.page_numbers;
+        if (isMultiPo && (!Array.isArray(pageNums) || pageNums.length === 0)) {
+          notifications.show({
+            color: "orange",
+            title: "PO Page Not Detected",
+            message: `PO ${ord.po_number || ord.doc_number} was created without a PO attachment because its page number was not detected. Use Attach PO to attach it manually.`,
+          });
+          continue;
+        }
+        const pages = await renderPdfFilePagesToDataUrls(file, pageNums);
         if (pages.length > 0) {
           await uploadOrderPoSnapshots(ord.doc_number, pages);
         }
@@ -2424,6 +2439,128 @@ export function TradeOrdersPage() {
       });
     },
   });
+
+  const handleBulkReattachPoFiles = async (fileList: FileList | null) => {
+    const files = fileList ? Array.from(fileList) : [];
+    if (files.length === 0) return;
+    setIsBulkReattachingPo(true);
+    let attachedCount = 0;
+    const unmatchedPos: string[] = [];
+    const failedMessages: string[] = [];
+
+    try {
+      const [inProgressRes, pendingRes] = await Promise.all([
+        fetchOrders({ channel: "B2B", status: "In Progress", limit: 100 }),
+        fetchOrders({ channel: "B2B", status: "Pending", limit: 100 }),
+      ]);
+      const seedOrders = [
+        ...(ordersQuery.data?.orders || []),
+        ...(inProgressRes.orders || []),
+        ...(pendingRes.orders || []),
+      ].filter((o) => String(o.status || "").trim().toLowerCase() !== "deleted");
+      const orderByPo = new Map<string, OrderRecord>();
+      for (const ord of seedOrders) {
+        const key = String(ord.po_number || "").trim().toUpperCase();
+        if (key && !orderByPo.has(key)) {
+          orderByPo.set(key, ord);
+        }
+      }
+
+      const findOrderByPo = async (rawPo: string): Promise<OrderRecord | undefined> => {
+        const key = rawPo.trim().toUpperCase();
+        if (!key) return undefined;
+        const cached = orderByPo.get(key);
+        if (cached) return cached;
+        const searchRes = await fetchOrders({ channel: "B2B", search: rawPo.trim(), limit: 20 });
+        const found = (searchRes.orders || []).find(
+          (o) =>
+            String(o.status || "").trim().toLowerCase() !== "deleted" &&
+            String(o.po_number || "").trim().toUpperCase() === key
+        );
+        if (found) orderByPo.set(key, found);
+        return found;
+      };
+
+      for (const file of files) {
+        try {
+          const isPdf =
+            file.type.includes("pdf") || file.name.toLowerCase().endsWith(".pdf");
+          const base64 = await fileToBase64(file);
+          const detected = await detectPoPages({
+            pdf: base64,
+            mime_type: file.type || (isPdf ? "application/pdf" : "image/png"),
+          });
+          const pos = detected.pos || [];
+          if (pos.length === 0) {
+            failedMessages.push(`${file.name}: No PO numbers detected.`);
+            continue;
+          }
+
+          for (const po of pos) {
+            const poKey = String(po.purchase_order_number || "").trim().toUpperCase();
+            if (!poKey) continue;
+            const matchedOrder = await findOrderByPo(po.purchase_order_number);
+            if (!matchedOrder) {
+              unmatchedPos.push(po.purchase_order_number);
+              continue;
+            }
+
+            let pages: string[] = [];
+            if (isPdf) {
+              const pageNums =
+                Array.isArray(po.page_numbers) && po.page_numbers.length > 0
+                  ? po.page_numbers
+                  : undefined;
+              pages = await renderPdfFilePagesToDataUrls(file, pageNums);
+            } else {
+              pages = [base64];
+            }
+
+            if (pages.length === 0) {
+              failedMessages.push(`${po.purchase_order_number}: Could not render page image.`);
+              continue;
+            }
+
+            await uploadOrderPoSnapshots(matchedOrder.doc_number, pages);
+            attachedCount += 1;
+          }
+        } catch (err) {
+          failedMessages.push(
+            `${file.name}: ${err instanceof Error ? err.message : "Failed to process file."}`
+          );
+        }
+      }
+
+      queryClient.invalidateQueries({ queryKey: ["orders", "B2B"] });
+      queryClient.invalidateQueries({ queryKey: ["orders", "fulfillment"] });
+
+      if (attachedCount > 0 && unmatchedPos.length === 0 && failedMessages.length === 0) {
+        notifications.show({
+          color: "green",
+          title: "Re-Attached PO's",
+          message: `Attached PO snapshots to ${attachedCount} order(s).`,
+        });
+      } else {
+        const parts: string[] = [];
+        if (attachedCount > 0) parts.push(`Attached ${attachedCount} order(s).`);
+        if (unmatchedPos.length > 0) parts.push(`No matching order for PO: ${unmatchedPos.join(", ")}.`);
+        if (failedMessages.length > 0) parts.push(failedMessages.join(" "));
+        notifications.show({
+          color: attachedCount > 0 ? "yellow" : "red",
+          title: "Re-Attach PO's Summary",
+          message: parts.join(" ") || "No POs were attached.",
+        });
+      }
+    } catch (err) {
+      notifications.show({
+        color: "red",
+        title: "Re-Attach PO's Failed",
+        message: err instanceof Error ? err.message : "Could not re-attach POs.",
+      });
+    } finally {
+      setIsBulkReattachingPo(false);
+    }
+  };
 
   const registerSinglePoMutation = useMutation({
     mutationFn: (po: DraftPoState) =>
@@ -3059,6 +3196,7 @@ export function TradeOrdersPage() {
             <Button
               size="xs"
               h={36}
+              loading={isBulkReattachingPo}
               leftSection={<IconUpload size={14} stroke={1.6} />}
               style={{
                 borderTopRightRadius: 0,
@@ -3084,6 +3222,12 @@ export function TradeOrdersPage() {
                 </ActionIcon>
               </Menu.Target>
               <Menu.Dropdown>
+                <Menu.Item
+                  disabled={isBulkReattachingPo}
+                  onClick={() => bulkReattachInputRef.current?.click()}
+                >
+                  Re-Attach PO&apos;s
+                </Menu.Item>
                 <Menu.Item onClick={openCustomOrderModal}>
                   Create Custom Order
                 </Menu.Item>
@@ -3493,21 +3637,19 @@ export function TradeOrdersPage() {
                             </ActionIcon>
                           </Menu.Target>
                           <Menu.Dropdown>
-                            {!order.ref_document?.po_file_url &&
-                              !(
-                                order.ref_document?.po_snapshot_urls &&
-                                order.ref_document.po_snapshot_urls.length > 0
-                              ) && (
-                                <Menu.Item
-                                  disabled={attachPoMutation.isPending}
-                                  onClick={() => {
-                                    attachPoTargetDocRef.current = order.doc_number;
-                                    attachPoInputRef.current?.click();
-                                  }}
-                                >
-                                  Attach PO
-                                </Menu.Item>
-                              )}
+                            <Menu.Item
+                              disabled={attachPoMutation.isPending}
+                              onClick={() => {
+                                attachPoTargetDocRef.current = order.doc_number;
+                                attachPoInputRef.current?.click();
+                              }}
+                            >
+                              {order.ref_document?.po_file_url ||
+                              (order.ref_document?.po_snapshot_urls &&
+                                order.ref_document.po_snapshot_urls.length > 0)
+                                ? "Re-Attach PO"
+                                : "Attach PO"}
+                            </Menu.Item>
                             {!hasDo ? (
                               <>
                                 {!order.ref_document?.po_file_url &&
@@ -5077,22 +5219,7 @@ export function TradeOrdersPage() {
                 onChange={(e) => toggleAutoSyncMutation.mutate(e.currentTarget.checked)}
               />
             </Group>
-            <input
-        ref={attachPoInputRef}
-        type="file"
-        accept="application/pdf,image/*"
-        style={{ display: "none" }}
-        onChange={(e) => {
-          const file = e.currentTarget.files?.[0] || null;
-          e.currentTarget.value = "";
-          const docNumber = attachPoTargetDocRef.current;
-          attachPoTargetDocRef.current = null;
-          if (file && docNumber) {
-            attachPoMutation.mutate({ docNumber, file });
-          }
-        }}
-      />
-    </Paper>
+          </Paper>
 
           <Group justify="space-between" align="center">
             <Text size="xs" c="dimmed">
@@ -5421,6 +5548,21 @@ export function TradeOrdersPage() {
           if (file && docNumber) {
             attachPoMutation.mutate({ docNumber, file });
           }
+        }}
+      />
+      <input
+        ref={bulkReattachInputRef}
+        type="file"
+        multiple
+        accept="application/pdf,image/*"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const files = e.currentTarget.files;
+          void handleBulkReattachPoFiles(files).finally(() => {
+            if (bulkReattachInputRef.current) {
+              bulkReattachInputRef.current.value = "";
+            }
+          });
         }}
       />
     </Paper>

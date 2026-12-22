@@ -2004,6 +2004,59 @@ ordersRoutes.post("/million-sync-poll", async (c) => {
   return c.json(res);
 });
 
+// POST /api/orders/trade/detect-po-pages (Lightweight OCR to map PO numbers -> 1-indexed page numbers for bulk Re-Attach PO's)
+ordersRoutes.post("/detect-po-pages", async (c) => {
+  const body = await readJsonBody(c);
+  const pdf = typeof body.pdf === "string" ? body.pdf : "";
+  const mimeType = typeof body.mime_type === "string" && body.mime_type ? body.mime_type : "application/pdf";
+
+  if (!pdf) {
+    return c.json({ error: "Missing PDF/image file data." }, 400);
+  }
+
+  const apiKey = await resolveGeminiApiKey(c.env);
+  if (!apiKey) {
+    return c.json({ error: "Gemini API key not configured in System Settings." }, 500);
+  }
+
+  const cleanBase64 = pdf.includes(",") ? pdf.split(",").pop() || "" : pdf;
+  const prompt = `You are a Purchase Order (PO) page indexing assistant.
+Analyze the attached document (PDF or image), which may contain ONE or MULTIPLE separate Purchase Orders across one or multiple pages.
+
+Rules:
+1. Identify EVERY distinct Purchase Order by its Purchase Order Number (e.g., PO No., P/O Number, Order No., Purchase Order #).
+2. List all 1-indexed page numbers where each PO appears in "page_numbers". If a single PO spans multiple pages, merge all its page numbers under that single object.
+3. If an image (single page) is attached, "page_numbers" is [1].
+4. Return ONLY a valid JSON array matching this schema:
+[
+  {
+    "purchase_order_number": "PO-123456",
+    "page_numbers": [1]
+  }
+]`;
+
+  const rawText = await callGeminiPoOcr(apiKey, prompt, cleanBase64, mimeType);
+  const rawOrders = cleanAndParseJsonArray(rawText);
+
+  const pos = rawOrders
+    .map((item) => {
+      const rec = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+      const poNumber = String(rec.purchase_order_number || "").trim();
+      const pageNumbers = Array.isArray(rec.page_numbers)
+        ? rec.page_numbers
+            .map((n) => Number(n))
+            .filter((n) => Number.isFinite(n) && n >= 1)
+        : [];
+      return {
+        purchase_order_number: poNumber,
+        page_numbers: pageNumbers,
+      };
+    })
+    .filter((po) => po.purchase_order_number.length > 0);
+
+  return c.json({ pos });
+});
+
 // POST /api/orders/parse-po (OCR single or multi-PO PDF & match buyer SKUs against Buyer Listing)
 ordersRoutes.post("/parse-po", async (c) => {
   const body = await readJsonBody(c);

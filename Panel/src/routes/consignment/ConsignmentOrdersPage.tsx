@@ -282,30 +282,40 @@ export function ConsignmentOrdersPage() {
       loading: true,
     });
     try {
-      const buyerGoods = (goodsQuery.data?.goods || []).filter(
+      const allGoods =
+        goodsQuery.data?.goods ?? (await fetchConsignmentGoods()).goods ?? [];
+      const buyerGoods = allGoods.filter(
         (g) => !order.buyer_id || g.buyer_id === order.buyer_id
       );
       const enrichedOrder: ConsignmentOrderRecord = {
         ...order,
         items: (order.items || []).map((it) => {
           const rec = it as unknown as Record<string, unknown>;
-          const skuTrim = String(it.sku || "").trim();
-          const stockTrim = String(rec.stock_number || "").trim();
+          const skuTrim = String(it.sku || "").trim().toUpperCase();
+          const stockTrim = String(rec.stock_number || "").trim().toUpperCase();
           const nameLow = String(it.product_name || "").trim().toLowerCase();
-          const matched = buyerGoods.find(
-            (g) =>
-              (stockTrim && g.sku === stockTrim) ||
-              (skuTrim && (g.assigned_sku === skuTrim || g.sku === skuTrim)) ||
-              (nameLow && g.product_name.trim().toLowerCase() === nameLow)
-          );
+          const findMatch = (list: typeof allGoods) =>
+            list.find(
+              (g) =>
+                (stockTrim && g.sku.trim().toUpperCase() === stockTrim) ||
+                (skuTrim &&
+                  (String(g.assigned_sku || "").trim().toUpperCase() === skuTrim ||
+                    g.sku.trim().toUpperCase() === skuTrim)) ||
+                (nameLow && g.product_name.trim().toLowerCase() === nameLow)
+            );
+          const matched = findMatch(buyerGoods) || findMatch(allGoods);
           return matched
             ? {
                 ...it,
-                stock_number: stockTrim || matched.sku,
+                stock_number: String(rec.stock_number || "") || matched.sku,
                 barcode: it.barcode || matched.barcode || "",
                 product_name: matched.product_name || it.product_name,
+                rsp: Number(matched.unit_price || rec.rsp || it.unit_price || 0),
               }
-            : it;
+            : {
+                ...it,
+                rsp: Number(rec.rsp || it.unit_price || 0),
+              };
         }),
       };
       const url = await buildConsignmentOrderPdfBlobUrl(enrichedOrder);
@@ -565,6 +575,9 @@ export function ConsignmentOrdersPage() {
       if (!createType) throw new Error("Missing order type.");
       const buyerIdToUse = val.buyer_id || formBuyerId;
       if (!buyerIdToUse) throw new Error("Select a Buyer account.");
+      if (!String(val.delivery_address || "").trim()) {
+        throw new Error("Please select a Delivery Address.");
+      }
       const buyerGoods = (goodsQuery.data?.goods || []).filter(
         (g) => !buyerIdToUse || g.buyer_id === buyerIdToUse
       );
@@ -593,7 +606,8 @@ export function ConsignmentOrdersPage() {
             qty: i.qty,
             packing: i.packing ?? 1,
             remark: i.remark || "",
-            unit_price: i.unit_price,
+            unit_price: 0,
+            rsp: Number(matchedGood?.unit_price || i.unit_price || 0),
           };
         });
       if (clean.length === 0) throw new Error("Add at least one item with qty > 0.");
@@ -1025,6 +1039,34 @@ export function ConsignmentOrdersPage() {
             submitLoading={saveOrderMutation.isPending}
             hideBilling
             hideCustomAccount
+            hidePricing
+            onBeforeAddLine={(val) => {
+              if (!formSupplierId && !val.buyer_id) {
+                notifications.show({
+                  color: "orange",
+                  title: "Selection Required",
+                  message: "Please select Supplier and Recipient first before adding items.",
+                });
+                return false;
+              }
+              if (!formSupplierId) {
+                notifications.show({
+                  color: "orange",
+                  title: "Supplier Required",
+                  message: "Please select a Supplier first before adding items.",
+                });
+                return false;
+              }
+              if (!val.buyer_id) {
+                notifications.show({
+                  color: "orange",
+                  title: "Recipient Required",
+                  message: "Please select a Recipient Account first before adding items.",
+                });
+                return false;
+              }
+              return true;
+            }}
             headerNotice={
               <Select
                 label="Supplier"

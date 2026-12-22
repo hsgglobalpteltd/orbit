@@ -968,6 +968,15 @@ export function parsePoPdf(payload: {
   });
 }
 
+export function detectPoPages(payload: { pdf: string; mime_type?: string }) {
+  return apiFetch<{
+    pos: Array<{ purchase_order_number: string; page_numbers: number[] }>;
+  }>("/api/orders/trade/detect-po-pages", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export function batchCreatePoOrders(payload: {
   orders: Array<{
     po_number: string;

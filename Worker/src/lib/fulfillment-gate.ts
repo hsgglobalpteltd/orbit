@@ -425,6 +425,64 @@ export async function syncFulfillmentToSource(
 ): Promise<void> {
   const now = Date.now();
   const isReturn = mf.type === "Return";
+
+  if (mf.consignment_order_id) {
+    const existingCons = await supabaseQuery<Record<string, unknown>>(env, "orders_consignment", {
+      filters: { doc_number: mf.consignment_order_id },
+      single: true,
+    });
+    if (!existingCons) return;
+
+    const isDone = mf.fulfillment_status === "Delivered" || mf.fulfillment_status === "Collected";
+    const isCancelled = mf.fulfillment_status === "Cancelled";
+    const nextConsStatus = isCancelled
+      ? "Cancelled"
+      : isDone
+        ? isReturn
+          ? "Collected"
+          : "Delivered"
+        : String(existingCons.status || "In Progress");
+
+    const existingRef = (existingCons.ref_document as Record<string, unknown>) || {};
+    const existingPod = (existingCons.pod_details as Record<string, unknown>) || {};
+    const mfPod = (mf.pod_details as Record<string, unknown>) || {};
+
+    const nextRef: Record<string, unknown> = {
+      ...existingRef,
+      fulfillment_status: mf.fulfillment_status,
+      ...(opts.gdn_number ? { gdn_number: opts.gdn_number, gdn_date: opts.gdn_date || now } : {}),
+      ...(opts.grtn_number
+        ? { grtn_number: opts.grtn_number, grtn_date: opts.grtn_date || now }
+        : {}),
+    };
+
+    const consPatch: Record<string, unknown> = {
+      status: nextConsStatus,
+      ref_document: nextRef,
+      pod_details: { ...existingPod, ...mfPod },
+      updated_at: now,
+    };
+    if (isDone && !existingCons.confirmed_at) {
+      consPatch.confirmed_by = opts.action_by;
+      consPatch.confirmed_at = now;
+    }
+
+    await supabaseQuery(env, "orders_consignment", {
+      method: "PATCH",
+      filters: { doc_number: mf.consignment_order_id },
+      body: consPatch,
+    });
+
+    await invalidateTableCache(
+      env as SupabaseEnv & { CACHE_KV?: KVNamespace },
+      "orders_fulfillment_hydrated",
+      "orders_consignment",
+      "consignment_inventory",
+      "consignment_ledger"
+    );
+    return;
+  }
+
   const table = isReturn ? "orders_return" : "orders_delivery";
   const docNo = isReturn ? mf.return_order_id : mf.delivery_order_id;
   if (!docNo) return;

@@ -10,6 +10,10 @@ import {
   type SlimFulfillmentRow,
 } from "../lib/fulfillment-gate";
 import { postFulfillmentStockLedger, type UnifiedOrderChannel } from "../lib/stock-gate";
+import {
+  applyConsignmentInventoryMovement,
+  type ConsignmentOrderRecord,
+} from "./consignment";
 
 export const driverRoutes = new Hono<AppEnv>();
 
@@ -465,6 +469,7 @@ driverRoutes.post("/orders/:docNumber/deliver", async (c) => {
   if (!mf) return c.json({ error: "Order not found." }, 404);
 
   const [hydrated] = await hydrateFulfillmentRows(c.env, [mf]);
+  const wasAlreadyDelivered = mf.fulfillment_status === "Delivered";
   const now = Date.now();
 
   const signedUrl = body.proof_photo_base64
@@ -576,6 +581,35 @@ driverRoutes.post("/orders/:docNumber/deliver", async (c) => {
     action_by: actionBy,
   });
 
+  if (updated.consignment_order_id && !wasAlreadyDelivered) {
+    const consOrder = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
+      filters: { doc_number: updated.consignment_order_id },
+      single: true,
+    });
+    if (consOrder) {
+      const deliveredBySku = new Map<string, number>();
+      for (const it of gdnItems) {
+        const skuKey = String(it.sku || "").trim().toUpperCase();
+        if (skuKey) deliveredBySku.set(skuKey, Number(it.qty || 0));
+      }
+      const adjustedItems = (consOrder.items || []).map((it) => {
+        const skuKey = String(it.sku || "").trim().toUpperCase();
+        const deliveredQty = deliveredBySku.has(skuKey) ? deliveredBySku.get(skuKey)! : Number(it.qty || 0);
+        return { ...it, qty: deliveredQty };
+      });
+      await applyConsignmentInventoryMovement(
+        c.env,
+        { ...consOrder, items: adjustedItems },
+        actionBy
+      );
+      await Promise.all([
+        invalidateTableCache(c.env, "orders_consignment"),
+        invalidateTableCache(c.env, "consignment_inventory"),
+        invalidateTableCache(c.env, "consignment_ledger"),
+      ]);
+    }
+  }
+
   return c.json({
     ok: true,
     gdn_number: gdnNumber,
@@ -681,6 +715,7 @@ driverRoutes.post("/returns/:docNumber/complete", async (c) => {
   if (!mf) return c.json({ error: "Return order not found." }, 404);
 
   const [hydrated] = await hydrateFulfillmentRows(c.env, [mf]);
+  const wasAlreadyDelivered = mf.fulfillment_status === "Delivered";
   const now = Date.now();
   const proofUrl = body.proof_photo_base64
     ? await uploadPickerProofToR2(c.env.R2_BUCKET, docNumber, body.proof_photo_base64, `grtn-${now}`)
@@ -688,6 +723,7 @@ driverRoutes.post("/returns/:docNumber/complete", async (c) => {
 
   const grtnNumber = hydrated.grtn_number || `GRTN-${hydrated.do_number || hydrated.source_doc_number}`;
   const grtnItems = hydrated.items;
+  const wasAlreadyCollected = mf.fulfillment_status === "Collected";
 
   await postFulfillmentStockLedger(c.env, {
     type: "Return",
@@ -735,6 +771,21 @@ driverRoutes.post("/returns/:docNumber/complete", async (c) => {
     delivered_items: grtnItems,
     action_by: actionBy,
   });
+
+  if (updated.consignment_order_id && !wasAlreadyCollected) {
+    const consOrder = await supabaseQuery<ConsignmentOrderRecord>(c.env, "orders_consignment", {
+      filters: { doc_number: updated.consignment_order_id },
+      single: true,
+    });
+    if (consOrder) {
+      await applyConsignmentInventoryMovement(c.env, consOrder, actionBy);
+      await Promise.all([
+        invalidateTableCache(c.env, "orders_consignment"),
+        invalidateTableCache(c.env, "consignment_inventory"),
+        invalidateTableCache(c.env, "consignment_ledger"),
+      ]);
+    }
+  }
 
   return c.json({ ok: true, grtn_number: grtnNumber });
 });

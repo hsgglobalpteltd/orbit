@@ -110,6 +110,7 @@ export interface UnifiedOrderFormModalProps {
   lockAccount?: boolean;
   hideCustomAccount?: boolean;
   hideBilling?: boolean;
+  hidePricing?: boolean;
   headerNotice?: ReactNode;
   initialValue?: Partial<UnifiedOrderFormValue>;
   buyers?: UnifiedBuyerOption[];
@@ -117,6 +118,7 @@ export interface UnifiedOrderFormModalProps {
   vendorGoods?: UnifiedVendorGoodOption[];
   getCatalogPrice?: (buyerId: string, sku: string) => number | undefined;
   onBuyerChange?: (buyerId: string) => void;
+  onBeforeAddLine?: (value: UnifiedOrderFormValue) => boolean;
   onSubmit: (value: UnifiedOrderFormValue) => void;
 }
 
@@ -185,6 +187,7 @@ export function UnifiedOrderFormModal({
   lockAccount = false,
   hideCustomAccount = false,
   hideBilling = false,
+  hidePricing = false,
   headerNotice,
   initialValue,
   buyers = [],
@@ -192,6 +195,7 @@ export function UnifiedOrderFormModal({
   vendorGoods = [],
   getCatalogPrice,
   onBuyerChange,
+  onBeforeAddLine,
   onSubmit,
 }: UnifiedOrderFormModalProps) {
   const [form, setForm] = useState<UnifiedOrderFormValue>(() =>
@@ -350,6 +354,7 @@ export function UnifiedOrderFormModal({
   );
 
   const openAddLineModal = () => {
+    if (onBeforeAddLine && onBeforeAddLine(form) === false) return;
     setEditingLineIdx(null);
     setLineSkuSelect(SKU_CUSTOM);
     setLineCustomSku("");
@@ -442,8 +447,8 @@ export function UnifiedOrderFormModal({
       product_name: lineDesc.trim(),
       qty: Math.max(1, Math.floor(Number(lineQty) || 1)),
       packing: packingVal,
-      unit_price: Math.max(0, Number(linePrice) || 0),
-      tax_type: lineTax,
+      unit_price: hidePricing ? 0 : Math.max(0, Number(linePrice) || 0),
+      tax_type: hidePricing ? "ZR" : lineTax,
       remarks: cleanedRemarks,
       remark: cleanedRemarks.join("\n"),
     };
@@ -743,16 +748,20 @@ export function UnifiedOrderFormModal({
                     <Table.Th>Description</Table.Th>
                     <Table.Th w={68} ta="right">Qty</Table.Th>
                     <Table.Th w={72} ta="right">Packing</Table.Th>
-                    <Table.Th w={85} ta="right">Price</Table.Th>
-                    <Table.Th w={65} ta="center">Tax</Table.Th>
-                    <Table.Th w={90} ta="right">Total</Table.Th>
+                    {!hidePricing && (
+                      <>
+                        <Table.Th w={85} ta="right">Price</Table.Th>
+                        <Table.Th w={65} ta="center">Tax</Table.Th>
+                        <Table.Th w={90} ta="right">Total</Table.Th>
+                      </>
+                    )}
                     <Table.Th w={68} ta="right" />
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
                   {form.items.length === 0 ? (
                     <Table.Tr>
-                      <Table.Td colSpan={8}>
+                      <Table.Td colSpan={hidePricing ? 5 : 8}>
                         <Text size="xs" c="dimmed" ta="center" py="lg">
                           No items added yet. Click &quot;Add Line&quot; to add an item.
                         </Text>
@@ -785,19 +794,23 @@ export function UnifiedOrderFormModal({
                             {it.packing ? it.packing : ""}
                           </Text>
                         </Table.Td>
-                        <Table.Td ta="right">
-                          <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
-                            ${it.unit_price.toFixed(2)}
-                          </Text>
-                        </Table.Td>
-                        <Table.Td ta="center">
-                          <Text size="xs">{it.tax_type}</Text>
-                        </Table.Td>
-                        <Table.Td ta="right">
-                          <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
-                            ${(it.qty * it.unit_price).toFixed(2)}
-                          </Text>
-                        </Table.Td>
+                        {!hidePricing && (
+                          <>
+                            <Table.Td ta="right">
+                              <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
+                                ${it.unit_price.toFixed(2)}
+                              </Text>
+                            </Table.Td>
+                            <Table.Td ta="center">
+                              <Text size="xs">{it.tax_type}</Text>
+                            </Table.Td>
+                            <Table.Td ta="right">
+                              <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
+                                ${(it.qty * it.unit_price).toFixed(2)}
+                              </Text>
+                            </Table.Td>
+                          </>
+                        )}
                         <Table.Td ta="right" onClick={(e) => e.stopPropagation()}>
                           <Group gap={4} justify="flex-end" wrap="nowrap">
                             <ActionIcon
@@ -832,33 +845,35 @@ export function UnifiedOrderFormModal({
               </Table>
             </ScrollArea>
 
-            <Group
-              justify="flex-end"
-              align="center"
-              gap="md"
-              px="sm"
-              py="xs"
-              style={{
-                borderTop: "1px solid var(--mantine-color-default-border)",
-                backgroundColor: "var(--mantine-color-body)",
-              }}
-            >
-              <Text size="xs" c="dimmed">
-                Subtotal:{" "}
-                <Text span fw={600} c="var(--mantine-color-text)" style={{ fontVariantNumeric: "tabular-nums" }}>
-                  ${totals.subtotal.toFixed(2)}
+            {!hidePricing && (
+              <Group
+                justify="flex-end"
+                align="center"
+                gap="md"
+                px="sm"
+                py="xs"
+                style={{
+                  borderTop: "1px solid var(--mantine-color-default-border)",
+                  backgroundColor: "var(--mantine-color-body)",
+                }}
+              >
+                <Text size="xs" c="dimmed">
+                  Subtotal:{" "}
+                  <Text span fw={600} c="var(--mantine-color-text)" style={{ fontVariantNumeric: "tabular-nums" }}>
+                    ${totals.subtotal.toFixed(2)}
+                  </Text>
                 </Text>
-              </Text>
-              <Text size="xs" c="dimmed">
-                GST:{" "}
-                <Text span fw={600} c="var(--mantine-color-text)" style={{ fontVariantNumeric: "tabular-nums" }}>
-                  ${totals.gst.toFixed(2)}
+                <Text size="xs" c="dimmed">
+                  GST:{" "}
+                  <Text span fw={600} c="var(--mantine-color-text)" style={{ fontVariantNumeric: "tabular-nums" }}>
+                    ${totals.gst.toFixed(2)}
+                  </Text>
                 </Text>
-              </Text>
-              <Text size="sm" fw={700} style={{ fontVariantNumeric: "tabular-nums" }}>
-                Total: ${totals.grandTotal.toFixed(2)}
-              </Text>
-            </Group>
+                <Text size="sm" fw={700} style={{ fontVariantNumeric: "tabular-nums" }}>
+                  Total: ${totals.grandTotal.toFixed(2)}
+                </Text>
+              </Group>
+            )}
           </Box>
         }
       />
@@ -1018,45 +1033,47 @@ export function UnifiedOrderFormModal({
             />
           </Group>
 
-          <Group grow gap="xs">
-            <NumberInput
-              label="Price ($)"
-              size="xs"
-              min={0}
-              decimalScale={4}
-              value={linePrice}
-              onChange={(v) => {
-                const nextPrice = Math.max(0, Number(v || 0));
-                setLinePrice(nextPrice);
-                setLineTotal(Math.round(lineQty * nextPrice * 100) / 100);
-              }}
-            />
-            <Select
-              label="Tax Code"
-              size="xs"
-              data={[
-                { value: "SR9", label: "SR9" },
-                { value: "SR9i", label: "SR9i" },
-                { value: "ZR", label: "ZR" },
-              ]}
-              value={lineTax}
-              onChange={(v) => setLineTax((v as "SR9" | "SR9i" | "ZR") || "SR9")}
-            />
-            <NumberInput
-              label="Total ($)"
-              size="xs"
-              min={0}
-              decimalScale={2}
-              value={lineTotal}
-              onChange={(v) => {
-                const nextTotal = Math.max(0, Number(v || 0));
-                setLineTotal(nextTotal);
-                if (lineQty > 0) {
-                  setLinePrice(Math.round((nextTotal / lineQty) * 10000) / 10000);
-                }
-              }}
-            />
-          </Group>
+          {!hidePricing && (
+            <Group grow gap="xs">
+              <NumberInput
+                label="Price ($)"
+                size="xs"
+                min={0}
+                decimalScale={4}
+                value={linePrice}
+                onChange={(v) => {
+                  const nextPrice = Math.max(0, Number(v || 0));
+                  setLinePrice(nextPrice);
+                  setLineTotal(Math.round(lineQty * nextPrice * 100) / 100);
+                }}
+              />
+              <Select
+                label="Tax Code"
+                size="xs"
+                data={[
+                  { value: "SR9", label: "SR9" },
+                  { value: "SR9i", label: "SR9i" },
+                  { value: "ZR", label: "ZR" },
+                ]}
+                value={lineTax}
+                onChange={(v) => setLineTax((v as "SR9" | "SR9i" | "ZR") || "SR9")}
+              />
+              <NumberInput
+                label="Total ($)"
+                size="xs"
+                min={0}
+                decimalScale={2}
+                value={lineTotal}
+                onChange={(v) => {
+                  const nextTotal = Math.max(0, Number(v || 0));
+                  setLineTotal(nextTotal);
+                  if (lineQty > 0) {
+                    setLinePrice(Math.round((nextTotal / lineQty) * 10000) / 10000);
+                  }
+                }}
+              />
+            </Group>
+          )}
 
           <Textarea
             label="Remark"
