@@ -4053,6 +4053,7 @@ export interface LetterheadDraft {
   participantDate: string;
   htmlContent: string;
   sourceFileName: string;
+  fontSize?: number;
 }
 
 /**
@@ -4181,7 +4182,14 @@ function drawConfidentialWatermark(doc: jsPDF): void {
   doc.setTextColor(225, 225, 225);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(48);
-  doc.text("CONFIDENTIAL", 105, 165, { align: "center", angle: 35 });
+  const cx = 105;
+  const cy = 148.5;
+  const angleDeg = 35;
+  const rad = (angleDeg * Math.PI) / 180;
+  const w = doc.getTextWidth("CONFIDENTIAL");
+  const x = cx - (w / 2) * Math.cos(rad);
+  const y = cy + (w / 2) * Math.sin(rad);
+  doc.text("CONFIDENTIAL", x, y, { angle: angleDeg });
   doc.restoreGraphicsState();
 }
 
@@ -4203,53 +4211,19 @@ function drawLetterheadHeader(
     drawConfidentialWatermark(doc);
   }
 
-  // Top-Left: Official HSG Global Logo + Company Details
-  const logoW = 36;
-  const logoH = 20;
-  doc.addImage(logoDataUrl, "PNG", margin, 10, logoW, logoH);
-
-  const textX = margin + logoW + 6;
-  doc.setFont("courier", "bold");
-  doc.setFontSize(10.5);
-  doc.setTextColor(20, 20, 20);
-  const companyTitle = "HSG GLOBAL PTE LTD";
-  doc.text(companyTitle, textX, 15.5);
-
-  const titleWidth = doc.getTextWidth(`${companyTitle} `);
-  doc.setFont("courier", "normal");
-  doc.setFontSize(6);
-  doc.text("(201627632D)", textX + titleWidth, 15.5);
-
-  doc.setFontSize(7.5);
-  doc.text(company.address, textX, 20.5);
-  doc.text(`TEL: ${company.phone} | EMAIL: ${company.email}`, textX, 25);
-
-  // Top-Right: Bordered Header Box (user configurable)
   const docTitle = (draft.headerBoxTitle || "OFFICIAL LETTER").trim().toUpperCase();
-  const boxW = 54;
-  const boxH = 12;
-  const boxX = pageWidth - margin - boxW;
-  const boxY = 12;
-
-  doc.setDrawColor(0, 0, 0);
-  doc.setLineWidth(0.4);
-  doc.rect(boxX, boxY, boxW, boxH);
-
-  doc.setFont("courier", "bold");
-  doc.setFontSize(docTitle.length >= 16 ? 8.5 : 10);
-  doc.setTextColor(0, 0, 0);
-  doc.text(docTitle, boxX + boxW / 2, boxY + 7.5, { align: "center" });
+  drawStandardCompanyHeader(doc, logoDataUrl, company, docTitle);
 
   if (draft.confidential) {
+    const boxW = 54;
+    const boxH = 12;
+    const boxX = pageWidth - margin - boxW;
+    const boxY = 12;
     doc.setFont("helvetica", "bold");
     doc.setFontSize(7.5);
     doc.setTextColor(180, 30, 30);
     doc.text("CONFIDENTIAL", boxX + boxW / 2, boxY + boxH + 4.5, { align: "center" });
   }
-
-  doc.setDrawColor(210, 210, 210);
-  doc.setLineWidth(0.3);
-  doc.line(margin, 34, pageWidth - margin, 34);
 
   const displayDocNo = isDraft ? "DRAFT" : draft.docNumber || "DOC-0001";
 
@@ -4266,7 +4240,7 @@ function drawLetterheadHeader(
   // Page 1 Metadata block — 2 Columns
   const startY = 41;
   const colGap = 8;
-  const leftColW = 112;
+  const leftColW = 124;
   const rightColX = margin + leftColW + colGap;
   const rightColW = pageWidth - margin - rightColX;
 
@@ -4326,7 +4300,7 @@ function drawLetterheadHeader(
   rightY = drawMetaRow(
     rightColX,
     rightY,
-    18,
+    14,
     rightColW,
     "Doc No",
     displayDocNo,
@@ -4335,7 +4309,7 @@ function drawLetterheadHeader(
   rightY = drawMetaRow(
     rightColX,
     rightY,
-    18,
+    14,
     rightColW,
     "Date",
     draft.docDate || "-"
@@ -4344,7 +4318,7 @@ function drawLetterheadHeader(
     rightY = drawMetaRow(
       rightColX,
       rightY,
-      18,
+      14,
       rightColW,
       "Ref No",
       draft.refNo.trim()
@@ -4362,11 +4336,22 @@ type StyledSegment = {
   bold: boolean;
   italic: boolean;
   underline: boolean;
+  fontSize?: number;
 };
+
+function parseInlineFontSizePt(raw: string | null | undefined): number | undefined {
+  if (!raw) return undefined;
+  const m = String(raw).trim().match(/^([\d.]+)\s*(pt|px)?$/i);
+  if (!m) return undefined;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return undefined;
+  const unit = (m[2] || "pt").toLowerCase();
+  return Math.min(48, Math.max(6, Math.round(unit === "px" ? val * 0.75 : val)));
+}
 
 function collectSegments(
   node: Node,
-  state: { bold: boolean; italic: boolean; underline: boolean },
+  state: { bold: boolean; italic: boolean; underline: boolean; fontSize?: number },
   out: StyledSegment[]
 ): void {
   if (node.nodeType === Node.TEXT_NODE) {
@@ -4381,10 +4366,12 @@ function collectSegments(
     out.push({ text: "\n", ...state });
     return;
   }
+  const inlineSize = parseInlineFontSizePt(el.style?.fontSize);
   const nextState = {
     bold: state.bold || tag === "b" || tag === "strong",
     italic: state.italic || tag === "i" || tag === "em",
     underline: state.underline || tag === "u",
+    fontSize: inlineSize ?? state.fontSize,
   };
   for (const child of Array.from(el.childNodes)) {
     collectSegments(child, nextState, out);
@@ -4447,38 +4434,137 @@ export async function buildLetterheadPdfBlob(
       return;
     }
 
-    const fontStyle =
-      opts.forceBold || segments.every((s) => !s.text.trim() || s.bold)
-        ? segments.some((s) => s.italic)
-          ? "bolditalic"
-          : "bold"
-        : segments.some((s) => s.italic) && segments.every((s) => !s.text.trim() || s.italic)
-          ? "italic"
-          : "normal";
+    const nonEmpty = segments.filter((s) => s.text.length > 0);
+    const hasMixedFormatting =
+      nonEmpty.some((s) => (s.fontSize && s.fontSize !== opts.fontSize) || s.underline) ||
+      new Set(nonEmpty.map((s) => `${s.bold}-${s.italic}-${s.fontSize || opts.fontSize}`)).size > 1;
 
-    doc.setFont("helvetica", fontStyle);
-    doc.setFontSize(opts.fontSize);
-    doc.setTextColor(25, 25, 25);
+    if (!hasMixedFormatting) {
+      const sz = nonEmpty.find((s) => s.fontSize)?.fontSize || opts.fontSize;
+      const lh = Math.max(opts.lineHeight, sz * 0.45);
+      const fontStyle =
+        opts.forceBold || nonEmpty.every((s) => !s.text.trim() || s.bold)
+          ? nonEmpty.some((s) => s.italic)
+            ? "bolditalic"
+            : "bold"
+          : nonEmpty.some((s) => s.italic) && nonEmpty.every((s) => !s.text.trim() || s.italic)
+            ? "italic"
+            : "normal";
 
-    const lines = doc.splitTextToSize(plain.trim(), maxW) as string[];
-    const xBase =
-      opts.align === "center"
-        ? margin + contentWidth / 2
-        : opts.align === "right"
-          ? pageWidth - margin
-          : margin + indent;
-
-    for (const line of lines) {
-      ensureSpace(opts.lineHeight);
       doc.setFont("helvetica", fontStyle);
-      doc.setFontSize(opts.fontSize);
+      doc.setFontSize(sz);
       doc.setTextColor(25, 25, 25);
-      doc.text(line, xBase, y, {
-        align: opts.align === "center" || opts.align === "right" ? opts.align : "left",
-      });
-      y += opts.lineHeight;
+
+      const lines = doc.splitTextToSize(plain.trim(), maxW) as string[];
+      const xBase =
+        opts.align === "center"
+          ? margin + contentWidth / 2
+          : opts.align === "right"
+            ? pageWidth - margin
+            : margin + indent;
+
+      for (const line of lines) {
+        ensureSpace(lh);
+        doc.setFont("helvetica", fontStyle);
+        doc.setFontSize(sz);
+        doc.setTextColor(25, 25, 25);
+        doc.text(line, xBase, y, {
+          align: opts.align === "center" || opts.align === "right" ? opts.align : "left",
+        });
+        y += lh;
+      }
+      return;
+    }
+
+    // Inline rich flow supporting per-word fontSize, bold, italic, underline
+    type Token = {
+      text: string;
+      bold: boolean;
+      italic: boolean;
+      underline: boolean;
+      fontSize: number;
+      width: number;
+    };
+    const wrappedLines: Token[][] = [[]];
+    let curLineW = 0;
+
+    for (const seg of nonEmpty) {
+      const sz = seg.fontSize || opts.fontSize;
+      const isBold = Boolean(opts.forceBold || seg.bold);
+      const style = isBold ? (seg.italic ? "bolditalic" : "bold") : seg.italic ? "italic" : "normal";
+      doc.setFont("helvetica", style);
+      doc.setFontSize(sz);
+
+      const parts = seg.text.split(/(\n|\s+)/);
+      for (const part of parts) {
+        if (!part) continue;
+        if (part === "\n") {
+          wrappedLines.push([]);
+          curLineW = 0;
+          continue;
+        }
+        const w = doc.getTextWidth(part);
+        const curLine = wrappedLines[wrappedLines.length - 1];
+        if (curLine.length > 0 && curLineW + w > maxW && part.trim()) {
+          wrappedLines.push([]);
+          curLineW = 0;
+        }
+        if (wrappedLines[wrappedLines.length - 1].length === 0 && !part.trim()) {
+          continue;
+        }
+        wrappedLines[wrappedLines.length - 1].push({
+          text: part,
+          bold: isBold,
+          italic: seg.italic,
+          underline: seg.underline,
+          fontSize: sz,
+          width: w,
+        });
+        curLineW += w;
+      }
+    }
+
+    for (const lineTokens of wrappedLines) {
+      if (lineTokens.length === 0) {
+        y += opts.lineHeight * 0.6;
+        continue;
+      }
+      const maxSz = Math.max(opts.fontSize, ...lineTokens.map((t) => t.fontSize));
+      const lh = Math.max(opts.lineHeight, maxSz * 0.45);
+      ensureSpace(lh);
+      const lineTotalW = lineTokens.reduce((sum, t) => sum + t.width, 0);
+      let cursorX =
+        opts.align === "center"
+          ? margin + (contentWidth - lineTotalW) / 2
+          : opts.align === "right"
+            ? pageWidth - margin - lineTotalW
+            : margin + indent;
+
+      for (const tok of lineTokens) {
+        const style = tok.bold
+          ? tok.italic
+            ? "bolditalic"
+            : "bold"
+          : tok.italic
+            ? "italic"
+            : "normal";
+        doc.setFont("helvetica", style);
+        doc.setFontSize(tok.fontSize);
+        doc.setTextColor(25, 25, 25);
+        doc.text(tok.text, cursorX, y);
+        if (tok.underline && tok.text.trim()) {
+          doc.setDrawColor(25, 25, 25);
+          doc.setLineWidth(0.2);
+          doc.line(cursorX, y + 0.8, cursorX + tok.width, y + 0.8);
+        }
+        cursorX += tok.width;
+      }
+      y += lh;
     }
   };
+
+  const baseFontSize = Math.min(28, Math.max(8, Number(draft.fontSize) || 12));
+  const baseLineH = Math.round(baseFontSize * 0.45 * 10) / 10;
 
   const parser = new DOMParser();
   const parsed = parser.parseFromString(draft.htmlContent || "<p></p>", "text/html");
@@ -4511,12 +4597,12 @@ export async function buildLetterheadPdfBlob(
         collectSegments(li, { bold: false, italic: false, underline: false }, segs);
         ensureSpace(5);
         doc.setFont("helvetica", "normal");
-        doc.setFontSize(10);
+        doc.setFontSize(baseFontSize);
         doc.setTextColor(25, 25, 25);
         doc.text(prefix, margin + 3, y);
         renderSegments(segs, {
-          fontSize: 10,
-          lineHeight: 4.8,
+          fontSize: baseFontSize,
+          lineHeight: baseLineH,
           indent: 9,
           align: getAlign(li),
         });
@@ -4543,9 +4629,21 @@ export async function buildLetterheadPdfBlob(
         startY: y,
         head: head.length > 0 ? head : undefined,
         body,
+        theme: "grid",
         margin: { left: margin, right: margin },
-        styles: { font: "helvetica", fontSize: 9, cellPadding: 2.2 },
-        headStyles: { fillColor: [28, 43, 27], textColor: 255, fontStyle: "bold" },
+        styles: {
+          font: "helvetica",
+          fontSize: Math.max(8, baseFontSize - 1),
+          cellPadding: 2.5,
+          lineColor: [203, 213, 225],
+          lineWidth: 0.25,
+          textColor: [25, 25, 25],
+        },
+        headStyles: {
+          fillColor: [241, 245, 249],
+          textColor: [20, 20, 20],
+          fontStyle: "bold",
+        },
       });
       const finalY = (doc as unknown as { lastAutoTable?: { finalY?: number } })
         .lastAutoTable?.finalY;
@@ -4567,8 +4665,8 @@ export async function buildLetterheadPdfBlob(
       const segs: StyledSegment[] = [];
       collectSegments(el, { bold: false, italic: false, underline: false }, segs);
       renderSegments(segs, {
-        fontSize: 10,
-        lineHeight: 4.8,
+        fontSize: baseFontSize,
+        lineHeight: baseLineH,
         align: getAlign(el),
       });
       y += 2;
@@ -4577,7 +4675,7 @@ export async function buildLetterheadPdfBlob(
 
     const segs: StyledSegment[] = [];
     collectSegments(el, { bold: false, italic: false, underline: false }, segs);
-    renderSegments(segs, { fontSize: 10, lineHeight: 4.8 });
+    renderSegments(segs, { fontSize: baseFontSize, lineHeight: baseLineH });
     y += 1.5;
   };
 
@@ -4586,8 +4684,8 @@ export async function buildLetterheadPdfBlob(
       const t = (child.textContent || "").trim();
       if (t) {
         renderSegments([{ text: t, bold: false, italic: false, underline: false }], {
-          fontSize: 10,
-          lineHeight: 4.8,
+          fontSize: baseFontSize,
+          lineHeight: baseLineH,
         });
         y += 2;
       }
@@ -7177,4 +7275,338 @@ export async function buildB2COutputInvoicePdfBlobUrl(record: {
   stampHeaderPageNumbers(doc, margin);
   const blob = doc.output("blob");
   return URL.createObjectURL(blob);
+}
+
+export interface TiktokRecoveryJobPdfInput {
+  id: string;
+  order_id: string;
+  shop_name?: string;
+  recipient_name: string;
+  recipient_phone?: string;
+  delivery_address: string;
+  postal_code?: string;
+  client_availability?: string;
+  remark?: string;
+  issue_remarks?: string[];
+  deliver_items?: Array<{
+    sku?: string;
+    product_name?: string;
+    qty: number;
+    uom?: string;
+    deduct_stock?: boolean;
+  }>;
+  collect_items?: Array<{
+    sku?: string;
+    product_name?: string;
+    qty: number;
+    uom?: string;
+  }>;
+  created_at?: number;
+}
+
+/**
+ * Generates an A4 Recovery Job Paper with oversized, high-contrast typography
+ * so it remains sharp and readable when scaled down to ~64% on thermal labels.
+ */
+export async function buildTiktokRecoveryJobPdfBlobUrl(
+  job: TiktokRecoveryJobPdfInput
+): Promise<string> {
+  const { jsPDF } = await import("jspdf");
+  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const margin = 12;
+  const contentW = pageW - margin * 2;
+  let y = 14;
+
+  const ensureSpace = (neededMm: number) => {
+    if (y + neededMm > pageH - 14) {
+      doc.addPage();
+      y = 14;
+    }
+  };
+
+  const drawSectionHeader = (title: string) => {
+    ensureSpace(14);
+    doc.setFillColor(24, 24, 27);
+    doc.rect(margin, y, contentW, 9, "F");
+    doc.setTextColor(255, 255, 255);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(15);
+    doc.text(title, margin + 3, y + 6.4);
+    doc.setTextColor(0, 0, 0);
+    y += 12;
+  };
+
+  // Header Banner
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.8);
+  doc.rect(margin, y, contentW, 28);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(24);
+  doc.text("RECOVERY JOB", margin + 4, y + 10);
+
+  doc.setFontSize(13);
+  doc.setFont("helvetica", "normal");
+  const dateStr = job.created_at
+    ? new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Singapore",
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).format(new Date(job.created_at))
+    : "";
+  doc.text(`${job.id}${dateStr ? `  |  ${dateStr}` : ""}`, margin + 4, y + 17.5);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(15);
+  doc.text(`Shop: ${job.shop_name || "-"}`, margin + 4, y + 24.5);
+
+  doc.setFontSize(14);
+  doc.text(`Order ID: ${job.order_id}`, pageW - margin - 4, y + 10, { align: "right" });
+  y += 33;
+
+  // Report Remark
+  const remarkLinesInput = [
+    ...(Array.isArray(job.issue_remarks) ? job.issue_remarks : []),
+    ...(job.remark ? [job.remark] : []),
+  ].filter(Boolean);
+  drawSectionHeader("REPORT REMARK");
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(15);
+  const remarkText = remarkLinesInput.length > 0 ? remarkLinesInput.join("\n") : "-";
+  const splitRemark = doc.splitTextToSize(remarkText, contentW - 4);
+  ensureSpace(splitRemark.length * 7 + 4);
+  doc.text(splitRemark, margin + 2, y + 2);
+  y += splitRemark.length * 7 + 6;
+
+  // Deliver Items
+  drawSectionHeader("DELIVER ITEMS (SEND)");
+  const deliverItems = Array.isArray(job.deliver_items) ? job.deliver_items : [];
+  if (deliverItems.length === 0) {
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(15);
+    doc.text("None", margin + 2, y + 2);
+    y += 10;
+  } else {
+    deliverItems.forEach((it, idx) => {
+      const nameLines = doc.splitTextToSize(
+        `${idx + 1}. ${it.product_name || it.sku || "-"}`,
+        contentW - 40
+      );
+      const rowH = Math.max(12, nameLines.length * 7 + 6);
+      ensureSpace(rowH);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(16);
+      doc.text(nameLines, margin + 2, y + 2);
+      doc.setFontSize(18);
+      doc.text(`${it.qty} ${it.uom || "EA"}`, pageW - margin - 2, y + 3, { align: "right" });
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(12.5);
+      doc.text(
+        `SKU: ${it.sku || "-"}   |   ${it.deduct_stock !== false ? "Stock Out" : "No Stock Out"}`,
+        margin + 6,
+        y + nameLines.length * 7 + 1
+      );
+      y += rowH + 3;
+      doc.setDrawColor(180, 180, 180);
+      doc.setLineWidth(0.3);
+      doc.line(margin, y - 1, pageW - margin, y - 1);
+    });
+    y += 3;
+  }
+
+  // Collect Items
+  drawSectionHeader("COLLECT ITEMS (RETURN)");
+  const collectItems = Array.isArray(job.collect_items) ? job.collect_items : [];
+  if (collectItems.length === 0) {
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(15);
+    doc.text("None", margin + 2, y + 2);
+    y += 10;
+  } else {
+    collectItems.forEach((it, idx) => {
+      const nameLines = doc.splitTextToSize(
+        `${idx + 1}. ${it.product_name || it.sku || "-"}`,
+        contentW - 40
+      );
+      const rowH = Math.max(11, nameLines.length * 7 + 5);
+      ensureSpace(rowH);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(16);
+      doc.text(nameLines, margin + 2, y + 2);
+      doc.setFontSize(18);
+      doc.text(`${it.qty} ${it.uom || "EA"}`, pageW - margin - 2, y + 3, { align: "right" });
+      y += rowH + 2;
+      doc.setDrawColor(180, 180, 180);
+      doc.setLineWidth(0.3);
+      doc.line(margin, y - 1, pageW - margin, y - 1);
+    });
+    y += 3;
+  }
+
+  // Recipient & Address
+  drawSectionHeader("RECIPIENT & ADDRESS");
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(18);
+  const recNameLines = doc.splitTextToSize(job.recipient_name || "-", contentW - 4);
+  ensureSpace(recNameLines.length * 8 + 20);
+  doc.text(recNameLines, margin + 2, y + 2);
+  y += recNameLines.length * 8 + 2;
+
+  if (job.recipient_phone) {
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(15);
+    doc.text(`Tel: ${job.recipient_phone}`, margin + 2, y + 2);
+    y += 8;
+  }
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(15.5);
+  const fullAddr = [job.delivery_address, job.postal_code ? `Singapore ${job.postal_code}` : ""]
+    .filter(Boolean)
+    .join("\n");
+  const addrLines = doc.splitTextToSize(fullAddr || "-", contentW - 4);
+  ensureSpace(addrLines.length * 7 + 6);
+  doc.text(addrLines, margin + 2, y + 2);
+  y += addrLines.length * 7 + 6;
+
+  // Client Free Time / Door Instruction
+  drawSectionHeader("CLIENT TIME / INSTRUCTION");
+  const availText = job.client_availability?.trim() || "Standard Delivery / Contact Client";
+  const availLines = doc.splitTextToSize(availText, contentW - 8);
+  const boxH = Math.max(16, availLines.length * 8 + 8);
+  ensureSpace(boxH + 4);
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.8);
+  doc.rect(margin, y, contentW, boxH);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(17);
+  doc.text(availLines, margin + 4, y + 9);
+
+  const blob = doc.output("blob");
+  return URL.createObjectURL(blob);
+}
+
+export interface ExtractedAwbRecipient {
+  recipient_name: string;
+  delivery_address: string;
+  postal_code: string;
+  pageImageBase64?: string;
+}
+
+/**
+ * Extracts Recipient Name, Delivery Address, and 6-digit SG Postal Code
+ * from a TikTok AWB PDF blob URL using pdfjs-dist (matching J&T/TikTok box layout),
+ * and renders page 1 to PNG base64 as OCR fallback if text extraction is incomplete.
+ */
+export async function extractTiktokAwbRecipientFromBlobUrl(
+  blobUrl: string
+): Promise<ExtractedAwbRecipient> {
+  const res = await fetch(blobUrl);
+  const arrayBuffer = await res.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) }).promise;
+  const page = await pdf.getPage(1);
+  const textContent = await page.getTextContent();
+
+  const lineMap = new Map<number, Array<{ x: number; str: string }>>();
+  for (const item of textContent.items) {
+    if (!("str" in item)) continue;
+    const str = String(item.str || "").trim();
+    if (!str) continue;
+    const tr = (item as { transform?: number[] }).transform || [1, 0, 0, 1, 0, 0];
+    const yKey = Math.round(tr[5] / 4) * 4;
+    const list = lineMap.get(yKey) || [];
+    list.push({ x: tr[4], str });
+    lineMap.set(yKey, list);
+  }
+
+  const lines = Array.from(lineMap.entries())
+    .sort((a, b) => b[0] - a[0])
+    .map(([, parts]) =>
+      parts
+        .sort((a, b) => a.x - b.x)
+        .map((p) => p.str)
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim()
+    )
+    .filter(Boolean);
+
+  const isSenderLine = (ln: string) =>
+    /HSG\s*GLOBAL|BIBIK|EUNOS|409461|8089\s*2248|\bSender\b|\bFROM:/i.test(ln);
+
+  // 1. Postal Code: 6-digit SG postal code (typically in routing box above Reciver)
+  let postalCode = "";
+  for (const ln of lines) {
+    if (isSenderLine(ln)) continue;
+    const m = ln.match(/(?:^|\s)(\d{6})(?:\s|$)/);
+    if (m && m[1]) {
+      postalCode = m[1];
+      break;
+    }
+  }
+
+  // 2. Recipient Name: on the "Reciver" / "Receiver" / "Recipient" row (before "(+65)...")
+  let recipientName = "";
+  let receiverLineIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    const recMatch = ln.match(/\b(?:Reciver|Receiver|Recipient)\b\s*[:\-]?\s*(.*)$/i);
+    if (recMatch) {
+      receiverLineIdx = i;
+      let namePart = String(recMatch[1] || "")
+        .replace(/\(\+?\d+\)[\d*\s-]+.*/i, "")
+        .replace(/Delivery\s*Attempts.*/i, "")
+        .trim();
+      if (namePart) recipientName = namePart;
+      break;
+    }
+  }
+
+  // 3. Address: lines below Reciver row up to Sender / Order ID / Weight / standalone unit repeat
+  let deliveryAddress = "";
+  if (receiverLineIdx >= 0) {
+    const addrParts: string[] = [];
+    for (let i = receiverLineIdx + 1; i < lines.length; i++) {
+      const ln = lines[i]
+        .replace(/Delivery\s*Attempts.*/i, "")
+        .replace(/\b[123]\s+[123]\s+[123]\b/g, "")
+        .trim();
+      if (!ln) continue;
+      if (isSenderLine(ln) || /\bOrder\s*ID\b|\bWeight\b|\bShip\s*by\b/i.test(ln)) break;
+      // Stop if this line is just repeating the unit number (e.g. big "13-270" box below address)
+      if (addrParts.length > 0 && addrParts[addrParts.length - 1] === ln) break;
+      addrParts.push(ln);
+      if (addrParts.length >= 3) break;
+    }
+    deliveryAddress = addrParts.join(", ");
+  }
+
+  let pageImageBase64: string | undefined;
+  if (!recipientName || !deliveryAddress || !postalCode) {
+    try {
+      const viewport = page.getViewport({ scale: 2 });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(viewport.width);
+      canvas.height = Math.round(viewport.height);
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        const dataUrl = canvas.toDataURL("image/png");
+        pageImageBase64 = dataUrl.replace(/^data:image\/png;base64,/, "");
+      }
+    } catch {
+      // Ignore canvas render failure
+    }
+  }
+
+  return {
+    recipient_name: recipientName,
+    delivery_address: deliveryAddress,
+    postal_code: postalCode,
+    pageImageBase64,
+  };
 }

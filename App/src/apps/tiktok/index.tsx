@@ -86,7 +86,38 @@ interface SummaryPayload {
   orders: TiktokOaOrder[];
 }
 
-type TiktokView = 'pack' | 'packed_list' | 'summary';
+type TiktokView = 'pack' | 'packed_list' | 'recovery' | 'summary';
+
+interface TiktokRecoveryJobOa {
+  id: string;
+  order_id: string;
+  shop_id?: string;
+  shop_name?: string;
+  status: string;
+  recipient_name: string;
+  recipient_phone?: string;
+  delivery_address: string;
+  postal_code?: string;
+  client_availability?: string;
+  remark?: string;
+  issues?: Array<{ id?: string; title?: string; note?: string }>;
+  deliver_items?: Array<{
+    sku: string;
+    product_name: string;
+    qty: number;
+    uom: string;
+    deduct_stock?: boolean;
+  }>;
+  collect_items?: Array<{
+    sku: string;
+    product_name: string;
+    qty: number;
+    uom: string;
+  }>;
+  created_at?: number;
+  completed_by?: string;
+  completed_at?: number;
+}
 type ScanStage = 'before_pack' | 'after_pack';
 type CameraStep = 'snap' | 'scan';
 
@@ -215,6 +246,10 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [redoSubmittingId, setRedoSubmittingId] = useState<string | null>(null);
   const [selectedCourier, setSelectedCourier] = useState<string>('ALL');
   const [packedSearch, setPackedSearch] = useState('');
+  const [recoveryJobs, setRecoveryJobs] = useState<TiktokRecoveryJobOa[]>([]);
+  const [recoveryFilter, setRecoveryFilter] = useState<'Pending' | 'Completed'>('Pending');
+  const [recoveryLoading, setRecoveryLoading] = useState(false);
+  const [completingJobId, setCompletingJobId] = useState<string | null>(null);
 
   // Shop Summary AWB Check
   const [awbQuery, setAwbQuery] = useState('');
@@ -261,9 +296,26 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     }
   }, []);
 
+  const loadRecoveryJobs = useCallback(async () => {
+    setRecoveryLoading(true);
+    try {
+      const res = await fetch(`${WORKER_URL}/api/orders/retail-tiktok/recovery-jobs?_t=${Date.now()}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { jobs?: TiktokRecoveryJobOa[] };
+      setRecoveryJobs(data.jobs || []);
+    } catch {
+      // Keep existing list on transient error
+    } finally {
+      setRecoveryLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadSummary(false);
-  }, [loadSummary]);
+    void loadRecoveryJobs();
+  }, [loadSummary, loadRecoveryJobs]);
 
   const turnOffTorch = useCallback(() => {
     const tracks = streamRef.current?.getVideoTracks() || [];
@@ -1093,6 +1145,16 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       onClick: () => setView('packed_list'),
     },
     {
+      id: 'recovery',
+      label: 'Recovery',
+      icon: <IconAlertTriangle size={20} />,
+      active: view === 'recovery',
+      onClick: () => {
+        setView('recovery');
+        void loadRecoveryJobs();
+      },
+    },
+    {
       id: 'summary',
       label: 'Shop Summary',
       icon: <IconReportAnalytics size={20} />,
@@ -1382,6 +1444,162 @@ export const TiktokApp: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 {totalPacked}
               </Text>
             </Box>
+          </Stack>
+        ) : view === 'recovery' ? (
+          <Stack gap={0}>
+            <Group
+              px="sm"
+              py="xs"
+              gap="xs"
+              grow
+              style={{ borderBottom: '1px solid #E2E8F0' }}
+            >
+              {(['Pending', 'Completed'] as const).map((st) => (
+                <Button
+                  key={st}
+                  size="xs"
+                  variant={recoveryFilter === st ? 'filled' : 'default'}
+                  color="green"
+                  onClick={() => setRecoveryFilter(st)}
+                >
+                  {st}
+                </Button>
+              ))}
+            </Group>
+
+            {recoveryLoading && recoveryJobs.length === 0 ? (
+              <Center py="xl">
+                <Loader size="sm" color="green" />
+              </Center>
+            ) : (
+              (() => {
+                const filtered = recoveryJobs.filter((j) =>
+                  recoveryFilter === 'Completed'
+                    ? j.status === 'Completed'
+                    : j.status !== 'Completed'
+                );
+                if (filtered.length === 0) {
+                  return (
+                    <Text size="xs" c="dimmed" ta="center" py="xl">
+                      No {recoveryFilter.toLowerCase()} recovery jobs.
+                    </Text>
+                  );
+                }
+                return filtered.map((job) => (
+                  <Box
+                    key={`${job.order_id}-${job.id}`}
+                    px="md"
+                    py="sm"
+                    style={{ borderBottom: '1px solid #E2E8F0' }}
+                  >
+                    <Group justify="space-between" wrap="nowrap" mb={4}>
+                      <Text size="xs" fw={800} c="dark">
+                        {job.id}
+                      </Text>
+                      <Text
+                        size="xs"
+                        fw={700}
+                        c={job.status === 'Completed' ? '#166534' : '#C2410C'}
+                      >
+                        {job.status || 'Pending'}
+                      </Text>
+                    </Group>
+
+                    <Text size="xs" c="dimmed">
+                      {job.shop_name || '-'} · Order: {job.order_id}
+                    </Text>
+
+                    <Text size="xs" fw={700} mt={4}>
+                      {job.recipient_name}
+                      {job.recipient_phone ? ` (${job.recipient_phone})` : ''}
+                    </Text>
+                    <Text size="xs" c="dark">
+                      {job.delivery_address}
+                      {job.postal_code ? ` Singapore ${job.postal_code}` : ''}
+                    </Text>
+
+                    {job.client_availability && (
+                      <Text size="xs" fw={600} c="#1D4ED8" mt={4}>
+                        Time / Instruction: {job.client_availability}
+                      </Text>
+                    )}
+
+                    {Array.isArray(job.deliver_items) && job.deliver_items.length > 0 && (
+                      <Text size="xs" mt={4}>
+                        <Text span fw={700}>
+                          Deliver:
+                        </Text>{' '}
+                        {job.deliver_items
+                          .map((it) => `${it.product_name || it.sku} × ${it.qty} ${it.uom}`)
+                          .join(', ')}
+                      </Text>
+                    )}
+
+                    {Array.isArray(job.collect_items) && job.collect_items.length > 0 && (
+                      <Text size="xs" mt={2}>
+                        <Text span fw={700}>
+                          Collect:
+                        </Text>{' '}
+                        {job.collect_items
+                          .map((it) => `${it.product_name || it.sku} × ${it.qty} ${it.uom}`)
+                          .join(', ')}
+                      </Text>
+                    )}
+
+                    {job.remark && (
+                      <Text size="xs" c="dimmed" mt={4}>
+                        Remark: {job.remark}
+                      </Text>
+                    )}
+
+                    {job.status !== 'Completed' && (
+                      <Group gap="xs" mt="xs">
+                        <Button
+                          size="xs"
+                          color="green"
+                          loading={completingJobId === job.id}
+                          onClick={() => {
+                            void (async () => {
+                              setCompletingJobId(job.id);
+                              try {
+                                const res = await fetch(
+                                  `${WORKER_URL}/api/orders/retail-tiktok/orders/${encodeURIComponent(
+                                    job.order_id
+                                  )}/recovery-jobs`,
+                                  {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                      mode: 'complete',
+                                      job_id: job.id,
+                                      actor: currentUser?.name || 'Staff',
+                                    }),
+                                  }
+                                );
+                                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                                await loadRecoveryJobs();
+                              } catch (err) {
+                                setStatusBanner({
+                                  type: 'error',
+                                  text:
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Failed to complete recovery job.',
+                                });
+                              } finally {
+                                setCompletingJobId(null);
+                              }
+                            })();
+                          }}
+                        >
+                          Mark Complete
+                        </Button>
+                      </Group>
+                    )}
+                  </Box>
+                ));
+              })()
+            )}
           </Stack>
         ) : view === 'packed_list' ? (
           <Stack gap={0}>

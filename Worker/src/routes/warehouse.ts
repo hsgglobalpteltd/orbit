@@ -1663,9 +1663,9 @@ async function computeTiktokOutputSummary(
       }>
     >(env, "tiktok_sku_mappings", { limit: 5000 }).then((r) => r || []),
     supabaseQuery<
-      Array<{ sku: string; product_name: string; land_price?: number }>
+      Array<{ sku: string; product_name: string; land_price?: number; packing?: number }>
     >(env, "catalog_products", {
-      select: "sku,product_name,land_price",
+      select: "sku,product_name,land_price,packing",
       limit: 5000,
     }).then((r) => r || []),
   ]);
@@ -1688,7 +1688,15 @@ async function computeTiktokOutputSummary(
 
   const itemAgg = new Map<
     string,
-    { sku: string; product_name: string; qty_ea: number; land_price: number; line_total: number }
+    {
+      sku: string;
+      product_name: string;
+      qty_ea: number;
+      sales_qty_ea: number;
+      recovery_qty_ea: number;
+      land_price: number;
+      line_total: number;
+    }
   >();
   const unmappedSet = new Set<string>();
   const unmappedOrders: Array<{
@@ -1774,18 +1782,60 @@ async function computeTiktokOutputSummary(
         const prev = itemAgg.get(catSku);
         if (prev) {
           prev.qty_ea += qty;
+          prev.sales_qty_ea += qty;
           prev.line_total = Math.round(prev.qty_ea * prev.land_price * 100) / 100;
         } else {
           itemAgg.set(catSku, {
             sku: catSku,
             product_name: prodName,
             qty_ea: qty,
+            sales_qty_ea: qty,
+            recovery_qty_ea: 0,
             land_price: landPrice,
             line_total: Math.round(qty * landPrice * 100) / 100,
           });
         }
       }
     });
+
+    // Aggregate completed Recovery Jobs for this order (follows order's create_time month)
+    const jobs = Array.isArray(raw.recovery_jobs)
+      ? (raw.recovery_jobs as Array<Record<string, unknown>>)
+      : [];
+    for (const job of jobs) {
+      if (String(job.status || "") !== "Completed") continue;
+      const deliverItems = Array.isArray(job.deliver_items)
+        ? (job.deliver_items as Array<Record<string, unknown>>)
+        : [];
+      for (const it of deliverItems) {
+        if (it.deduct_stock !== true) continue;
+        const catSku = String(it.sku || "").trim().toUpperCase();
+        if (!catSku) continue;
+        const cat = catalogBySku.get(catSku);
+        const uom = String(it.uom || "EA").trim().toUpperCase();
+        const packing = Math.max(1, Number(cat?.packing || 1));
+        const qtyEa = Math.max(0, Number(it.qty || 0)) * (uom === "CTN" ? packing : 1);
+        if (qtyEa <= 0) continue;
+        const landPrice = Math.round((Number(cat?.land_price) || 0) * 100) / 100;
+        const prodName = cat?.product_name || String(it.product_name || catSku);
+        const prev = itemAgg.get(catSku);
+        if (prev) {
+          prev.qty_ea += qtyEa;
+          prev.recovery_qty_ea += qtyEa;
+          prev.line_total = Math.round(prev.qty_ea * prev.land_price * 100) / 100;
+        } else {
+          itemAgg.set(catSku, {
+            sku: catSku,
+            product_name: prodName,
+            qty_ea: qtyEa,
+            sales_qty_ea: 0,
+            recovery_qty_ea: qtyEa,
+            land_price: landPrice,
+            line_total: Math.round(qtyEa * landPrice * 100) / 100,
+          });
+        }
+      }
+    }
   }
 
   const itemsArr = Array.from(itemAgg.values()).sort((a, b) => a.sku.localeCompare(b.sku));

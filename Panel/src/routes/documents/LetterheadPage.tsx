@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Popover } from "@mantine/core";
 import { RichTextEditor } from "@mantine/tiptap";
-import { useEditor } from "@tiptap/react";
+import { Mark, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Underline from "@tiptap/extension-underline";
 import TextAlign from "@tiptap/extension-text-align";
@@ -50,6 +51,39 @@ import { getPagePermission, getStoredUser } from "@/lib/session";
 
 const DRAFT_STORAGE_KEY = "orbit_panel_letterhead_draft_v1";
 
+const FontSizeMark = Mark.create({
+  name: "fontSize",
+  addAttributes() {
+    return {
+      size: {
+        default: null,
+        parseHTML: (el) => {
+          const raw = (el as HTMLElement).style?.fontSize || "";
+          const m = raw.match(/^([\d.]+)\s*(pt|px)?$/i);
+          if (!m) return null;
+          const v = Number(m[1]);
+          if (!Number.isFinite(v) || v <= 0) return null;
+          return String(Math.round((m[2] || "pt").toLowerCase() === "px" ? v * 0.75 : v));
+        },
+        renderHTML: (attrs) =>
+          attrs.size ? { style: `font-size: ${attrs.size}pt` } : {},
+      },
+    };
+  },
+  parseHTML() {
+    return [
+      {
+        tag: "span[style]",
+        getAttrs: (el) =>
+          (el as HTMLElement).style?.fontSize ? {} : false,
+      },
+    ];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["span", HTMLAttributes, 0];
+  },
+});
+
 function createEmptyDraft(): LetterheadDraft {
   return {
     docNumber: "",
@@ -71,6 +105,7 @@ function createEmptyDraft(): LetterheadDraft {
     participantDate: formatDateDMY(Date.now()),
     htmlContent: "<p>Dear Sir / Madam,</p><p><br></p><p>Write or upload your document content here.</p>",
     sourceFileName: "",
+    fontSize: 12,
   };
 }
 
@@ -113,6 +148,7 @@ export function LetterheadPage() {
       TableKit.configure({
         table: { resizable: true },
       }),
+      FontSizeMark,
     ],
     content: draft.htmlContent,
     onUpdate: ({ editor: ed }) => {
@@ -296,6 +332,21 @@ export function LetterheadPage() {
   const displayDocNo =
     draft.docNumber || nextNumberQuery.data?.doc_number || "DOC-0001";
 
+  const [tableMenuOpen, setTableMenuOpen] = useState(false);
+  const [tableHover, setTableHover] = useState<{ rows: number; cols: number }>({ rows: 3, cols: 3 });
+  const activeFontSize =
+    parseInt(String(editor?.getAttributes("fontSize")?.size || "12"), 10) || 12;
+
+  const updateSelectionFontSize = (nextSize: number) => {
+    if (!editor) return;
+    const clamped = Math.min(36, Math.max(8, nextSize));
+    if (clamped === 12) {
+      editor.chain().focus().unsetMark("fontSize").run();
+    } else {
+      editor.chain().focus().setMark("fontSize", { size: String(clamped) }).run();
+    }
+  };
+
   return (
     <>
       <Paper
@@ -399,23 +450,43 @@ export function LetterheadPage() {
               }}
             >
               <RichTextEditor.Toolbar sticky stickyOffset={0}>
+                {/* Font Size (- | 12 | +) for selected text */}
+                <Group gap={2} wrap="nowrap">
+                  <Button
+                    size="xs"
+                    h={26}
+                    variant="default"
+                    px={8}
+                    disabled={activeFontSize <= 8}
+                    onClick={() => updateSelectionFontSize(activeFontSize - 1)}
+                  >
+                    -
+                  </Button>
+                  <Text
+                    size="xs"
+                    fw={600}
+                    w={28}
+                    ta="center"
+                    style={{ fontVariantNumeric: "tabular-nums" }}
+                  >
+                    {activeFontSize}
+                  </Text>
+                  <Button
+                    size="xs"
+                    h={26}
+                    variant="default"
+                    px={8}
+                    disabled={activeFontSize >= 36}
+                    onClick={() => updateSelectionFontSize(activeFontSize + 1)}
+                  >
+                    +
+                  </Button>
+                </Group>
+
                 <RichTextEditor.ControlsGroup>
                   <RichTextEditor.Bold />
                   <RichTextEditor.Italic />
                   <RichTextEditor.Underline />
-                  <RichTextEditor.Strikethrough />
-                  <RichTextEditor.ClearFormatting />
-                </RichTextEditor.ControlsGroup>
-
-                <RichTextEditor.ControlsGroup>
-                  <RichTextEditor.H1 />
-                  <RichTextEditor.H2 />
-                  <RichTextEditor.H3 />
-                </RichTextEditor.ControlsGroup>
-
-                <RichTextEditor.ControlsGroup>
-                  <RichTextEditor.BulletList />
-                  <RichTextEditor.OrderedList />
                 </RichTextEditor.ControlsGroup>
 
                 <RichTextEditor.ControlsGroup>
@@ -426,42 +497,99 @@ export function LetterheadPage() {
                 </RichTextEditor.ControlsGroup>
 
                 <RichTextEditor.ControlsGroup>
-                  <RichTextEditor.Undo />
-                  <RichTextEditor.Redo />
+                  <RichTextEditor.BulletList />
+                  <RichTextEditor.OrderedList />
                 </RichTextEditor.ControlsGroup>
 
-                <Group gap={4}>
-                  <Button
-                    size="compact-xs"
-                    variant="default"
-                    onClick={() =>
-                      editor
-                        ?.chain()
-                        .focus()
-                        .insertTable({ rows: 3, cols: 3, withHeaderRow: true })
-                        .run()
-                    }
+                <Group gap={4} wrap="nowrap">
+                  <Popover
+                    opened={tableMenuOpen}
+                    onChange={setTableMenuOpen}
+                    position="bottom-start"
+                    withArrow
+                    shadow="sm"
                   >
-                    Insert Table
-                  </Button>
+                    <Popover.Target>
+                      <Button
+                        size="xs"
+                        h={26}
+                        variant="default"
+                        onClick={() => setTableMenuOpen((o) => !o)}
+                      >
+                        Insert Table
+                      </Button>
+                    </Popover.Target>
+                    <Popover.Dropdown p="xs">
+                      <Stack gap={6}>
+                        <Text size="xs" fw={600} ta="center">
+                          {tableHover.rows} × {tableHover.cols} Table
+                        </Text>
+                        <Box
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(6, 18px)",
+                            gap: 3,
+                          }}
+                        >
+                          {Array.from({ length: 36 }).map((_, idx) => {
+                            const r = Math.floor(idx / 6) + 1;
+                            const c = (idx % 6) + 1;
+                            const active = r <= tableHover.rows && c <= tableHover.cols;
+                            return (
+                              <Box
+                                key={`${r}-${c}`}
+                                w={18}
+                                h={18}
+                                style={{
+                                  cursor: "pointer",
+                                  borderRadius: 2,
+                                  border: active
+                                    ? "1px solid #1C2B1B"
+                                    : "1px solid var(--mantine-color-default-border)",
+                                  backgroundColor: active ? "#DCE7DC" : "transparent",
+                                }}
+                                onMouseEnter={() => setTableHover({ rows: r, cols: c })}
+                                onClick={() => {
+                                  editor
+                                    ?.chain()
+                                    .focus()
+                                    .insertTable({
+                                      rows: r,
+                                      cols: c,
+                                      withHeaderRow: true,
+                                    })
+                                    .run();
+                                  setTableMenuOpen(false);
+                                }}
+                              />
+                            );
+                          })}
+                        </Box>
+                      </Stack>
+                    </Popover.Dropdown>
+                  </Popover>
+
                   {editor?.isActive("table") && (
                     <>
                       <Button
-                        size="compact-xs"
+                        size="xs"
+                        h={26}
                         variant="default"
                         onClick={() => editor.chain().focus().addRowAfter().run()}
                       >
                         + Row
                       </Button>
                       <Button
-                        size="compact-xs"
+                        size="xs"
+                        h={26}
                         variant="default"
                         onClick={() => editor.chain().focus().addColumnAfter().run()}
                       >
                         + Col
                       </Button>
                       <Button
-                        size="compact-xs"
+                        size="xs"
+                        h={26}
                         variant="default"
                         color="red"
                         onClick={() => editor.chain().focus().deleteTable().run()}
@@ -479,22 +607,48 @@ export function LetterheadPage() {
                 )}
               </RichTextEditor.Toolbar>
 
-              <ScrollArea flex={1} p="md">
+              <ScrollArea flex={1} p="md" bg="var(--mantine-color-default-hover)">
+                <style>{`
+                  .letterhead-word-sheet .ProseMirror {
+                    outline: none;
+                    min-height: 680px;
+                  }
+                  .letterhead-word-sheet .ProseMirror table {
+                    border-collapse: collapse;
+                    width: 100%;
+                    margin: 8px 0;
+                    table-layout: fixed;
+                  }
+                  .letterhead-word-sheet .ProseMirror th,
+                  .letterhead-word-sheet .ProseMirror td {
+                    border: 1px solid #cbd5e1;
+                    padding: 6px 8px;
+                    vertical-align: top;
+                    min-width: 40px;
+                  }
+                  .letterhead-word-sheet .ProseMirror th {
+                    background-color: #f1f5f9;
+                    font-weight: 700;
+                  }
+                `}</style>
                 <Box
+                  className="letterhead-word-sheet"
                   maw={794}
                   mx="auto"
-                  mih={520}
+                  mih={740}
+                  p="xl"
                   style={{
                     border: "1px solid var(--mantine-color-default-border)",
                     borderRadius: "var(--mantine-radius-sm)",
-                    backgroundColor: "var(--mantine-color-body)",
+                    backgroundColor: "#FFFFFF",
+                    color: "#111827",
                   }}
                 >
                   <RichTextEditor.Content
                     style={{
-                      minHeight: 520,
-                      fontSize: "14px",
-                      lineHeight: 1.6,
+                      minHeight: 680,
+                      fontSize: "12pt",
+                      lineHeight: 1.55,
                     }}
                   />
                 </Box>

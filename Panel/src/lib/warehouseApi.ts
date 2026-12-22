@@ -165,6 +165,8 @@ export interface TiktokOutputItem {
   sku: string;
   product_name: string;
   qty_ea: number;
+  sales_qty_ea?: number;
+  recovery_qty_ea?: number;
   land_price?: number;
   line_total?: number;
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   IconCheck,
@@ -92,9 +92,21 @@ function buildMonthOptions(existingMonthsForShop: Set<string>) {
   return options;
 }
 
-export function TiktokOutputContent() {
+export function TiktokOutputContent({
+  selectedShopName,
+  hideShopFilter = false,
+  createModalSignal = 0,
+}: {
+  selectedShopName?: string | null;
+  hideShopFilter?: boolean;
+  createModalSignal?: number;
+} = {}) {
   const queryClient = useQueryClient();
   const [filterShop, setFilterShop] = useState<string | null>(null);
+  const effectiveShopFilter = selectedShopName !== undefined ? selectedShopName : filterShop;
+  const [filterYear, setFilterYear] = useState<string | null>(null);
+  const [filterQuarter, setFilterQuarter] = useState<string | null>(null);
+  const [filterMonth, setFilterMonth] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState("15");
 
@@ -237,16 +249,65 @@ export function TiktokOutputContent() {
       .map((name) => ({ value: name, label: name }));
   }, [shops, allRecords]);
 
+  const yearFilterOptions = useMemo(() => {
+    const yrs = new Set<string>([String(getSgDateParts().year)]);
+    for (const r of allRecords) {
+      const y = String(r.output_month || "").split("-")[0];
+      if (/^\d{4}$/.test(y)) yrs.add(y);
+    }
+    return Array.from(yrs)
+      .sort((a, b) => b.localeCompare(a))
+      .map((y) => ({ value: y, label: y }));
+  }, [allRecords]);
+
+  const monthFilterOptions = useMemo(() => {
+    const allMonths = [
+      { value: "01", label: "Jan (01)", q: "Q1" },
+      { value: "02", label: "Feb (02)", q: "Q1" },
+      { value: "03", label: "Mar (03)", q: "Q1" },
+      { value: "04", label: "Apr (04)", q: "Q2" },
+      { value: "05", label: "May (05)", q: "Q2" },
+      { value: "06", label: "Jun (06)", q: "Q2" },
+      { value: "07", label: "Jul (07)", q: "Q3" },
+      { value: "08", label: "Aug (08)", q: "Q3" },
+      { value: "09", label: "Sep (09)", q: "Q3" },
+      { value: "10", label: "Oct (10)", q: "Q4" },
+      { value: "11", label: "Nov (11)", q: "Q4" },
+      { value: "12", label: "Dec (12)", q: "Q4" },
+    ];
+    return filterQuarter
+      ? allMonths.filter((m) => m.q === filterQuarter)
+      : allMonths;
+  }, [filterQuarter]);
+
+  useEffect(() => {
+    if (createModalSignal > 0) {
+      setSelectedShopId(shops[0]?.id || null);
+      setSelectedMonth(null);
+      setPreviewData(null);
+      setCreateOpen(true);
+    }
+  }, [createModalSignal, shops]);
+
   const records = useMemo(() => {
-    const filtered = filterShop
-      ? allRecords.filter((r) => r.shop_name === filterShop)
-      : allRecords;
+    const filtered = allRecords.filter((r) => {
+      if (effectiveShopFilter && r.shop_name !== effectiveShopFilter) return false;
+      const [yr, mo] = String(r.output_month || "").split("-");
+      if (filterYear && yr !== filterYear) return false;
+      if (filterQuarter && mo) {
+        const mNum = Number(mo);
+        const q = mNum <= 3 ? "Q1" : mNum <= 6 ? "Q2" : mNum <= 9 ? "Q3" : "Q4";
+        if (q !== filterQuarter) return false;
+      }
+      if (filterMonth && mo !== filterMonth) return false;
+      return true;
+    });
     return [...filtered].sort((a, b) => {
       const monthCmp = (b.output_month || "").localeCompare(a.output_month || "");
       if (monthCmp !== 0) return monthCmp;
       return (a.shop_name || "").localeCompare(b.shop_name || "");
     });
-  }, [allRecords, filterShop]);
+  }, [allRecords, effectiveShopFilter, filterYear, filterQuarter, filterMonth]);
 
   const prevSalesById = useMemo(() => {
     const byShop = new Map<string, TiktokOutputRecord[]>();
@@ -443,32 +504,82 @@ export function TiktokOutputContent() {
     <>
       <Stack gap="sm" flex={1} mih={0}>
         <Group justify="space-between" wrap="wrap">
-          <Select
-            size="xs"
-            w={220}
-            clearable
-            searchable
-            placeholder="All Shops"
-            data={shopFilterOptions}
-            value={filterShop}
-            onChange={(val) => {
-              setFilterShop(val);
-              setPage(1);
-            }}
-          />
+          {!hideShopFilter ? (
+            <Select
+              size="xs"
+              w={220}
+              clearable
+              searchable
+              placeholder="All Shops"
+              data={shopFilterOptions}
+              value={filterShop}
+              onChange={(val) => {
+                setFilterShop(val);
+                setPage(1);
+              }}
+            />
+          ) : (
+            <Box />
+          )}
 
-          <Button
-            size="xs"
-            leftSection={<IconPlus size={14} />}
-            onClick={() => {
-              setSelectedShopId(shops[0]?.id || null);
-              setSelectedMonth(null);
-              setPreviewData(null);
-              setCreateOpen(true);
-            }}
-          >
-            Create Summary Output
-          </Button>
+          <Group gap="xs" wrap="wrap">
+            <Select
+              size="xs"
+              w={120}
+              clearable
+              placeholder="All Years"
+              data={yearFilterOptions}
+              value={filterYear}
+              onChange={(val) => {
+                setFilterYear(val);
+                setPage(1);
+              }}
+            />
+            <Select
+              size="xs"
+              w={140}
+              clearable
+              placeholder="All Quarters"
+              data={[
+                { value: "Q1", label: "Q1 (Jan–Mar)" },
+                { value: "Q2", label: "Q2 (Apr–Jun)" },
+                { value: "Q3", label: "Q3 (Jul–Sep)" },
+                { value: "Q4", label: "Q4 (Oct–Dec)" },
+              ]}
+              value={filterQuarter}
+              onChange={(val) => {
+                setFilterQuarter(val);
+                setFilterMonth(null);
+                setPage(1);
+              }}
+            />
+            <Select
+              size="xs"
+              w={130}
+              clearable
+              placeholder="All Months"
+              data={monthFilterOptions}
+              value={filterMonth}
+              onChange={(val) => {
+                setFilterMonth(val);
+                setPage(1);
+              }}
+            />
+            {!hideShopFilter && (
+              <Button
+                size="xs"
+                leftSection={<IconPlus size={14} />}
+                onClick={() => {
+                  setSelectedShopId(shops[0]?.id || null);
+                  setSelectedMonth(null);
+                  setPreviewData(null);
+                  setCreateOpen(true);
+                }}
+              >
+                Create Summary Output
+              </Button>
+            )}
+          </Group>
         </Group>
 
         <DataTable
@@ -898,6 +1009,9 @@ export function TiktokOutputContent() {
                         Qty
                       </Table.Th>
                       <Table.Th w={110} ta="right">
+                        Recovery Out
+                      </Table.Th>
+                      <Table.Th w={110} ta="right">
                         Land Price
                       </Table.Th>
                       <Table.Th w={110} ta="right">
@@ -908,7 +1022,7 @@ export function TiktokOutputContent() {
                   <Table.Tbody>
                     {previewData.items.length === 0 ? (
                       <Table.Tr>
-                        <Table.Td colSpan={5}>
+                        <Table.Td colSpan={6}>
                           <Text size="xs" c="dimmed" ta="center" py="md">
                             No mapped items found for this shop and month.
                           </Text>
@@ -928,6 +1042,16 @@ export function TiktokOutputContent() {
                           <Table.Td ta="right">
                             <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
                               {it.qty_ea}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td ta="right">
+                            <Text
+                              size="xs"
+                              c={(it.recovery_qty_ea || 0) > 0 ? "orange" : "dimmed"}
+                              fw={(it.recovery_qty_ea || 0) > 0 ? 600 : 400}
+                              style={{ fontVariantNumeric: "tabular-nums" }}
+                            >
+                              {it.recovery_qty_ea || 0}
                             </Text>
                           </Table.Td>
                           <Table.Td ta="right">
@@ -1319,8 +1443,11 @@ export function TiktokOutputContent() {
                   <Table.Tr>
                     <Table.Th w={130}>SKU</Table.Th>
                     <Table.Th>Product Name</Table.Th>
-                    <Table.Th w={95} ta="right" pr="md">
+                    <Table.Th w={95} ta="right">
                       Qty
+                    </Table.Th>
+                    <Table.Th w={110} ta="right" pr="md">
+                      Recovery Out
                     </Table.Th>
                   </Table.Tr>
                 </Table.Thead>
@@ -1335,9 +1462,19 @@ export function TiktokOutputContent() {
                       <Table.Td>
                         <Text size="xs">{it.product_name}</Text>
                       </Table.Td>
-                      <Table.Td ta="right" pr="md">
+                      <Table.Td ta="right">
                         <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
                           {it.qty_ea}
+                        </Text>
+                      </Table.Td>
+                      <Table.Td ta="right" pr="md">
+                        <Text
+                          size="xs"
+                          c={(it.recovery_qty_ea || 0) > 0 ? "orange" : "dimmed"}
+                          fw={(it.recovery_qty_ea || 0) > 0 ? 600 : 400}
+                          style={{ fontVariantNumeric: "tabular-nums" }}
+                        >
+                          {it.recovery_qty_ea || 0}
                         </Text>
                       </Table.Td>
                     </Table.Tr>

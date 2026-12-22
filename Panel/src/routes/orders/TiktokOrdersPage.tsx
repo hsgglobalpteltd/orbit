@@ -41,17 +41,28 @@ import {
   fetchCatalogProducts,
   fetchTiktokAwbBlobUrl,
   fetchTiktokOrders,
+  fetchTiktokSettings,
   fetchTiktokShops,
-  generateTiktokDeliveryOrder,
+  manageTiktokRecoveryJob,
+  ocrTiktokAwbImage,
   reportTiktokOrderProblem,
+  sendTiktokRecoveryJobToPrinter,
   type TiktokOrderRecord,
+  type TiktokRecoveryItem,
+  type TiktokRecoveryJob,
 } from "@/lib/api";
 import { getPagePermission, getStoredUser } from "@/lib/session";
 import { PdfModule } from "../../../../shared/components/PdfModule";
 import { SplitActionButton } from "../../../../shared/components/SplitActionButton";
 import { readLocalCache, writeLocalCache } from "../../../../shared/lib/local-cache";
+import { extractTiktokAwbRecipientFromBlobUrl } from "../../../../shared/lib/pdfGenerator";
+import {
+  buildTiktokRecoveryJobPdfBlobUrl,
+  buildTiktokRecoveryJobThermalPdfBase64,
+} from "../../../../shared/lib/tiktokRecoveryPdf";
 
-type OrderTab = "pending" | "awaiting_collection" | "in_transit" | "complete" | "cancel" | "all";
+type OrderTab = "pending" | "awaiting_collection" | "in_transit" | "all";
+type AllSubFilter = "complete" | "complete_with_issue" | "cancel" | "all";
 
 const THREE_MONTHS_MS = 92 * 24 * 60 * 60 * 1000;
 
@@ -101,15 +112,17 @@ export function TiktokOrdersPage() {
   const canEdit = getPagePermission(currentUser, "/orders/tiktok") === "edit";
 
   const [parentTab, setParentTab] = useState<"orders" | "output">("orders");
+  const [createOutputSignal, setCreateOutputSignal] = useState(0);
   const [activeTab, setActiveTab] = useState<OrderTab>("pending");
+  const [allSubFilter, setAllSubFilter] = useState<AllSubFilter>("complete");
   const [selectedShop, setSelectedShop] = useState<string>("all");
   const [searchInput, setSearchInput] = useState("");
   const [appliedSearch, setAppliedSearch] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<string>("50");
 
-  const isDateRangeTab =
-    activeTab === "complete" || activeTab === "cancel" || activeTab === "all";
+  const queryTab = activeTab === "all" ? allSubFilter : activeTab;
+  const isDateRangeTab = activeTab === "all";
 
   // Date-to-date filter (default past 31 days, max 3 months) for Complete, Cancel, All
   const defaultEndStr = useMemo(() => toInputDate(Date.now()), []);
@@ -154,19 +167,26 @@ export function TiktokOrdersPage() {
   } | null>(null);
 
   const [problemOrder, setProblemOrder] = useState<TiktokOrderRecord | null>(null);
+  const [editingIssueId, setEditingIssueId] = useState<string | null>(null);
   const [reason, setReason] = useState<string>("Missing Item");
   const [problemRemark, setProblemRemark] = useState<string>("");
 
-  const [doOrder, setDoOrder] = useState<TiktokOrderRecord | null>(null);
+  const [recoveryOrder, setRecoveryOrder] = useState<TiktokOrderRecord | null>(null);
+  const [showRecoveryForm, setShowRecoveryForm] = useState(false);
+  const [editingJobId, setEditingJobId] = useState<string | null>(null);
+  const [awbExtracting, setAwbExtracting] = useState(false);
   const [recipientName, setRecipientName] = useState<string>("");
-  const [recipientPhone, setRecipientPhone] = useState<string>("");
   const [deliveryAddress, setDeliveryAddress] = useState<string>("");
   const [postalCode, setPostalCode] = useState<string>("");
+  const [clientAvailability, setClientAvailability] = useState<string>("");
   const [doRemark, setDoRemark] = useState<string>("");
   const [skuSearch, setSkuSearch] = useState<string>("");
-  const [customItems, setCustomItems] = useState<
-    Array<{ sku: string; product_name: string; qty: number; uom: string }>
-  >([]);
+  const [collectSearch, setCollectSearch] = useState<string>("");
+  const [deliverItems, setDeliverItems] = useState<TiktokRecoveryItem[]>([]);
+  const [collectItems, setCollectItems] = useState<TiktokRecoveryItem[]>([]);
+  const [recoveryPdfTitle, setRecoveryPdfTitle] = useState("");
+  const [recoveryPdfUrl, setRecoveryPdfUrl] = useState<string | null>(null);
+  const [recoveryPdfLoading, setRecoveryPdfLoading] = useState(false);
 
   const shopsQuery = useQuery({
     queryKey: ["tiktok", "shops"],
@@ -183,17 +203,17 @@ export function TiktokOrdersPage() {
   const catalogQuery = useQuery({
     queryKey: ["catalog-products", "all"],
     queryFn: fetchCatalogProducts,
-    enabled: Boolean(doOrder),
+    enabled: Boolean(recoveryOrder),
   });
 
   const pageLimit = Math.min(300, Math.max(50, Number(pageSize) || 50));
-  const ordersCacheKey = `tiktok_orders_${activeTab}_${selectedShop}_${appliedSearch}_${page}_${pageLimit}_${isDateRangeTab ? appliedFrom : ""}_${isDateRangeTab ? appliedTo : ""}`;
+  const ordersCacheKey = `tiktok_orders_${queryTab}_${selectedShop}_${appliedSearch}_${page}_${pageLimit}_${isDateRangeTab ? appliedFrom : ""}_${isDateRangeTab ? appliedTo : ""}`;
 
   const ordersQuery = useQuery({
     queryKey: [
       "tiktok",
       "orders",
-      activeTab,
+      queryTab,
       selectedShop,
       appliedSearch,
       page,
@@ -206,7 +226,7 @@ export function TiktokOrdersPage() {
     initialDataUpdatedAt: 0,
     queryFn: async () => {
       const res = await fetchTiktokOrders({
-        tab: activeTab,
+        tab: queryTab,
         shop_id: selectedShop,
         search: appliedSearch,
         page,
@@ -398,6 +418,7 @@ export function TiktokOrdersPage() {
 
   const openReportProblemModal = (order: TiktokOrderRecord) => {
     setProblemOrder(order);
+    setEditingIssueId(null);
     setReason("Missing Item");
     setProblemRemark("");
   };
@@ -432,22 +453,198 @@ export function TiktokOrdersPage() {
     }
   };
 
-  const openGenerateDoModal = (order: TiktokOrderRecord) => {
-    setDoOrder(order);
-    setRecipientName(order.recipient_name || "");
-    setRecipientPhone("");
-    setDeliveryAddress("");
-    setPostalCode("");
-    setDoRemark(order.problem_report?.remark || "");
-    setSkuSearch("");
-    setCustomItems([]);
+  const openRecoveryLogsModal = (order: TiktokOrderRecord) => {
+    setRecoveryOrder(order);
+    setShowRecoveryForm(false);
+    setEditingJobId(null);
   };
 
-  const addCatalogSku = (sku: string | null) => {
+  const startCreateRecoveryJob = async (order: TiktokOrderRecord) => {
+    setEditingJobId(null);
+    setShowRecoveryForm(true);
+    setRecipientName(order.recipient_name || "");
+    setDeliveryAddress("");
+    setPostalCode("");
+    setClientAvailability("");
+    setDoRemark("");
+    setSkuSearch("");
+    setCollectSearch("");
+    setDeliverItems([]);
+    setCollectItems([]);
+
+    // Auto-extract Recipient Name, Address, Postal Code from stored AWB PDF (+ OCR fallback)
+    setAwbExtracting(true);
+    try {
+      const blobUrl = await fetchTiktokAwbBlobUrl(order.id);
+      try {
+        const extracted = await extractTiktokAwbRecipientFromBlobUrl(blobUrl);
+        let name = extracted.recipient_name;
+        let addr = extracted.delivery_address;
+        let postal = extracted.postal_code;
+        if ((!name || !addr || !postal) && extracted.pageImageBase64) {
+          try {
+            const ocr = await ocrTiktokAwbImage(extracted.pageImageBase64);
+            if (!name && ocr.recipient_name) name = ocr.recipient_name;
+            if (!addr && ocr.delivery_address) addr = ocr.delivery_address;
+            if (!postal && ocr.postal_code) postal = ocr.postal_code;
+          } catch {
+            // OCR fallback optional
+          }
+        }
+        if (name) setRecipientName(name);
+        if (addr) setDeliveryAddress(addr);
+        if (postal) setPostalCode(postal);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+    } catch {
+      // AWB may not exist yet; user can fill fields manually
+    } finally {
+      setAwbExtracting(false);
+    }
+  };
+
+  const startEditRecoveryJob = (job: TiktokRecoveryJob) => {
+    setEditingJobId(job.id);
+    setShowRecoveryForm(true);
+    setRecipientName(job.recipient_name || "");
+    setDeliveryAddress(job.delivery_address || "");
+    setPostalCode(job.postal_code || "");
+    setClientAvailability(job.client_availability || "");
+    setDoRemark(job.remark || "");
+    setSkuSearch("");
+    setCollectSearch("");
+    setDeliverItems(
+      Array.isArray(job.deliver_items)
+        ? job.deliver_items.map((x) => ({ ...x, deduct_stock: x.deduct_stock !== false }))
+        : []
+    );
+    setCollectItems(Array.isArray(job.collect_items) ? job.collect_items.map((x) => ({ ...x })) : []);
+  };
+
+  const handlePrintRecoveryPaper = async (order: TiktokOrderRecord, job: TiktokRecoveryJob) => {
+    if (recoveryPdfUrl) {
+      URL.revokeObjectURL(recoveryPdfUrl);
+      setRecoveryPdfUrl(null);
+    }
+    setRecoveryPdfTitle(`Recovery Paper Job — ${job.id}`);
+    setRecoveryPdfLoading(true);
+    try {
+      const issueRemarks = Array.isArray(order.issues)
+        ? order.issues.map((i) => `[${i.title || "Issue"}] ${i.note || ""}`.trim()).filter(Boolean)
+        : [];
+      const url = await buildTiktokRecoveryJobPdfBlobUrl({
+        id: job.id,
+        order_id: order.id,
+        shop_name: order.shop_name || order.shop_id,
+        recipient_name: job.recipient_name,
+        recipient_phone: job.recipient_phone,
+        delivery_address: job.delivery_address,
+        postal_code: job.postal_code,
+        client_availability: job.client_availability,
+        remark: job.remark,
+        issue_remarks: issueRemarks,
+        deliver_items: job.deliver_items,
+        collect_items: job.collect_items,
+        created_at: job.created_at,
+      });
+      setRecoveryPdfUrl(url);
+    } catch (err) {
+      setRecoveryPdfTitle("");
+      notifications.show({
+        color: "red",
+        title: "Failed to Generate Paper Job",
+        message: err instanceof Error ? err.message : "Could not generate PDF.",
+      });
+    } finally {
+      setRecoveryPdfLoading(false);
+    }
+  };
+
+  const tiktokSettingsQuery = useQuery({
+    queryKey: ["tiktok", "settings"],
+    queryFn: fetchTiktokSettings,
+  });
+
+  const [sendingPrinterJobId, setSendingPrinterJobId] = useState<string | null>(null);
+  const handleSendRecoveryToPrinter = async (
+    order: TiktokOrderRecord,
+    job: TiktokRecoveryJob
+  ) => {
+    setSendingPrinterJobId(job.id);
+    try {
+      const issueRemarks = Array.isArray(order.issues)
+        ? order.issues.map((i) => `[${i.title || "Issue"}] ${i.note || ""}`.trim()).filter(Boolean)
+        : [];
+      const printScale =
+        (Number(tiktokSettingsQuery.data?.settings?.awb_print_scale) || 65) / 100;
+      const pdfBase64 = await buildTiktokRecoveryJobThermalPdfBase64(
+        {
+          id: job.id,
+          order_id: order.id,
+          shop_name: order.shop_name || order.shop_id,
+          recipient_name: job.recipient_name,
+          delivery_address: job.delivery_address,
+          postal_code: job.postal_code,
+          client_availability: job.client_availability,
+          remark: job.remark,
+          issue_remarks: issueRemarks,
+          deliver_items: job.deliver_items,
+          collect_items: job.collect_items,
+          created_at: job.created_at,
+        },
+        printScale
+      );
+      await sendTiktokRecoveryJobToPrinter(
+        order.id,
+        job.id,
+        pdfBase64,
+        currentUser?.name || "Admin"
+      );
+      notifications.show({
+        color: "teal",
+        title: "Sent to Printer",
+        message: `${job.id} queued to iB Pending Printer R2.`,
+      });
+    } catch (err) {
+      notifications.show({
+        color: "red",
+        title: "Failed to Send to Printer",
+        message: err instanceof Error ? err.message : "Could not queue print job.",
+      });
+    } finally {
+      setSendingPrinterJobId(null);
+    }
+  };
+
+  const addDeliverSku = (sku: string | null) => {
     if (!sku) return;
     const prod = (catalogQuery.data?.products || []).find((p) => p.sku === sku);
     if (!prod) return;
-    setCustomItems((prev) => {
+    setDeliverItems((prev) => {
+      const idx = prev.findIndex((r) => r.sku === prod.sku);
+      if (idx >= 0) {
+        return prev.map((r, i) => (i === idx ? { ...r, qty: r.qty + 1 } : r));
+      }
+      return [
+        ...prev,
+        {
+          sku: prod.sku,
+          product_name: prod.product_name,
+          qty: 1,
+          uom: "EA",
+          deduct_stock: true,
+        },
+      ];
+    });
+    setSkuSearch("");
+  };
+
+  const addCollectSku = (sku: string | null) => {
+    if (!sku) return;
+    const prod = (catalogQuery.data?.products || []).find((p) => p.sku === sku);
+    if (!prod) return;
+    setCollectItems((prev) => {
       const idx = prev.findIndex((r) => r.sku === prod.sku);
       if (idx >= 0) {
         return prev.map((r, i) => (i === idx ? { ...r, qty: r.qty + 1 } : r));
@@ -462,64 +659,91 @@ export function TiktokOrdersPage() {
         },
       ];
     });
-    setSkuSearch("");
+    setCollectSearch("");
   };
 
   const reportMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (vars: { mode: "add" | "edit" | "delete"; issueId?: string }) => {
       if (!problemOrder) throw new Error("No order selected.");
       return reportTiktokOrderProblem(problemOrder.id, {
+        mode: vars.mode,
+        issue_id: vars.issueId,
         reason,
         remark: problemRemark.trim(),
         reported_by: currentUser?.name || "Admin",
       });
     },
-    onSuccess: () => {
+    onSuccess: (res, vars) => {
+      const msg =
+        vars.mode === "delete"
+          ? "Problem remark removed."
+          : vars.mode === "edit"
+            ? "Problem remark updated."
+            : "Problem remark added.";
       notifications.show({
-        title: "Problem Reported",
-        message: "Remark logged on TikTok order. You can now generate a Delivery Order.",
+        title: vars.mode === "delete" ? "Problem Removed" : "Problem Saved",
+        message: msg,
         color: "teal",
       });
-      setProblemOrder(null);
+      if (res.order) {
+        setProblemOrder(res.order);
+      }
+      setEditingIssueId(null);
+      setReason("Missing Item");
+      setProblemRemark("");
       queryClient.invalidateQueries({ queryKey: ["tiktok", "orders"] });
       queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
     },
     onError: (err: Error) => {
       notifications.show({
-        title: "Failed to Report Problem",
+        title: "Failed to Update Problem",
         message: err.message,
         color: "red",
       });
     },
   });
 
-  const generateDoMutation = useMutation({
-    mutationFn: () => {
-      if (!doOrder) throw new Error("No order selected.");
-      return generateTiktokDeliveryOrder(doOrder.id, {
-        remark: doRemark.trim(),
+  const recoveryJobMutation = useMutation({
+    mutationFn: (vars: { mode: "add" | "edit" | "delete"; jobId?: string }) => {
+      if (!recoveryOrder) throw new Error("No order selected.");
+      return manageTiktokRecoveryJob(recoveryOrder.id, {
+        mode: vars.mode,
+        job_id: vars.jobId,
         recipient_name: recipientName.trim(),
-        recipient_phone: recipientPhone.trim(),
         delivery_address: deliveryAddress.trim(),
         postal_code: postalCode.trim(),
-        created_by: currentUser?.name || "Admin",
-        items: customItems,
+        client_availability: clientAvailability.trim(),
+        remark: doRemark.trim(),
+        deliver_items: deliverItems,
+        collect_items: collectItems,
+        actor: currentUser?.name || "Admin",
       });
     },
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
       notifications.show({
-        title: "Delivery Order Generated",
-        message: `Created Non-Sales Order ${res.do_number} for Driver delivery.`,
-        color: "green",
+        title:
+          vars.mode === "delete"
+            ? "Recovery Job Deleted"
+            : vars.mode === "edit"
+              ? "Recovery Job Updated"
+              : "Recovery Job Created",
+        message:
+          vars.mode === "delete"
+            ? "Recovery job removed."
+            : `Saved ${res.job?.id || "Recovery Job"} — ready in OA TikTok App.`,
+        color: "teal",
       });
-      setDoOrder(null);
+      if (res.order) {
+        setRecoveryOrder(res.order);
+      }
+      setShowRecoveryForm(false);
+      setEditingJobId(null);
       queryClient.invalidateQueries({ queryKey: ["tiktok", "orders"] });
-      queryClient.invalidateQueries({ queryKey: ["orders-non-sales"] });
-      queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
+      queryClient.invalidateQueries({ queryKey: ["tiktok", "recovery-jobs"] });
     },
     onError: (err: Error) => {
       notifications.show({
-        title: "Failed to Generate Delivery Order",
+        title: "Recovery Job Failed",
         message: err.message,
         color: "red",
       });
@@ -529,6 +753,12 @@ export function TiktokOrdersPage() {
   const orders = ordersQuery.data?.orders || [];
   const total = ordersQuery.data?.total || 0;
   const totalPages = Math.max(1, Math.ceil(total / pageLimit));
+
+  const selectedShopName = useMemo(() => {
+    if (!selectedShop || selectedShop === "all") return null;
+    const found = (shopsQuery.data?.shops || []).find((s) => s.id === selectedShop);
+    return found?.name || null;
+  }, [selectedShop, shopsQuery.data?.shops]);
 
   return (
     <Paper withBorder h="100%" style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}>
@@ -551,7 +781,7 @@ export function TiktokOrdersPage() {
         </Box>
 
         <Group gap="sm" wrap="nowrap">
-          {parentTab === "orders" && (
+          {parentTab === "orders" ? (
             <Button
               size="xs"
               leftSection={<IconRefresh size={14} />}
@@ -560,7 +790,26 @@ export function TiktokOrdersPage() {
             >
               Re-Sync
             </Button>
+          ) : (
+            <Button
+              size="xs"
+              onClick={() => setCreateOutputSignal((n) => n + 1)}
+            >
+              Create Summary Output
+            </Button>
           )}
+          <Select
+            aria-label="Filter by TikTok Shop"
+            placeholder="All TikTok Shops"
+            data={shopOptions}
+            value={selectedShop}
+            onChange={(val) => {
+              setSelectedShop(val || "all");
+              setPage(1);
+            }}
+            w={210}
+            size="xs"
+          />
           <Tabs
             value={parentTab}
             onChange={(v) => setParentTab((v as "orders" | "output") || "orders")}
@@ -575,7 +824,11 @@ export function TiktokOrdersPage() {
 
       {parentTab === "output" ? (
         <Box flex={1} mih={0} p="md" style={{ display: "flex", flexDirection: "column" }}>
-          <TiktokOutputContent />
+          <TiktokOutputContent
+            selectedShopName={selectedShopName}
+            hideShopFilter
+            createModalSignal={createOutputSignal}
+          />
         </Box>
       ) : (
         <>
@@ -615,36 +868,43 @@ export function TiktokOrdersPage() {
       {/* Body (matches B2B Orders) */}
       <Stack flex={1} mih={0} p="md" gap="md">
         <Group justify="space-between" align="center" wrap="nowrap">
-          <Tabs
-            value={activeTab}
-            onChange={(val) => {
-              setActiveTab((val as OrderTab) || "pending");
-              setPage(1);
-            }}
-          >
-            <Tabs.List>
-              <Tabs.Tab value="pending">Pending</Tabs.Tab>
-              <Tabs.Tab value="awaiting_collection">Awaiting Collection</Tabs.Tab>
-              <Tabs.Tab value="in_transit">In Transit</Tabs.Tab>
-              <Tabs.Tab value="complete">Complete</Tabs.Tab>
-              <Tabs.Tab value="cancel">Cancel</Tabs.Tab>
-              <Tabs.Tab value="all">All</Tabs.Tab>
-            </Tabs.List>
-          </Tabs>
-
-          <Group gap="xs" wrap="wrap">
-            <Select
-              aria-label="Filter by TikTok Shop"
-              placeholder="All TikTok Shops"
-              data={shopOptions}
-              value={selectedShop}
+          <Group gap="xs" align="center" wrap="nowrap">
+            <Tabs
+              value={activeTab}
               onChange={(val) => {
-                setSelectedShop(val || "all");
+                setActiveTab((val as OrderTab) || "pending");
                 setPage(1);
               }}
-              w={210}
-              size="sm"
-            />
+            >
+              <Tabs.List>
+                <Tabs.Tab value="pending">Pending</Tabs.Tab>
+                <Tabs.Tab value="awaiting_collection">Awaiting Collection</Tabs.Tab>
+                <Tabs.Tab value="in_transit">In Transit</Tabs.Tab>
+                <Tabs.Tab value="all">All</Tabs.Tab>
+              </Tabs.List>
+            </Tabs>
+            {activeTab === "all" && (
+              <Select
+                aria-label="Filter All Orders Status"
+                data={[
+                  { value: "complete", label: "Complete" },
+                  { value: "complete_with_issue", label: "Complete with Issue" },
+                  { value: "cancel", label: "Cancel" },
+                  { value: "all", label: "All" },
+                ]}
+                value={allSubFilter}
+                onChange={(val) => {
+                  setAllSubFilter((val as AllSubFilter) || "complete");
+                  setPage(1);
+                }}
+                w={185}
+                size="sm"
+                allowDeselect={false}
+              />
+            )}
+          </Group>
+
+          <Group gap="xs" wrap="wrap">
             {isDateRangeTab && (
               <Group gap="xs" wrap="nowrap">
                 <TextInput
@@ -814,7 +1074,9 @@ export function TiktokOrdersPage() {
                           </Text>
                           {hasReportedProblem && !hasDo && (
                             <Text size="xs" c="orange" fw={500}>
-                              Problem Reported
+                              {(order.issues?.length || 0) > 1
+                                ? `${order.issues.length} Problems Reported`
+                                : "Problem Reported"}
                             </Text>
                           )}
                           {hasDo && (
@@ -863,7 +1125,7 @@ export function TiktokOrdersPage() {
                               >
                                 Logs
                               </Menu.Item>
-                              {activeTab === "complete" && (
+                              {activeTab === "all" && order.tab === "complete" && (
                                 <>
                                   <Menu.Item
                                     color="orange"
@@ -871,12 +1133,12 @@ export function TiktokOrdersPage() {
                                   >
                                     Report Problem
                                   </Menu.Item>
-                                  {hasReportedProblem && !hasDo && (
+                                  {hasReportedProblem && (
                                     <Menu.Item
                                       color="teal"
-                                      onClick={() => openGenerateDoModal(order)}
+                                      onClick={() => openRecoveryLogsModal(order)}
                                     >
-                                      Generate Delivery Order
+                                      Recovery Logs
                                     </Menu.Item>
                                   )}
                                 </>
@@ -1176,17 +1438,104 @@ export function TiktokOrdersPage() {
         loadingText="Loading AWB PDF..."
       />
 
-      {/* Report Problem Modal (Remarks only) */}
+      {/* Report Problem Modal (Multiple Remarks: Add / Edit / Delete) */}
       <Modal
         opened={Boolean(problemOrder)}
-        onClose={() => setProblemOrder(null)}
+        onClose={() => {
+          setProblemOrder(null);
+          setEditingIssueId(null);
+          setProblemRemark("");
+        }}
         title={`Report Problem — ${problemOrder?.id || ""}`}
-        size="sm"
+        size="md"
         centered
       >
         <Stack gap="sm">
+          {Array.isArray(problemOrder?.issues) && problemOrder.issues.length > 0 && (
+            <Stack gap={0}>
+              <Text size="xs" fw={600} c="dimmed" mb={4}>
+                Reported Problems
+              </Text>
+              <Box
+                style={{
+                  borderTop: "1px solid var(--mantine-color-default-border)",
+                  maxHeight: 220,
+                  overflowY: "auto",
+                }}
+              >
+                {problemOrder.issues.map((iss, idx) => {
+                  const issId = String(iss.id || idx);
+                  const isEditing = editingIssueId === issId;
+                  return (
+                    <Group
+                      key={issId}
+                      justify="space-between"
+                      align="flex-start"
+                      wrap="nowrap"
+                      py="xs"
+                      style={{
+                        borderBottom: "1px solid var(--mantine-color-default-border)",
+                      }}
+                    >
+                      <Box style={{ minWidth: 0, flex: 1 }}>
+                        <Group gap="xs" wrap="wrap">
+                          <Text size="xs" fw={600} c="orange">
+                            {iss.title || "Issue"}
+                          </Text>
+                          {iss.reported_by && (
+                            <Text size="xs" c="dimmed">
+                              by {iss.reported_by}
+                            </Text>
+                          )}
+                          {iss.reported_at && (
+                            <Text size="xs" c="dimmed">
+                              {formatDateTimeDMY(iss.reported_at)}
+                            </Text>
+                          )}
+                        </Group>
+                        <Text size="xs" mt={2} style={{ whiteSpace: "pre-wrap" }}>
+                          {iss.note || "-"}
+                        </Text>
+                      </Box>
+                      <Group gap="xs" wrap="nowrap">
+                        <Button
+                          size="compact-xs"
+                          variant={isEditing ? "filled" : "default"}
+                          disabled={reportMutation.isPending}
+                          onClick={() => {
+                            setEditingIssueId(issId);
+                            setReason(iss.title || "Missing Item");
+                            setProblemRemark(iss.note || "");
+                          }}
+                        >
+                          Edit
+                        </Button>
+                        <Button
+                          size="compact-xs"
+                          variant="subtle"
+                          color="red"
+                          loading={
+                            reportMutation.isPending &&
+                            reportMutation.variables?.mode === "delete" &&
+                            reportMutation.variables?.issueId === issId
+                          }
+                          disabled={reportMutation.isPending}
+                          onClick={() =>
+                            reportMutation.mutate({ mode: "delete", issueId: issId })
+                          }
+                        >
+                          Delete
+                        </Button>
+                      </Group>
+                    </Group>
+                  );
+                })}
+              </Box>
+            </Stack>
+          )}
+
           <Select
-            label="Problem Type"
+            label={editingIssueId ? "Edit Problem Type" : "Problem Type"}
             data={["Missing Item", "Damaged", "Wrong Item", "Other"]}
             value={reason}
             onChange={(val) => setReason(val || "Missing Item")}
@@ -1194,7 +1543,7 @@ export function TiktokOrdersPage() {
             required
           />
           <Textarea
-            label="Remark"
+            label={editingIssueId ? "Edit Remark" : "Add Remark"}
             placeholder="Describe the issue (missing/damaged details, customer request, etc.)"
             value={problemRemark}
             onChange={(e) => setProblemRemark(e.currentTarget.value)}
@@ -1203,180 +1552,508 @@ export function TiktokOrdersPage() {
             required
           />
           <Group justify="flex-end" mt="xs">
-            <Button variant="default" size="xs" onClick={() => setProblemOrder(null)}>
-              Cancel
-            </Button>
+            {editingIssueId ? (
+              <Button
+                variant="default"
+                size="xs"
+                onClick={() => {
+                  setEditingIssueId(null);
+                  setReason("Missing Item");
+                  setProblemRemark("");
+                }}
+              >
+                Cancel Edit
+              </Button>
+            ) : (
+              <Button
+                variant="default"
+                size="xs"
+                onClick={() => {
+                  setProblemOrder(null);
+                  setEditingIssueId(null);
+                  setProblemRemark("");
+                }}
+              >
+                Close
+              </Button>
+            )}
             <Button
               size="xs"
               color="orange"
-              loading={reportMutation.isPending}
+              loading={
+                reportMutation.isPending &&
+                reportMutation.variables?.mode !== "delete"
+              }
               disabled={!problemRemark.trim()}
-              onClick={() => reportMutation.mutate()}
+              onClick={() =>
+                reportMutation.mutate(
+                  editingIssueId
+                    ? { mode: "edit", issueId: editingIssueId }
+                    : { mode: "add" }
+                )
+              }
             >
-              Save Problem Remark
+              {editingIssueId ? "Update Problem" : "Add Problem"}
             </Button>
           </Group>
         </Stack>
       </Modal>
 
-      {/* Generate Delivery Order Modal (Custom Catalog SKUs) */}
+      {/* Recovery Logs & Create Recovery Job Modal */}
       <Modal
-        opened={Boolean(doOrder)}
-        onClose={() => setDoOrder(null)}
-        title={`Generate Delivery Order — ${doOrder?.id || ""}`}
-        size="lg"
+        opened={Boolean(recoveryOrder)}
+        onClose={() => {
+          setRecoveryOrder(null);
+          setShowRecoveryForm(false);
+          setEditingJobId(null);
+        }}
+        title={`Recovery Logs — ${recoveryOrder?.id || ""}`}
+        size="xl"
         centered
       >
-        <Stack gap="sm">
-          <Text size="xs" c="dimmed">
-            Search and add custom items from the Catalog to generate a{" "}
-            <strong>Non-Sales Delivery Order</strong> for your Driver.
-          </Text>
-
-          <Group grow>
-            <TextInput
-              label="Recipient Name"
-              placeholder="Customer name"
-              value={recipientName}
-              onChange={(e) => setRecipientName(e.currentTarget.value)}
-              size="xs"
-              required
-            />
-            <TextInput
-              label="Recipient Phone"
-              placeholder="Phone number"
-              value={recipientPhone}
-              onChange={(e) => setRecipientPhone(e.currentTarget.value)}
-              size="xs"
-            />
-          </Group>
-
-          <Group grow>
-            <TextInput
-              label="Delivery Address"
-              placeholder="Full delivery address for Driver"
-              value={deliveryAddress}
-              onChange={(e) => setDeliveryAddress(e.currentTarget.value)}
-              size="xs"
-              required
-            />
-            <TextInput
-              label="Postal Code"
-              placeholder="e.g. 123456"
-              value={postalCode}
-              onChange={(e) => setPostalCode(e.currentTarget.value)}
-              size="xs"
-              maw={140}
-            />
-          </Group>
-
-          <Divider label="Catalog Items to Send" labelPosition="left" />
-
-          <Select
-            label="Search & Add Catalog SKU"
-            placeholder="Type SKU or product name..."
-            searchable
-            clearable
-            searchValue={skuSearch}
-            onSearchChange={setSkuSearch}
-            data={catalogSearchOptions}
-            value={null}
-            onChange={(val) => addCatalogSku(val)}
-            size="xs"
-            nothingFoundMessage={
-              catalogQuery.isLoading ? "Loading catalog..." : "No matching catalog SKU"
-            }
-          />
-
-          {customItems.length === 0 ? (
-            <Text size="xs" c="dimmed">
-              No catalog items added yet. Search and select a SKU above.
-            </Text>
-          ) : (
-            <Stack gap="xs">
-              {customItems.map((it, idx) => (
-                <Group key={it.sku} justify="space-between" wrap="nowrap">
-                  <Box style={{ minWidth: 0, flex: 1 }}>
-                    <Text size="xs" fw={600} truncate>
-                      {it.product_name}
+        {recoveryOrder && (
+          <Stack gap="sm">
+            {Array.isArray(recoveryOrder.issues) && recoveryOrder.issues.length > 0 && (
+              <Box
+                pb="xs"
+                style={{ borderBottom: "1px solid var(--mantine-color-default-border)" }}
+              >
+                <Text size="xs" fw={600} c="dimmed" mb={4}>
+                  Reported Problems
+                </Text>
+                <Stack gap={4}>
+                  {recoveryOrder.issues.map((iss, idx) => (
+                    <Text key={iss.id || idx} size="xs">
+                      <Text span fw={600} c="orange">
+                        [{iss.title || "Issue"}]
+                      </Text>{" "}
+                      {iss.note || "-"}
                     </Text>
-                    <Text size="xs" c="dimmed">
-                      SKU: {it.sku} ({it.uom})
-                    </Text>
-                  </Box>
-                  <Group gap="xs" wrap="nowrap">
-                    <NumberInput
-                      value={it.qty}
-                      min={1}
-                      max={9999}
-                      w={80}
-                      size="xs"
-                      onChange={(val) => {
-                        const qty = Math.max(1, Number(val || 1));
-                        setCustomItems((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, qty } : row))
-                        );
-                      }}
-                    />
-                    <Select
-                      data={["EA", "CTN"]}
-                      value={it.uom || "EA"}
-                      w={80}
-                      size="xs"
-                      onChange={(val) => {
-                        setCustomItems((prev) =>
-                          prev.map((row, i) =>
-                            i === idx ? { ...row, uom: val || "EA" } : row
-                          )
-                        );
-                      }}
-                    />
-                    <Button
-                      size="xs"
-                      variant="subtle"
-                      color="red"
-                      leftSection={<IconTrash size={14} />}
-                      onClick={() =>
-                        setCustomItems((prev) => prev.filter((_, i) => i !== idx))
-                      }
-                    >
-                      Remove
-                    </Button>
-                  </Group>
+                  ))}
+                </Stack>
+              </Box>
+            )}
+
+            {!showRecoveryForm ? (
+              <>
+                <Group justify="space-between" align="center">
+                  <Text size="xs" fw={600} c="dimmed">
+                    Recovery Jobs
+                  </Text>
+                  <Button
+                    size="xs"
+                    color="teal"
+                    onClick={() => void startCreateRecoveryJob(recoveryOrder)}
+                  >
+                    Create Recovery Job
+                  </Button>
                 </Group>
-              ))}
-            </Stack>
-          )}
 
-          <Textarea
-            label="Delivery Remark"
-            placeholder="Notes for picker / driver"
-            value={doRemark}
-            onChange={(e) => setDoRemark(e.currentTarget.value)}
-            size="xs"
-            rows={2}
-          />
+                {!Array.isArray(recoveryOrder.recovery_jobs) ||
+                recoveryOrder.recovery_jobs.length === 0 ? (
+                  <Text size="xs" c="dimmed" py="md" ta="center">
+                    No recovery jobs yet. Click &quot;Create Recovery Job&quot; to create one.
+                  </Text>
+                ) : (
+                  <Stack gap={0} style={{ borderTop: "1px solid var(--mantine-color-default-border)" }}>
+                    {recoveryOrder.recovery_jobs.map((job) => (
+                      <Box
+                        key={job.id}
+                        py="xs"
+                        style={{
+                          borderBottom: "1px solid var(--mantine-color-default-border)",
+                        }}
+                      >
+                        <Group justify="space-between" align="flex-start" wrap="nowrap">
+                          <Box style={{ minWidth: 0, flex: 1 }}>
+                            <Group gap="xs" wrap="wrap">
+                              <Text size="xs" fw={700}>
+                                {job.id}
+                              </Text>
+                              <Text
+                                size="xs"
+                                fw={600}
+                                c={job.status === "Completed" ? "green" : "orange"}
+                              >
+                                {job.status || "Pending"}
+                              </Text>
+                              {job.created_at && (
+                                <Text size="xs" c="dimmed">
+                                  {formatDateTimeDMY(job.created_at)}
+                                </Text>
+                              )}
+                            </Group>
+                            <Text size="xs" mt={2}>
+                              <strong>{job.recipient_name}</strong>
+                              {job.recipient_phone ? ` (${job.recipient_phone})` : ""} —{" "}
+                              {job.delivery_address}
+                              {job.postal_code ? ` Singapore ${job.postal_code}` : ""}
+                            </Text>
+                            {job.client_availability && (
+                              <Text size="xs" c="blue" mt={2}>
+                                Deal Time / Instruction: {job.client_availability}
+                              </Text>
+                            )}
+                            {Array.isArray(job.deliver_items) && job.deliver_items.length > 0 && (
+                              <Text size="xs" c="dimmed" mt={2}>
+                                Deliver:{" "}
+                                {job.deliver_items
+                                  .map(
+                                    (it) =>
+                                      `${it.product_name || it.sku} × ${it.qty} ${it.uom} (${
+                                        it.deduct_stock !== false ? "Stock Out" : "No Stock Out"
+                                      })`
+                                  )
+                                  .join(", ")}
+                              </Text>
+                            )}
+                            {Array.isArray(job.collect_items) && job.collect_items.length > 0 && (
+                              <Text size="xs" c="dimmed" mt={2}>
+                                Collect Back:{" "}
+                                {job.collect_items
+                                  .map((it) => `${it.product_name || it.sku} × ${it.qty} ${it.uom}`)
+                                  .join(", ")}
+                              </Text>
+                            )}
+                            {job.remark && (
+                              <Text size="xs" c="dimmed" mt={2}>
+                                Remark: {job.remark}
+                              </Text>
+                            )}
+                          </Box>
 
-          <Group justify="flex-end" mt="xs">
-            <Button variant="default" size="xs" onClick={() => setDoOrder(null)}>
-              Cancel
-            </Button>
-            <Button
-              size="xs"
-              color="teal"
-              loading={generateDoMutation.isPending}
-              disabled={
-                !recipientName.trim() ||
-                !deliveryAddress.trim() ||
-                customItems.length === 0
-              }
-              onClick={() => generateDoMutation.mutate()}
-            >
-              Generate Delivery Order
-            </Button>
-          </Group>
-        </Stack>
+                          <SplitActionButton
+                            label="Print Paper"
+                            loading={sendingPrinterJobId === job.id}
+                            onClick={() => void handlePrintRecoveryPaper(recoveryOrder, job)}
+                          >
+                            <Menu.Item
+                              disabled={sendingPrinterJobId === job.id}
+                              onClick={() => void handleSendRecoveryToPrinter(recoveryOrder, job)}
+                            >
+                              Send to Printer
+                            </Menu.Item>
+                            {job.status !== "Completed" && (
+                              <>
+                                <Menu.Item onClick={() => startEditRecoveryJob(job)}>
+                                  Edit
+                                </Menu.Item>
+                                <Menu.Item
+                                  color="red"
+                                  disabled={recoveryJobMutation.isPending}
+                                  onClick={() =>
+                                    recoveryJobMutation.mutate({ mode: "delete", jobId: job.id })
+                                  }
+                                >
+                                  Delete
+                                </Menu.Item>
+                              </>
+                            )}
+                          </SplitActionButton>
+                        </Group>
+                      </Box>
+                    ))}
+                  </Stack>
+                )}
+
+                <Group justify="flex-end" mt="xs">
+                  <Button variant="default" size="xs" onClick={() => setRecoveryOrder(null)}>
+                    Close
+                  </Button>
+                </Group>
+              </>
+            ) : (
+              <Stack gap="sm">
+                <Group justify="space-between" align="center">
+                  <Text size="xs" fw={700}>
+                    {editingJobId ? `Edit Recovery Job (${editingJobId})` : "Create Recovery Job"}
+                  </Text>
+                  {awbExtracting && (
+                    <Text size="xs" c="dimmed">
+                      Reading recipient &amp; address from AWB PDF...
+                    </Text>
+                  )}
+                </Group>
+
+                <Group align="flex-start" gap="md" wrap="nowrap">
+                  <Stack gap="xs" flex={1} miw={0}>
+                    <TextInput
+                      label="Recipient Name"
+                      placeholder="From AWB or type manually"
+                      value={recipientName}
+                      onChange={(e) => setRecipientName(e.currentTarget.value)}
+                      size="xs"
+                      required
+                    />
+                    <Group gap="xs" wrap="nowrap">
+                      <TextInput
+                        label="Address"
+                        placeholder="Full address (auto-filled from AWB)"
+                        value={deliveryAddress}
+                        onChange={(e) => setDeliveryAddress(e.currentTarget.value)}
+                        size="xs"
+                        flex={1}
+                        required
+                      />
+                      <TextInput
+                        label="Postal Code"
+                        placeholder="123456"
+                        value={postalCode}
+                        onChange={(e) => setPostalCode(e.currentTarget.value)}
+                        size="xs"
+                        w={110}
+                      />
+                    </Group>
+                  </Stack>
+
+                  <Stack gap={6} flex={1} miw={0}>
+                    <Textarea
+                      label="Client Free Time / Instruction"
+                      placeholder="e.g. 2pm - 5pm, Put at Door, Take from Outside"
+                      value={clientAvailability}
+                      onChange={(e) => setClientAvailability(e.currentTarget.value)}
+                      size="xs"
+                      rows={3}
+                    />
+                    <Group gap="xs">
+                      {["Put at Door", "Take from Outside", "Meet Client"].map((preset) => (
+                        <Button
+                          key={preset}
+                          size="compact-xs"
+                          variant="default"
+                          onClick={() =>
+                            setClientAvailability((prev) =>
+                              prev.trim() ? `${prev.trim()} · ${preset}` : preset
+                            )
+                          }
+                        >
+                          {preset}
+                        </Button>
+                      ))}
+                    </Group>
+                  </Stack>
+                </Group>
+
+                <Divider label="Deliver Items" labelPosition="left" />
+
+                <Select
+                  label="Search & Add Deliver SKU"
+                  placeholder="Type SKU or product name..."
+                  searchable
+                  clearable
+                  searchValue={skuSearch}
+                  onSearchChange={setSkuSearch}
+                  data={catalogSearchOptions}
+                  value={null}
+                  onChange={(val) => addDeliverSku(val)}
+                  size="xs"
+                  nothingFoundMessage={
+                    catalogQuery.isLoading ? "Loading catalog..." : "No matching catalog SKU"
+                  }
+                />
+
+                {deliverItems.length > 0 && (
+                  <Stack gap="xs">
+                    {deliverItems.map((it, idx) => (
+                      <Group key={`del-${it.sku}-${idx}`} justify="space-between" wrap="nowrap">
+                        <Box style={{ minWidth: 0, flex: 1 }}>
+                          <Text size="xs" fw={600} truncate>
+                            {it.product_name}
+                          </Text>
+                          <Text size="xs" c="dimmed">
+                            SKU: {it.sku}
+                          </Text>
+                        </Box>
+                        <Group gap="xs" wrap="nowrap">
+                          <Checkbox
+                            size="xs"
+                            label="Stock Out"
+                            checked={it.deduct_stock !== false}
+                            onChange={(e) => {
+                              const checked = e.currentTarget.checked;
+                              setDeliverItems((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, deduct_stock: checked } : row
+                                )
+                              );
+                            }}
+                          />
+                          <NumberInput
+                            value={it.qty}
+                            min={1}
+                            max={9999}
+                            w={75}
+                            size="xs"
+                            onChange={(val) => {
+                              const qty = Math.max(1, Number(val || 1));
+                              setDeliverItems((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, qty } : row))
+                              );
+                            }}
+                          />
+                          <Select
+                            data={["EA", "CTN"]}
+                            value={it.uom || "EA"}
+                            w={75}
+                            size="xs"
+                            onChange={(val) => {
+                              setDeliverItems((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, uom: val || "EA" } : row
+                                )
+                              );
+                            }}
+                          />
+                          <Button
+                            size="compact-xs"
+                            variant="subtle"
+                            color="red"
+                            onClick={() =>
+                              setDeliverItems((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                          >
+                            Remove
+                          </Button>
+                        </Group>
+                      </Group>
+                    ))}
+                  </Stack>
+                )}
+
+                <Divider label="Collect Items" labelPosition="left" />
+
+                <Select
+                  label="Search & Add Collect Item"
+                  placeholder="Type SKU or product name..."
+                  searchable
+                  clearable
+                  searchValue={collectSearch}
+                  onSearchChange={setCollectSearch}
+                  data={catalogSearchOptions}
+                  value={null}
+                  onChange={(val) => addCollectSku(val)}
+                  size="xs"
+                  nothingFoundMessage={
+                    catalogQuery.isLoading ? "Loading catalog..." : "No matching catalog SKU"
+                  }
+                />
+
+                {collectItems.length > 0 && (
+                  <Stack gap="xs">
+                    {collectItems.map((it, idx) => (
+                      <Group key={`col-${it.sku}-${idx}`} justify="space-between" wrap="nowrap">
+                        <Box style={{ minWidth: 0, flex: 1 }}>
+                          <Text size="xs" fw={600} truncate>
+                            {it.product_name}
+                          </Text>
+                          <Text size="xs" c="dimmed">
+                            SKU: {it.sku}
+                          </Text>
+                        </Box>
+                        <Group gap="xs" wrap="nowrap">
+                          <NumberInput
+                            value={it.qty}
+                            min={1}
+                            max={9999}
+                            w={75}
+                            size="xs"
+                            onChange={(val) => {
+                              const qty = Math.max(1, Number(val || 1));
+                              setCollectItems((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, qty } : row))
+                              );
+                            }}
+                          />
+                          <Select
+                            data={["EA", "CTN"]}
+                            value={it.uom || "EA"}
+                            w={75}
+                            size="xs"
+                            onChange={(val) => {
+                              setCollectItems((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, uom: val || "EA" } : row
+                                )
+                              );
+                            }}
+                          />
+                          <Button
+                            size="compact-xs"
+                            variant="subtle"
+                            color="red"
+                            onClick={() =>
+                              setCollectItems((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                          >
+                            Remove
+                          </Button>
+                        </Group>
+                      </Group>
+                    ))}
+                  </Stack>
+                )}
+
+                <Textarea
+                  label="Recovery Remark"
+                  placeholder="Notes for TikTok App / Rider"
+                  value={doRemark}
+                  onChange={(e) => setDoRemark(e.currentTarget.value)}
+                  size="xs"
+                  rows={2}
+                />
+
+                <Group justify="flex-end" mt="xs">
+                  <Button
+                    variant="default"
+                    size="xs"
+                    onClick={() => {
+                      setShowRecoveryForm(false);
+                      setEditingJobId(null);
+                    }}
+                  >
+                    Back
+                  </Button>
+                  <Button
+                    size="xs"
+                    color="teal"
+                    loading={recoveryJobMutation.isPending}
+                    disabled={
+                      !recipientName.trim() ||
+                      !deliveryAddress.trim() ||
+                      (deliverItems.length === 0 && collectItems.length === 0)
+                    }
+                    onClick={() =>
+                      recoveryJobMutation.mutate(
+                        editingJobId
+                          ? { mode: "edit", jobId: editingJobId }
+                          : { mode: "add" }
+                      )
+                    }
+                  >
+                    {editingJobId ? "Update Recovery Job" : "Save Recovery Job"}
+                  </Button>
+                </Group>
+              </Stack>
+            )}
+          </Stack>
+        )}
       </Modal>
+
+      {/* Recovery Paper Job PDF Modal */}
+      <PdfModule
+        opened={Boolean(recoveryPdfTitle) || recoveryPdfLoading}
+        onClose={() => {
+          setRecoveryPdfTitle("");
+          if (recoveryPdfUrl) {
+            URL.revokeObjectURL(recoveryPdfUrl);
+            setRecoveryPdfUrl(null);
+          }
+        }}
+        title={recoveryPdfTitle || "Recovery Paper Job"}
+        pdfUrl={recoveryPdfUrl}
+        loading={recoveryPdfLoading}
+        loadingText="Generating A4 Paper Job..."
+      />
         </>
       )}
     </Paper>

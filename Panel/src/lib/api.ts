@@ -2656,6 +2656,34 @@ export interface TiktokOrderItem {
   currency?: string;
 }
 
+export interface TiktokRecoveryItem {
+  sku: string;
+  product_name: string;
+  qty: number;
+  uom: string;
+  deduct_stock?: boolean;
+}
+
+export interface TiktokRecoveryJob {
+  id: string;
+  order_id: string;
+  status: "Pending" | "Completed" | string;
+  recipient_name: string;
+  recipient_phone?: string;
+  delivery_address: string;
+  postal_code?: string;
+  client_availability?: string;
+  remark?: string;
+  deliver_items: TiktokRecoveryItem[];
+  collect_items: TiktokRecoveryItem[];
+  created_by?: string;
+  created_at?: number;
+  updated_at?: number;
+  completed_by?: string;
+  completed_at?: number;
+  proof_photo?: string;
+}
+
 export interface TiktokOrderRecord {
   id: string;
   shop_id: string;
@@ -2675,7 +2703,16 @@ export interface TiktokOrderRecord {
   proof_photo: string;
   before_pack_photo: string;
   is_printed: boolean;
-  issues: Array<{ id?: string; title?: string; note?: string; done?: boolean }>;
+  issues: Array<{
+    id?: string;
+    title?: string;
+    note?: string;
+    done?: boolean;
+    reported_by?: string;
+    reported_at?: number;
+    updated_by?: string;
+    updated_at?: number;
+  }>;
   logs?: Array<{ action?: string; actionBy?: string; remark?: string; timestamp?: number; photoUrl?: string }>;
   problem_report: {
     reason?: string;
@@ -2684,6 +2721,7 @@ export interface TiktokOrderRecord {
     reported_at?: number;
     reported_by?: string;
   } | null;
+  recovery_jobs?: TiktokRecoveryJob[];
 }
 
 export interface TiktokOrdersResponse {
@@ -2730,7 +2768,14 @@ export function fetchTiktokShops() {
 }
 
 export function fetchTiktokOrders(params: {
-  tab: "pending" | "awaiting_collection" | "in_transit" | "complete" | "cancel" | "all";
+  tab:
+    | "pending"
+    | "awaiting_collection"
+    | "in_transit"
+    | "complete"
+    | "complete_with_issue"
+    | "cancel"
+    | "all";
   shop_id: string;
   search?: string;
   page?: number;
@@ -2753,8 +2798,10 @@ export function fetchTiktokOrders(params: {
 export function reportTiktokOrderProblem(
   orderId: string,
   payload: {
-    reason: string;
-    remark: string;
+    mode?: "add" | "edit" | "delete";
+    issue_id?: string;
+    reason?: string;
+    remark?: string;
     reported_by: string;
   }
 ) {
@@ -2767,20 +2814,51 @@ export function reportTiktokOrderProblem(
   );
 }
 
-export function generateTiktokDeliveryOrder(
-  orderId: string,
-  payload: {
-    remark: string;
+export function ocrTiktokAwbImage(imageBase64: string, mimeType = "image/png") {
+  return apiFetch<{
     recipient_name: string;
-    recipient_phone: string;
     delivery_address: string;
     postal_code: string;
-    created_by: string;
-    items: Array<{ sku: string; product_name: string; qty: number; uom: string }>;
+  }>("/api/orders/retail-tiktok/awb-ocr", {
+    method: "POST",
+    body: JSON.stringify({ image_base64: imageBase64, mime_type: mimeType }),
+  });
+}
+
+export function sendTiktokRecoveryJobToPrinter(
+  orderId: string,
+  jobId: string,
+  pdfBase64: string,
+  actor?: string
+) {
+  return apiFetch<{ ok: boolean; key: string }>(
+    `/api/orders/retail-tiktok/orders/${encodeURIComponent(orderId)}/recovery-jobs/${encodeURIComponent(jobId)}/send-to-printer`,
+    {
+      method: "POST",
+      body: JSON.stringify({ pdf_base64: pdfBase64, actor: actor || "Admin" }),
+    }
+  );
+}
+
+export function manageTiktokRecoveryJob(
+  orderId: string,
+  payload: {
+    mode: "add" | "edit" | "delete" | "complete";
+    job_id?: string;
+    recipient_name?: string;
+    recipient_phone?: string;
+    delivery_address?: string;
+    postal_code?: string;
+    client_availability?: string;
+    remark?: string;
+    deliver_items?: TiktokRecoveryItem[];
+    collect_items?: TiktokRecoveryItem[];
+    actor?: string;
+    created_by?: string;
   }
 ) {
-  return apiFetch<{ ok: boolean; do_number: string; order: TiktokOrderRecord | null }>(
-    `/api/orders/retail-tiktok/orders/${encodeURIComponent(orderId)}/generate-do`,
+  return apiFetch<{ ok: boolean; job: TiktokRecoveryJob | null; order: TiktokOrderRecord | null }>(
+    `/api/orders/retail-tiktok/orders/${encodeURIComponent(orderId)}/recovery-jobs`,
     {
       method: "POST",
       body: JSON.stringify(payload),

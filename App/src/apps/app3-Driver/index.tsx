@@ -56,6 +56,7 @@ import {
   fetchDriverOrders,
   fetchDriverReturns,
   fetchDriverRoadRoutes,
+  fetchPendingTiktokRecoveryJobs,
   releaseDriverReturn,
   setDriverJobActive,
   setDriverOrderPhase,
@@ -67,6 +68,7 @@ import {
   type DriverReturnOrder,
   type DriverReturnsResponse,
   type DriverRouteLeg,
+  type DriverTiktokRecoveryJob,
 } from './api';
 import { CollectReturnView } from './CollectReturnView';
 import { ConfirmItemsSlidePage } from './ConfirmItemsSlidePage';
@@ -79,6 +81,7 @@ type DriverRoute =
   | { view: 'collect-detail'; docNumber: string }
   | { view: 'complete' }
   | { view: 'plan-route' }
+  | { view: 'tiktok-recovery' }
   | { view: 'deliver'; docNumber: string };
 
 const DELIVER_FILTERS = ['My Jobs', 'Pending', 'All'] as const;
@@ -102,6 +105,7 @@ function parseDriverPath(): DriverRoute {
   if (path === '/driver/deliver-order') return { view: 'deliver-order' };
   if (path === '/driver/complete') return { view: 'complete' };
   if (path === '/driver/plan-route') return { view: 'plan-route' };
+  if (path === '/driver/tiktok-recovery') return { view: 'tiktok-recovery' };
   return { view: 'map' };
 }
 
@@ -202,6 +206,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [pendingTiktokRecovery, setPendingTiktokRecovery] = useState<DriverTiktokRecoveryJob[]>([]);
 
   const [data, setData] = useState<DriverOrdersResponse>({
     pending: [],
@@ -291,7 +296,9 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 ? '/driver/complete'
                 : next.view === 'plan-route'
                   ? '/driver/plan-route'
-                  : '/driver/map';
+                  : next.view === 'tiktok-recovery'
+                    ? '/driver/tiktok-recovery'
+                    : '/driver/map';
     if (window.location.pathname !== targetPath || window.location.hash) {
       window.history.pushState(null, '', targetPath);
     }
@@ -307,7 +314,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const loadOrders = useCallback(async () => {
     setLoading(true);
     try {
-      const [ordersRes, returnsRes, jobRes] = await Promise.all([
+      const [ordersRes, returnsRes, jobRes, recoveryRes] = await Promise.all([
         fetchDriverOrders(),
         fetchDriverReturns().catch(() => ({
           pending: [],
@@ -316,10 +323,12 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           catalog: [],
         })),
         fetchDriverJob(actorName).catch(() => ({ active: false })),
+        fetchPendingTiktokRecoveryJobs().catch(() => []),
       ]);
       setData(ordersRes);
       setReturnsData(returnsRes);
       setJobOn(Boolean(jobRes?.active));
+      setPendingTiktokRecovery(recoveryRes);
     } catch (err) {
       notifications.show({
         color: 'red',
@@ -977,12 +986,12 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
     if (files.length === 0) return;
-    const remaining = Math.max(0, 2 - supportUrls.length);
+    const remaining = Math.max(0, 3 - supportUrls.length);
     if (remaining === 0) {
       notifications.show({
         color: 'orange',
-        title: 'Maximum 2 Photos',
-        message: 'You can upload up to 2 delivery supporting photos.',
+        title: 'Maximum 3 Photos',
+        message: 'You can upload up to 3 delivery supporting photos.',
       });
       return;
     }
@@ -1003,7 +1012,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       }
     }
     if (compressed.length > 0) {
-      setSupportUrls((prev) => [...prev, ...compressed].slice(0, 2));
+      setSupportUrls((prev) => [...prev, ...compressed].slice(0, 3));
     }
   };
 
@@ -1592,13 +1601,13 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   <Group justify="space-between" align="center">
                     <Stack gap={2}>
                       <Text size="xs" fw={700} c="dark">
-                        Delivery Supporting Photos ({supportUrls.length}/2)
+                        Delivery Supporting Photos ({supportUrls.length}/3)
                       </Text>
                       <Text size="11px" c="dimmed">
-                        Minimum 1 photo, maximum 2 supporting photos.
+                        Minimum 1 photo, maximum 3 supporting photos.
                       </Text>
                     </Stack>
-                    {supportUrls.length < 2 && (
+                    {supportUrls.length < 3 && (
                       <Button
                         size="xs"
                         variant="light"
@@ -2682,9 +2691,77 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           <Center h="100%">
             <Loader size="sm" color="hsgGreen" />
           </Center>
+        ) : route.view === 'tiktok-recovery' ? (
+          pendingTiktokRecovery.length === 0 ? (
+            <Center h="100%" p="xl">
+              <Text size="xs" c="dimmed">
+                No pending TikTok recovery jobs.
+              </Text>
+            </Center>
+          ) : (
+            <Stack gap={0}>
+              {pendingTiktokRecovery.map((job) => (
+                <Box
+                  key={`${job.order_id}-${job.id}`}
+                  px="md"
+                  py="sm"
+                  style={{ borderBottom: '1px solid #E2E8F0' }}
+                >
+                  <Group justify="space-between" wrap="nowrap" mb={2}>
+                    <Text size="xs" fw={800} c="dark">
+                      {job.id}
+                    </Text>
+                    <Text size="xs" c="dimmed">
+                      {job.shop_name || 'TikTok'}
+                    </Text>
+                  </Group>
+                  <Text size="xs" c="dimmed">
+                    Order: {job.order_id}
+                  </Text>
+                  <Text size="xs" fw={700} mt={4}>
+                    {job.recipient_name}
+                  </Text>
+                  <Text size="xs" c="dark">
+                    {job.delivery_address}
+                    {job.postal_code ? ` Singapore ${job.postal_code}` : ''}
+                  </Text>
+                  {job.client_availability && (
+                    <Text size="xs" fw={600} c="#1D4ED8" mt={4}>
+                      Time / Instruction: {job.client_availability}
+                    </Text>
+                  )}
+                  {Array.isArray(job.deliver_items) && job.deliver_items.length > 0 && (
+                    <Text size="xs" mt={4}>
+                      <Text span fw={700}>
+                        Deliver:
+                      </Text>{' '}
+                      {job.deliver_items
+                        .map((it) => `${it.product_name || it.sku} × ${it.qty} ${it.uom}`)
+                        .join(', ')}
+                    </Text>
+                  )}
+                  {Array.isArray(job.collect_items) && job.collect_items.length > 0 && (
+                    <Text size="xs" mt={2}>
+                      <Text span fw={700}>
+                        Collect:
+                      </Text>{' '}
+                      {job.collect_items
+                        .map((it) => `${it.product_name || it.sku} × ${it.qty} ${it.uom}`)
+                        .join(', ')}
+                    </Text>
+                  )}
+                  {job.remark && (
+                    <Text size="xs" c="dimmed" mt={4}>
+                      Remark: {job.remark}
+                    </Text>
+                  )}
+                </Box>
+              ))}
+            </Stack>
+          )
         ) : route.view === 'plan-route' ? (
           <PlanRouteView
-            allOrders={[...data.in_progress, ...data.pending, ...(data.not_ready || [])]}
+            allOrders={[...myLoadedOrders, ...data.pending, ...(data.not_ready || [])]}
             postalCoords={postalCoords}
             userCoords={driverCoords}
           />
@@ -2935,6 +3012,22 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             ),
             onClick: () => navigate({ view: 'plan-route' }),
           },
+          ...(pendingTiktokRecovery.length > 0
+            ? [
+                {
+                  id: 'tiktok-recovery',
+                  label: 'TikTok Recovery',
+                  active: route.view === 'tiktok-recovery',
+                  icon: (
+                    <IconTruck
+                      size={20}
+                      color={route.view === 'tiktok-recovery' ? '#166534' : '#475569'}
+                    />
+                  ),
+                  onClick: () => navigate({ view: 'tiktok-recovery' }),
+                },
+              ]
+            : []),
         ]}
       />
 

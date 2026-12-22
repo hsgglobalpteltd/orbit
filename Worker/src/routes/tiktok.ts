@@ -201,6 +201,7 @@ function normalizeOrder(row: TiktokOrderRow) {
     is_printed: Boolean(row.is_printed ?? raw.is_printed),
     issues: Array.isArray(raw.issues) ? raw.issues : [],
     problem_report: (raw.problem_report as Record<string, unknown> | undefined) || null,
+    recovery_jobs: Array.isArray(raw.recovery_jobs) ? raw.recovery_jobs : [],
     logs,
   };
 }
@@ -255,7 +256,8 @@ tiktokRoutes.get("/orders", async (c) => {
     rangeStart = rangeEnd - THREE_MONTHS_MS;
   }
 
-  const isDateRangeTab = tab === "complete" || tab === "cancel" || tab === "all";
+  const isDateRangeTab =
+    tab === "complete" || tab === "complete_with_issue" || tab === "cancel" || tab === "all";
 
   // For Complete, Cancel, and All tabs, strictly enforce max 3-month range per load
   const rows = isDateRangeTab
@@ -290,7 +292,13 @@ tiktokRoutes.get("/orders", async (c) => {
     normalized = normalized.filter((o) => o.shop_id === shopId);
   }
 
-  if (tab !== "all") {
+  if (tab === "complete_with_issue") {
+    normalized = normalized.filter(
+      (o) =>
+        o.tab === "complete" &&
+        (Boolean(o.problem_report) || (Array.isArray(o.issues) && o.issues.length > 0))
+    );
+  } else if (tab !== "all") {
     normalized = normalized.filter((o) => o.tab === tab);
   }
 
@@ -323,17 +331,22 @@ tiktokRoutes.get("/orders", async (c) => {
 });
 
 // POST /api/tiktok/orders/:id/report-problem
-// Logs problem reason & remark(s) on the TikTok order
+// Add, edit, or delete problem remarks on the TikTok order
 tiktokRoutes.post("/orders/:id/report-problem", async (c) => {
   const orderId = c.req.param("id");
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
 
+  const mode = String(body.mode || "add").trim().toLowerCase() as "add" | "edit" | "delete";
+  const issueId = String(body.issue_id || "").trim();
   const reason = String(body.reason || "Missing Item").trim() || "Missing Item";
   const remark = String(body.remark || "").trim();
   const reportedBy = String(body.reported_by || "Admin").trim() || "Admin";
 
-  if (!remark) {
+  if ((mode === "add" || mode === "edit") && !remark) {
     return c.json({ error: "Remark is required." }, 400);
+  }
+  if ((mode === "edit" || mode === "delete") && !issueId) {
+    return c.json({ error: "issue_id is required." }, 400);
   }
 
   const existing = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
@@ -346,38 +359,88 @@ tiktokRoutes.post("/orders/:id/report-problem", async (c) => {
 
   const now = Date.now();
   const raw = safeParseJson<Record<string, unknown>>(existing.raw_data, {});
-  const issues = Array.isArray(raw.issues) ? [...raw.issues] : [];
-  issues.push({
-    id: `iss-${now}`,
-    title: reason,
-    note: remark,
-    done: false,
-    reported_by: reportedBy,
-    reported_at: now,
-  });
-
+  let issues = Array.isArray(raw.issues) ? [...(raw.issues as Array<Record<string, unknown>>)] : [];
   const existingReport = (raw.problem_report as Record<string, unknown> | undefined) || {};
-  const problemReport = {
-    ...existingReport,
-    reason,
-    remark,
-    reported_at: now,
-    reported_by: reportedBy,
-  };
-
   const logs = safeParseJson<Array<Record<string, unknown>>>(existing.logs, []);
-  logs.push({
-    action: "Problem Reported",
-    actionBy: reportedBy,
-    remark: `${reason} — ${remark}`,
-    timestamp: now,
-  });
 
-  const nextRaw = {
+  if (mode === "delete") {
+    const target = issues.find((iss) => String(iss.id || "") === issueId);
+    if (!target) {
+      return c.json({ error: "Problem remark not found." }, 404);
+    }
+    issues = issues.filter((iss) => String(iss.id || "") !== issueId);
+    logs.push({
+      action: "Problem Removed",
+      actionBy: reportedBy,
+      remark: `${String(target.title || "Issue")} — ${String(target.note || "")}`,
+      timestamp: now,
+    });
+  } else if (mode === "edit") {
+    const idx = issues.findIndex((iss) => String(iss.id || "") === issueId);
+    if (idx < 0) {
+      return c.json({ error: "Problem remark not found." }, 404);
+    }
+    issues[idx] = {
+      ...issues[idx],
+      title: reason,
+      note: remark,
+      updated_by: reportedBy,
+      updated_at: now,
+    };
+    logs.push({
+      action: "Problem Updated",
+      actionBy: reportedBy,
+      remark: `${reason} — ${remark}`,
+      timestamp: now,
+    });
+  } else {
+    issues.push({
+      id: `iss-${now}`,
+      title: reason,
+      note: remark,
+      done: false,
+      reported_by: reportedBy,
+      reported_at: now,
+    });
+    logs.push({
+      action: "Problem Reported",
+      actionBy: reportedBy,
+      remark: `${reason} — ${remark}`,
+      timestamp: now,
+    });
+  }
+
+  let nextProblemReport: Record<string, unknown> | undefined;
+  if (issues.length > 0) {
+    const latest = issues[issues.length - 1];
+    nextProblemReport = {
+      ...existingReport,
+      reason: String(latest.title || reason),
+      remark: String(latest.note || remark),
+      reported_at: existingReport.reported_at || latest.reported_at || now,
+      reported_by: existingReport.reported_by || latest.reported_by || reportedBy,
+      updated_at: now,
+      updated_by: reportedBy,
+    };
+  } else if (existingReport.do_number) {
+    nextProblemReport = {
+      do_number: existingReport.do_number,
+      do_generated_at: existingReport.do_generated_at,
+      do_generated_by: existingReport.do_generated_by,
+    };
+  } else {
+    nextProblemReport = undefined;
+  }
+
+  const nextRaw: Record<string, unknown> = {
     ...raw,
     issues,
-    problem_report: problemReport,
   };
+  if (nextProblemReport) {
+    nextRaw.problem_report = nextProblemReport;
+  } else {
+    delete nextRaw.problem_report;
+  }
 
   const updatedOrder = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
     method: "PATCH",
@@ -395,6 +458,341 @@ tiktokRoutes.post("/orders/:id/report-problem", async (c) => {
     ok: true,
     order: updatedOrder ? normalizeOrder(updatedOrder) : null,
   });
+});
+
+// GET /api/orders/retail-tiktok/recovery-jobs
+// Lists all TikTok recovery jobs across orders (for OA TikTok App Recovery menu)
+tiktokRoutes.get("/recovery-jobs", async (c) => {
+  const rows =
+    (await supabaseQuery<TiktokOrderRow[]>(c.env, "tiktok_orders", {
+      select: "id,create_time,updated_at,is_printed,raw_data,pack_data,logs",
+      order: "updated_at.desc",
+      limit: 500,
+    })) || [];
+
+  const jobs: Array<Record<string, unknown>> = [];
+  for (const row of rows) {
+    const raw = safeParseJson<Record<string, unknown>>(row.raw_data, {});
+    const list = Array.isArray(raw.recovery_jobs) ? raw.recovery_jobs : [];
+    if (list.length === 0) continue;
+    const issues = Array.isArray(raw.issues) ? raw.issues : [];
+    const shopId = String(raw.shop_id || "");
+    const shopName = String(raw.shop_name || raw.shop_id || "");
+    for (const j of list) {
+      if (!j || typeof j !== "object") continue;
+      jobs.push({
+        ...(j as Record<string, unknown>),
+        order_id: row.id,
+        shop_id: shopId,
+        shop_name: shopName,
+        issues,
+      });
+    }
+  }
+
+  jobs.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+  return c.json({ jobs });
+});
+
+// POST /api/orders/retail-tiktok/awb-ocr
+// OCR fallback for image-based TikTok AWB PDFs using Gemini Vision
+tiktokRoutes.post("/awb-ocr", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    image_base64?: string;
+    mime_type?: string;
+  };
+  const imageBase64 = String(body.image_base64 || "").trim();
+  const mimeType = String(body.mime_type || "image/png").trim();
+  if (!imageBase64) {
+    return c.json({ error: "image_base64 is required." }, 400);
+  }
+
+  const keyRows = await supabaseQuery<Array<Record<string, unknown>>>(c.env, "setting_api", {
+    filters: { id: "Gemini_API" },
+    limit: 1,
+  });
+  const apiKey = String(
+    keyRows?.[0]?.api_key ?? keyRows?.[0]?.value ?? keyRows?.[0]?.key ?? ""
+  ).trim();
+  if (!apiKey) {
+    return c.json({ error: "Gemini_API key is not configured." }, 500);
+  }
+
+  const prompt = `Extract the recipient details from this Singapore TikTok Shop / J&T AWB shipping label.
+Return strict JSON with these exact keys:
+{
+  "recipient_name": "Full unmasked receiver name shown next to Reciver/Receiver (exclude phone number)",
+  "delivery_address": "Street address and unit number shown below Reciver (exclude sender address)",
+  "postal_code": "6-digit Singapore postal code"
+}`;
+
+  const models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"];
+  for (const model of models) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: prompt },
+                { inline_data: { mime_type: mimeType, data: imageBase64 } },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      if (!text) continue;
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      return c.json({
+        recipient_name: String(parsed.recipient_name || "").trim(),
+        delivery_address: String(parsed.delivery_address || "").trim(),
+        postal_code: String(parsed.postal_code || "").trim(),
+      });
+    } catch {
+      // Try next model
+    }
+  }
+
+  return c.json({ recipient_name: "", delivery_address: "", postal_code: "" });
+});
+
+// POST /api/orders/retail-tiktok/orders/:id/recovery-jobs
+// Add, edit, delete, or complete a Recovery Job inside tiktok_orders.raw_data.recovery_jobs
+tiktokRoutes.post("/orders/:id/recovery-jobs", async (c) => {
+  const orderId = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const mode = String(body.mode || "add").trim().toLowerCase() as
+    | "add"
+    | "edit"
+    | "delete"
+    | "complete";
+  const jobId = String(body.job_id || "").trim();
+  const actor = String(body.actor || body.created_by || "Admin").trim() || "Admin";
+
+  const existing = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+    filters: { id: orderId },
+    single: true,
+  });
+  if (!existing) {
+    return c.json({ error: "TikTok order not found." }, 404);
+  }
+
+  const now = Date.now();
+  const raw = safeParseJson<Record<string, unknown>>(existing.raw_data, {});
+  let recoveryJobs = Array.isArray(raw.recovery_jobs)
+    ? [...(raw.recovery_jobs as Array<Record<string, unknown>>)]
+    : [];
+  const logs = safeParseJson<Array<Record<string, unknown>>>(existing.logs, []);
+
+  const cleanItemList = (input: unknown, withDeductFlag: boolean) => {
+    const arr = Array.isArray(input) ? input : [];
+    return arr
+      .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+      .map((x) => ({
+        sku: String(x.sku || "").trim(),
+        product_name: String(x.product_name || "").trim(),
+        qty: Math.max(0, Number(x.qty || 0)),
+        uom: String(x.uom || "EA").trim() || "EA",
+        ...(withDeductFlag ? { deduct_stock: x.deduct_stock !== false } : {}),
+      }))
+      .filter((x) => (x.product_name || x.sku) && x.qty > 0);
+  };
+
+  let targetJob: Record<string, unknown> | null = null;
+
+  if (mode === "delete") {
+    if (!jobId) return c.json({ error: "job_id is required." }, 400);
+    const found = recoveryJobs.find((j) => String(j.id || "") === jobId);
+    if (!found) return c.json({ error: "Recovery job not found." }, 404);
+    recoveryJobs = recoveryJobs.filter((j) => String(j.id || "") !== jobId);
+    logs.push({
+      action: "Recovery Job Deleted",
+      actionBy: actor,
+      remark: `Deleted ${jobId}`,
+      timestamp: now,
+    });
+  } else if (mode === "complete") {
+    if (!jobId) return c.json({ error: "job_id is required." }, 400);
+    const idx = recoveryJobs.findIndex((j) => String(j.id || "") === jobId);
+    if (idx < 0) return c.json({ error: "Recovery job not found." }, 404);
+    targetJob = {
+      ...recoveryJobs[idx],
+      status: "Completed",
+      completed_by: actor,
+      completed_at: now,
+      completion_note: String(body.completion_note || "").trim(),
+      proof_photo: String(body.proof_photo || recoveryJobs[idx].proof_photo || "").trim(),
+      updated_at: now,
+    };
+    recoveryJobs[idx] = targetJob;
+    logs.push({
+      action: "Recovery Job Completed",
+      actionBy: actor,
+      remark: `Completed ${jobId}`,
+      timestamp: now,
+    });
+  } else {
+    const recipientName = String(body.recipient_name || "").trim();
+    const recipientPhone = String(body.recipient_phone || "").trim();
+    const deliveryAddress = String(body.delivery_address || "").trim();
+    const postalCode = String(body.postal_code || "").trim();
+    const clientAvailability = String(body.client_availability || "").trim();
+    const remark = String(body.remark || "").trim();
+    const deliverItems = cleanItemList(body.deliver_items, true);
+    const collectItems = cleanItemList(body.collect_items, false);
+
+    if (!recipientName || !deliveryAddress) {
+      return c.json({ error: "Recipient name and address are required." }, 400);
+    }
+    if (deliverItems.length === 0 && collectItems.length === 0) {
+      return c.json(
+        { error: "Add at least one item to Deliver or Collect." },
+        400
+      );
+    }
+
+    if (mode === "edit") {
+      if (!jobId) return c.json({ error: "job_id is required." }, 400);
+      const idx = recoveryJobs.findIndex((j) => String(j.id || "") === jobId);
+      if (idx < 0) return c.json({ error: "Recovery job not found." }, 404);
+      targetJob = {
+        ...recoveryJobs[idx],
+        recipient_name: recipientName,
+        recipient_phone: recipientPhone,
+        delivery_address: deliveryAddress,
+        postal_code: postalCode,
+        client_availability: clientAvailability,
+        remark,
+        deliver_items: deliverItems,
+        collect_items: collectItems,
+        updated_by: actor,
+        updated_at: now,
+      };
+      recoveryJobs[idx] = targetJob;
+      logs.push({
+        action: "Recovery Job Updated",
+        actionBy: actor,
+        remark: `Updated ${jobId}`,
+        timestamp: now,
+      });
+    } else {
+      const seq = recoveryJobs.length + 1;
+      const newId = `REC-${orderId.slice(-6)}-${String(seq).padStart(2, "0")}`;
+      targetJob = {
+        id: newId,
+        order_id: orderId,
+        status: "Pending",
+        recipient_name: recipientName,
+        recipient_phone: recipientPhone,
+        delivery_address: deliveryAddress,
+        postal_code: postalCode,
+        client_availability: clientAvailability,
+        remark,
+        deliver_items: deliverItems,
+        collect_items: collectItems,
+        created_by: actor,
+        created_at: now,
+        updated_at: now,
+      };
+      recoveryJobs.push(targetJob);
+      logs.push({
+        action: "Recovery Job Created",
+        actionBy: actor,
+        remark: `Created ${newId} (${deliverItems.length} deliver, ${collectItems.length} collect)`,
+        timestamp: now,
+      });
+    }
+  }
+
+  const updatedOrder = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+    method: "PATCH",
+    filters: { id: orderId },
+    body: {
+      raw_data: JSON.stringify({ ...raw, recovery_jobs: recoveryJobs }),
+      logs: JSON.stringify(logs),
+      updated_at: now,
+    },
+    single: true,
+  });
+  await invalidateTiktokOrdersCache(c.env);
+
+  return c.json({
+    ok: true,
+    job: targetJob,
+    order: updatedOrder ? normalizeOrder(updatedOrder) : null,
+  });
+});
+
+// POST /api/orders/retail-tiktok/orders/:id/recovery-jobs/:jobId/send-to-printer
+// Uploads thermal-scaled Recovery Paper PDF to ib-storage TiktokAWBPrintPending/AutoPrintAWB_*.pdf
+tiktokRoutes.post("/orders/:id/recovery-jobs/:jobId/send-to-printer", async (c) => {
+  const orderId = c.req.param("id");
+  const jobId = c.req.param("jobId");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    pdf_base64?: string;
+    actor?: string;
+  };
+  const pdfBase64 = String(body.pdf_base64 || "").trim();
+  const actor = String(body.actor || "Admin").trim() || "Admin";
+  if (!pdfBase64) {
+    return c.json({ error: "pdf_base64 is required." }, 400);
+  }
+  if (!c.env.IB_R2_BUCKET) {
+    return c.json({ error: "IB_R2_BUCKET is not bound on this worker." }, 500);
+  }
+
+  const existing = await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+    filters: { id: orderId },
+    single: true,
+  });
+  if (!existing) {
+    return c.json({ error: "TikTok order not found." }, 404);
+  }
+
+  const binaryStr = atob(pdfBase64);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+
+  const now = Date.now();
+  const r2Key = `TiktokAWBPrintPending/AutoPrintAWB_${jobId}_${now}.pdf`;
+  await c.env.IB_R2_BUCKET.put(r2Key, bytes.buffer, {
+    httpMetadata: { contentType: "application/pdf" },
+  });
+
+  const logs = safeParseJson<Array<Record<string, unknown>>>(existing.logs, []);
+  logs.push({
+    action: "Recovery Paper Sent to Printer",
+    actionBy: actor,
+    remark: `Queued ${r2Key}`,
+    timestamp: now,
+  });
+
+  await supabaseQuery<TiktokOrderRow>(c.env, "tiktok_orders", {
+    method: "PATCH",
+    filters: { id: orderId },
+    body: {
+      logs: JSON.stringify(logs),
+      updated_at: now,
+    },
+    single: true,
+  });
+  await invalidateTiktokOrdersCache(c.env);
+
+  return c.json({ ok: true, key: r2Key });
 });
 
 // POST /api/tiktok/orders/:id/generate-do

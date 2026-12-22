@@ -8,6 +8,30 @@ import { compressImageToDataUrl } from '../app2-Picker/api';
 
 export { compressImageToDataUrl };
 
+export interface DriverTiktokRecoveryJob {
+  id: string;
+  order_id: string;
+  shop_name?: string;
+  status: string;
+  recipient_name: string;
+  delivery_address: string;
+  postal_code?: string;
+  client_availability?: string;
+  remark?: string;
+  deliver_items?: Array<{ sku: string; product_name: string; qty: number; uom: string }>;
+  collect_items?: Array<{ sku: string; product_name: string; qty: number; uom: string }>;
+}
+
+export async function fetchPendingTiktokRecoveryJobs(): Promise<DriverTiktokRecoveryJob[]> {
+  const res = await fetch(
+    `${WORKER_URL}/api/orders/retail-tiktok/recovery-jobs?_t=${Date.now()}`,
+    { cache: 'no-store' }
+  );
+  if (!res.ok) return [];
+  const data = (await res.json()) as { jobs?: DriverTiktokRecoveryJob[] };
+  return (data.jobs || []).filter((j) => j.status !== 'Completed');
+}
+
 export interface DriverOrderItem {
   sku: string;
   product_name: string;

@@ -6,7 +6,6 @@ import {
   Button,
   Checkbox,
   Divider,
-  Drawer,
   Group,
   ScrollArea,
   SegmentedControl,
@@ -19,6 +18,7 @@ import {
   IconBrandWhatsapp,
   IconChevronDown,
   IconChevronUp,
+  IconEye,
   IconMaximize,
   IconMinimize,
   IconNavigation,
@@ -692,6 +692,242 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
 
   return (
     <Box h="100%" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      {inspectOrder && (
+        <Box
+          h="100%"
+          bg="#ffffff"
+          style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+        >
+          <Group
+            justify="space-between"
+            align="center"
+            wrap="nowrap"
+            px="md"
+            py="sm"
+            style={{ flexShrink: 0, borderBottom: '1px solid #e2e8f0' }}
+          >
+            <Group gap="xs" wrap="nowrap" miw={0} flex={1}>
+              <Box
+                w={26}
+                h={26}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  border: `1.5px solid ${getReadinessInfo(inspectOrder).color}`,
+                  borderRadius: 4,
+                  color: getReadinessInfo(inspectOrder).color,
+                  fontWeight: 800,
+                  fontSize: 13,
+                  flexShrink: 0,
+                }}
+              >
+                {inspectOrder.mark || '-'}
+              </Box>
+              <Text size="sm" fw={700} truncate>
+                {inspectOrder.do_number || inspectOrder.doc_number}
+              </Text>
+            </Group>
+            <Button
+              size="xs"
+              color="hsgGreen"
+              style={{ flexShrink: 0 }}
+              onClick={() => {
+                if (!plan.selectedDocs.includes(inspectOrder.doc_number)) {
+                  toggleSelect(inspectOrder.doc_number);
+                }
+                setInspectOrder(null);
+              }}
+            >
+              {plan.selectedDocs.includes(inspectOrder.doc_number)
+                ? 'Already in Plan'
+                : 'Add to Plan'}
+            </Button>
+          </Group>
+
+          <ScrollArea flex={1} mih={0} px="md" py="sm">
+            <Stack gap="xs">
+              <Text size="sm" fw={700} style={{ color: getReadinessInfo(inspectOrder).color }}>
+                {getReadinessInfo(inspectOrder).label}
+              </Text>
+              <Text size="xs" fw={600}>
+                {inspectOrder.chain_name || inspectOrder.buyer_name} — {inspectOrder.location_name}
+              </Text>
+              <Text size="xs" c="dimmed">
+                {inspectOrder.delivery_address} {inspectOrder.postal_code}
+              </Text>
+              <Divider />
+              <Text size="xs" fw={700}>
+                Items ({inspectOrder.items.length})
+              </Text>
+              <Stack gap={6}>
+                {inspectOrder.items.map((it, i) => (
+                  <Box
+                    key={`${it.sku}-${i}`}
+                    pb={6}
+                    style={{ borderBottom: '1px solid #f1f5f9' }}
+                  >
+                    <Group justify="space-between" align="center" wrap="nowrap" gap="xs">
+                      <Text size="xs" fw={600} truncate style={{ minWidth: 0, flex: 1 }}>
+                        {it.sku} — {String(it.product_name || '').toUpperCase()}
+                      </Text>
+                      <Text
+                        size="xs"
+                        fw={700}
+                        style={{ flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}
+                      >
+                        {it.qty}
+                      </Text>
+                    </Group>
+                    {it.remark && (
+                      <Text size="11px" c="dimmed" truncate>
+                        {it.remark}
+                      </Text>
+                    )}
+                  </Box>
+                ))}
+              </Stack>
+            </Stack>
+          </ScrollArea>
+
+          <Box p="sm" style={{ flexShrink: 0, borderTop: '1px solid #e2e8f0' }}>
+            <Button
+              size="md"
+              fullWidth
+              variant="default"
+              onClick={() => setInspectOrder(null)}
+            >
+              Close
+            </Button>
+          </Box>
+        </Box>
+      )}
+
+      {adjustOrder && (
+        <Box
+          h="100%"
+          bg="#ffffff"
+          style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+        >
+          <Group
+            justify="space-between"
+            align="center"
+            wrap="nowrap"
+            px="md"
+            py="sm"
+            style={{ flexShrink: 0, borderBottom: '1px solid #e2e8f0' }}
+          >
+            <Group gap="xs" wrap="nowrap" miw={0} flex={1}>
+              <Box
+                w={26}
+                h={26}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  border: `1.5px solid ${getReadinessInfo(adjustOrder).color}`,
+                  borderRadius: 4,
+                  color: getReadinessInfo(adjustOrder).color,
+                  fontWeight: 800,
+                  fontSize: 13,
+                  flexShrink: 0,
+                }}
+              >
+                {adjustOrder.mark || '-'}
+              </Box>
+              <Text size="sm" fw={700} truncate>
+                {adjustOrder.do_number || adjustOrder.doc_number}
+              </Text>
+            </Group>
+          </Group>
+
+          <ScrollArea flex={1} mih={0} px="md" py="md">
+            <Stack gap="lg">
+              <Box>
+                <Text size="sm" fw={700}>
+                  {adjustOrder.chain_name || adjustOrder.buyer_name} —{' '}
+                  {adjustOrder.location_name || '-'}
+                </Text>
+                <Text size="xs" c="dimmed" mt={2}>
+                  {adjustOrder.delivery_address} {adjustOrder.postal_code}
+                </Text>
+              </Box>
+
+              <Divider />
+
+              <Box>
+                <Text size="sm" fw={700} mb="xs">
+                  Stop Duration
+                </Text>
+                <Group gap="sm" wrap="nowrap">
+                  <Button
+                    size="md"
+                    flex={1}
+                    variant="default"
+                    onClick={() => adjustStopDuration(adjustOrder.doc_number, -15)}
+                  >
+                    -15m
+                  </Button>
+                  <Text
+                    size="xl"
+                    fw={800}
+                    w={84}
+                    ta="center"
+                    style={{ fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    {plan.stopDurations[adjustOrder.doc_number] ?? 30}m
+                  </Text>
+                  <Button
+                    size="md"
+                    flex={1}
+                    variant="default"
+                    onClick={() => adjustStopDuration(adjustOrder.doc_number, 15)}
+                  >
+                    +15m
+                  </Button>
+                </Group>
+              </Box>
+
+              <Select
+                label="Must reach before (Optional)"
+                placeholder="No deadline"
+                clearable
+                size="md"
+                data={TIME_OPTIONS}
+                value={plan.stopDeadlines[adjustOrder.doc_number] || null}
+                onChange={(val) => {
+                  setPlan((p) => {
+                    const nextDl = { ...p.stopDeadlines };
+                    if (val) nextDl[adjustOrder.doc_number] = val;
+                    else delete nextDl[adjustOrder.doc_number];
+                    return { ...p, stopDeadlines: nextDl };
+                  });
+                }}
+              />
+            </Stack>
+          </ScrollArea>
+
+          <Box p="sm" style={{ flexShrink: 0, borderTop: '1px solid #e2e8f0' }}>
+            <Button
+              size="md"
+              fullWidth
+              color="hsgGreen"
+              onClick={() => setAdjustOrder(null)}
+            >
+              Done
+            </Button>
+          </Box>
+        </Box>
+      )}
+
+      <Box
+        h="100%"
+        style={{
+          display: inspectOrder || adjustOrder ? 'none' : 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+        }}
+      >
       {/* Top Map (identical look to Route Maps, supports Fullscreen & Open/Close Map) */}
       <Box
         w="100%"
@@ -706,6 +942,25 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
         }}
       >
         <Box ref={mapContainerRef} w="100%" h="100%" />
+        {!isMapCollapsed && timeline.length > 0 && (
+          <Button
+            size="xs"
+            h={28}
+            radius="md"
+            variant="default"
+            onClick={handleRecalculateRoute}
+            style={{
+              position: 'absolute',
+              top: 10,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 20,
+              boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
+            }}
+          >
+            Auto Re-Route
+          </Button>
+        )}
         <ActionIcon
           variant="default"
           size="md"
@@ -850,19 +1105,12 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
                   <Group gap={6}>
                     <Button
                       size="compact-xs"
-                      variant="default"
-                      onClick={handleRecalculateRoute}
-                    >
-                      Recalculate
-                    </Button>
-                    <Button
-                      size="compact-xs"
                       variant="light"
                       color="teal"
                       leftSection={<IconBrandWhatsapp size={13} />}
                       onClick={handleShareWhatsApp}
                     >
-                      Share
+                      Save Trip List
                     </Button>
                   </Group>
                 </Group>
@@ -880,9 +1128,10 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
                           rowRefs.current[t.ord.doc_number] = el;
                         }}
                         px="sm"
-                        py="xs"
+                        py="sm"
                         style={{
                           position: 'relative',
+                          minHeight: 62,
                           zIndex: isDragging ? 20 : 1,
                           borderBottom: '1px solid #f1f5f9',
                           backgroundColor: isDragging
@@ -901,10 +1150,10 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
                       >
                         <Group justify="space-between" align="center" wrap="nowrap" gap={6}>
                           {/* Left: Drag Handle + Up/Down Sort Buttons */}
-                          <Group gap={2} wrap="nowrap" style={{ flexShrink: 0 }}>
+                          <Group gap={4} wrap="nowrap" style={{ flexShrink: 0 }}>
                             <Box
-                              px={4}
-                              py={6}
+                              px={10}
+                              py={12}
                               onPointerDown={(e) => {
                                 e.preventDefault();
                                 handleDragStart(t.ord.doc_number, e.clientY);
@@ -917,43 +1166,45 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
                               style={{
                                 cursor: 'grab',
                                 touchAction: 'none',
+                                minWidth: 36,
                                 display: 'flex',
                                 alignItems: 'center',
-                                color: '#94a3b8',
+                                justifyContent: 'center',
+                                color: '#64748b',
                               }}
                               aria-label="Drag to reorder"
                             >
-                              <svg width="12" height="16" viewBox="0 0 12 16" fill="currentColor">
-                                <circle cx="3" cy="3" r="1.3" />
-                                <circle cx="9" cy="3" r="1.3" />
-                                <circle cx="3" cy="8" r="1.3" />
-                                <circle cx="9" cy="8" r="1.3" />
-                                <circle cx="3" cy="13" r="1.3" />
-                                <circle cx="9" cy="13" r="1.3" />
+                              <svg width="16" height="20" viewBox="0 0 12 16" fill="currentColor">
+                                <circle cx="3" cy="3" r="1.4" />
+                                <circle cx="9" cy="3" r="1.4" />
+                                <circle cx="3" cy="8" r="1.4" />
+                                <circle cx="9" cy="8" r="1.4" />
+                                <circle cx="3" cy="13" r="1.4" />
+                                <circle cx="9" cy="13" r="1.4" />
                               </svg>
                             </Box>
-                            <Stack gap={0}>
+                            <Group gap={4} wrap="nowrap">
                               <ActionIcon
-                                size="xs"
+                                size="sm"
                                 variant="subtle"
                                 color="gray"
                                 disabled={idx === 0}
                                 onClick={() => moveStop(t.ord.doc_number, -1)}
                                 aria-label="Move up"
                               >
-                                <IconChevronUp size={13} />
+                                <IconChevronUp size={15} />
                               </ActionIcon>
                               <ActionIcon
-                                size="xs"
+                                size="sm"
                                 variant="subtle"
                                 color="gray"
                                 disabled={idx === timeline.length - 1}
                                 onClick={() => moveStop(t.ord.doc_number, 1)}
                                 aria-label="Move down"
                               >
-                                <IconChevronDown size={13} />
+                                <IconChevronDown size={15} />
                               </ActionIcon>
-                            </Stack>
+                            </Group>
                           </Group>
 
                           {/* Center: Mark + Name + Arrival/Departure */}
@@ -1081,13 +1332,15 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
                           </Box>
                         </Group>
                       </UnstyledButton>
-                      <Button
-                        size="compact-xs"
-                        variant="default"
+                      <ActionIcon
+                        size="md"
+                        variant="transparent"
+                        color="gray"
                         onClick={() => setInspectOrder(ord)}
+                        aria-label="Inspect order"
                       >
-                        Inspect
-                      </Button>
+                        <IconEye size={18} />
+                      </ActionIcon>
                     </Group>
                   );
                 })
@@ -1097,136 +1350,7 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
         </Box>
       )}
 
-      {/* Stop Time / Deadline Drawer */}
-      <Drawer
-        opened={Boolean(adjustOrder)}
-        onClose={() => setAdjustOrder(null)}
-        position="bottom"
-        size="auto"
-        title={
-          adjustOrder
-            ? `[${adjustOrder.mark || '-'}] ${adjustOrder.location_name || adjustOrder.buyer_name}`
-            : ''
-        }
-      >
-        {adjustOrder && (
-          <Stack gap="sm" pb="sm">
-            <Box>
-              <Text size="xs" fw={600} mb={6}>
-                Stop Duration
-              </Text>
-              <Group gap="xs">
-                <Button
-                  size="xs"
-                  variant="default"
-                  onClick={() => adjustStopDuration(adjustOrder.doc_number, -15)}
-                >
-                  -15m
-                </Button>
-                <Text size="sm" fw={700} w={56} ta="center">
-                  {plan.stopDurations[adjustOrder.doc_number] ?? 30}m
-                </Text>
-                <Button
-                  size="xs"
-                  variant="default"
-                  onClick={() => adjustStopDuration(adjustOrder.doc_number, 15)}
-                >
-                  +15m
-                </Button>
-              </Group>
-            </Box>
-
-            <Select
-              label="Must reach before (Optional)"
-              placeholder="No deadline"
-              clearable
-              size="xs"
-              data={TIME_OPTIONS}
-              value={plan.stopDeadlines[adjustOrder.doc_number] || null}
-              onChange={(val) => {
-                setPlan((p) => {
-                  const nextDl = { ...p.stopDeadlines };
-                  if (val) nextDl[adjustOrder.doc_number] = val;
-                  else delete nextDl[adjustOrder.doc_number];
-                  return { ...p, stopDeadlines: nextDl };
-                });
-              }}
-            />
-
-            <Group justify="flex-end">
-              <Button size="xs" color="hsgGreen" onClick={() => setAdjustOrder(null)}>
-                Done
-              </Button>
-            </Group>
-          </Stack>
-        )}
-      </Drawer>
-
-      {/* Inspect Order Drawer */}
-      <Drawer
-        opened={Boolean(inspectOrder)}
-        onClose={() => setInspectOrder(null)}
-        position="bottom"
-        size="70%"
-        title={
-          inspectOrder
-            ? `[${inspectOrder.mark || '-'}] ${inspectOrder.do_number || inspectOrder.doc_number}`
-            : ''
-        }
-      >
-        {inspectOrder && (
-          <Stack gap="xs">
-            <Text size="sm" fw={700} style={{ color: getReadinessInfo(inspectOrder).color }}>
-              {getReadinessInfo(inspectOrder).label}
-            </Text>
-            <Text size="xs" fw={600}>
-              {inspectOrder.chain_name || inspectOrder.buyer_name} — {inspectOrder.location_name}
-            </Text>
-            <Text size="xs" c="dimmed">
-              {inspectOrder.delivery_address} {inspectOrder.postal_code}
-            </Text>
-            <Divider />
-            <Text size="xs" fw={700}>
-              Items ({inspectOrder.items.length})
-            </Text>
-            <ScrollArea mah={260}>
-              <Stack gap={6}>
-                {inspectOrder.items.map((it, i) => (
-                  <Box
-                    key={`${it.sku}-${i}`}
-                    pb={6}
-                    style={{ borderBottom: '1px solid #f1f5f9' }}
-                  >
-                    <Text size="xs" fw={600}>
-                      {it.sku} — {it.product_name}
-                    </Text>
-                    <Text size="11px" c="dimmed">
-                      Qty: {it.qty} {it.uom || 'EA'}
-                      {it.remark ? ` · ${it.remark}` : ''}
-                    </Text>
-                  </Box>
-                ))}
-              </Stack>
-            </ScrollArea>
-            <Group justify="flex-end" mt="xs">
-              <Button
-                size="xs"
-                color="hsgGreen"
-                onClick={() => {
-                  if (!plan.selectedDocs.includes(inspectOrder.doc_number)) {
-                    toggleSelect(inspectOrder.doc_number);
-                  }
-                  setInspectOrder(null);
-                }}
-              >
-                {plan.selectedDocs.includes(inspectOrder.doc_number)
-                  ? 'Already in Plan'
-                  : 'Add to Plan'}
-              </Button>
-            </Group>
-          </Stack>
-        )}
-      </Drawer>
+      </Box>
     </Box>
   );
 };
