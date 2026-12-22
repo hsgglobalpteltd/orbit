@@ -1680,6 +1680,7 @@ export async function generateCustomPrintPackPdfBlobUrl(
         const poUrls = Array.isArray(order.ref_document?.po_snapshot_urls)
           ? order.ref_document.po_snapshot_urls
           : [];
+        let addedPoPage = false;
         for (let pIdx = 0; pIdx < poUrls.length; pIdx++) {
           const loaded = await fetchImageForPdf(poUrls[pIdx], `PO Page ${pIdx + 1}`);
           if (!loaded) continue;
@@ -1699,6 +1700,26 @@ export async function generateCustomPrintPackPdfBlobUrl(
           const drawX = (pageW - drawW) / 2;
           const drawY = (pageH - drawH) / 2;
           doc.addImage(loaded.dataUrl, loaded.format, drawX, drawY, drawW, drawH);
+          addedPoPage = true;
+        }
+        if (!addedPoPage) {
+          const poItems = getLineItemsForDoc(order, "PO");
+          const measure = await renderB2BDocumentToPdf(order, "PO", logoDataUrl, null, 0);
+          const split =
+            measure.totalPages > 1 &&
+            poItems.length >= 3 &&
+            (measure.lastTablePage < measure.totalPages || measure.lastPageRowCount < 2)
+              ? 2
+              : 0;
+          const rendered = await renderB2BDocumentToPdf(
+            order,
+            "PO",
+            logoDataUrl,
+            null,
+            split,
+            doc
+          );
+          doc = rendered.doc;
         }
       }
     }

@@ -186,58 +186,68 @@ export function PendingTaskPage() {
     );
   }, [tiktokOrders, tiktokSearch]);
 
+  const fulfillmentPriority = (t?: string): number =>
+    t === "Urgent" ? 0 : t === "Appointment" ? 1 : 2;
+
   const filteredDelivery = useMemo(() => {
     const raw = deliverySearch.trim();
-    if (!raw) return deliveryOrders.map((order, idx) => ({ order, mark: order.mark_group?.trim() || indexToAlphaMark(idx) }));
-    const isMarkOnly = raw.endsWith(".");
-    const q = (isMarkOnly ? raw.slice(0, -1) : raw).trim().toUpperCase();
-    return deliveryOrders
+    const mapped = deliveryOrders
       .map((order, idx) => ({
         order,
         mark: order.mark_group?.trim() || indexToAlphaMark(idx),
       }))
-      .filter(({ order, mark }) => {
-        if (isMarkOnly) return mark.toUpperCase() === q;
-        const ql = raw.toLowerCase();
-        return (
-          mark.toLowerCase().includes(ql) ||
-          String(order.po_number || "").toLowerCase().includes(ql) ||
-          String(order.ref_document?.do_number || "").toLowerCase().includes(ql) ||
-          String(order.buyer_details?.buyer_name || "").toLowerCase().includes(ql) ||
-          String(order.buyer_details?.chain_name || "").toLowerCase().includes(ql) ||
-          String(order.buyer_details?.location_name || "").toLowerCase().includes(ql)
-        );
-      });
+      .sort(
+        (a, b) =>
+          fulfillmentPriority(a.order.fulfillment_type) -
+          fulfillmentPriority(b.order.fulfillment_type)
+      );
+    if (!raw) return mapped;
+    const isMarkOnly = raw.endsWith(".");
+    const q = (isMarkOnly ? raw.slice(0, -1) : raw).trim().toUpperCase();
+    return mapped.filter(({ order, mark }) => {
+      if (isMarkOnly) return mark.toUpperCase() === q;
+      const ql = raw.toLowerCase();
+      return (
+        mark.toLowerCase().includes(ql) ||
+        String(order.po_number || "").toLowerCase().includes(ql) ||
+        String(order.ref_document?.do_number || "").toLowerCase().includes(ql) ||
+        String(order.buyer_details?.buyer_name || "").toLowerCase().includes(ql) ||
+        String(order.buyer_details?.chain_name || "").toLowerCase().includes(ql) ||
+        String(order.buyer_details?.location_name || "").toLowerCase().includes(ql)
+      );
+    });
   }, [deliveryOrders, deliverySearch]);
 
   const filteredCollect = useMemo(() => {
     const raw = collectSearch.trim();
-    if (!raw) {
-      return collectOrders.map((ro, idx) => ({
-        ro,
-        mark: (ro as ReturnOrderRecord & { mark_group?: string }).mark_group?.trim() || indexToReturnMark(idx),
-      }));
-    }
-    const isMarkOnly = raw.endsWith(".");
-    const q = (isMarkOnly ? raw.slice(0, -1) : raw).trim().toUpperCase();
-    return collectOrders
+    const mapped = collectOrders
       .map((ro, idx) => ({
         ro,
-        mark: (ro as ReturnOrderRecord & { mark_group?: string }).mark_group?.trim() || indexToReturnMark(idx),
+        mark:
+          (ro as ReturnOrderRecord & { mark_group?: string }).mark_group?.trim() ||
+          indexToReturnMark(idx),
       }))
-      .filter(({ ro, mark }) => {
-        if (isMarkOnly) return mark.toUpperCase() === q;
-        const ql = raw.toLowerCase();
-        return (
-          mark.toLowerCase().includes(ql) ||
-          String(ro.rtv_number || "").toLowerCase().includes(ql) ||
-          String(ro.doc_number || "").toLowerCase().includes(ql) ||
-          String(ro.ref_document?.grtn_number || "").toLowerCase().includes(ql) ||
-          String(ro.buyer_details?.buyer_name || "").toLowerCase().includes(ql) ||
-          String(ro.buyer_details?.chain_name || "").toLowerCase().includes(ql) ||
-          String(ro.buyer_details?.location_name || "").toLowerCase().includes(ql)
-        );
-      });
+      .sort(
+        (a, b) =>
+          fulfillmentPriority(a.ro.fulfillment_type) -
+          fulfillmentPriority(b.ro.fulfillment_type)
+      );
+    if (!raw) return mapped;
+    const isMarkOnly = raw.endsWith(".");
+    const q = (isMarkOnly ? raw.slice(0, -1) : raw).trim().toUpperCase();
+    return mapped.filter(({ ro, mark }) => {
+      if (isMarkOnly) return mark.toUpperCase() === q;
+      const ql = raw.toLowerCase();
+      return (
+        mark.toLowerCase().includes(ql) ||
+        String(ro.rtv_number || "").toLowerCase().includes(ql) ||
+        String(ro.doc_number || "").toLowerCase().includes(ql) ||
+        String(ro.ref_document?.grtn_number || "").toLowerCase().includes(ql) ||
+        String(ro.buyer_details?.buyer_name || "").toLowerCase().includes(ql) ||
+        String(ro.buyer_details?.chain_name || "").toLowerCase().includes(ql) ||
+        String(ro.buyer_details?.location_name || "").toLowerCase().includes(ql)
+      );
+    });
   }, [collectOrders, collectSearch]);
 
   const handleViewAwb = async (ord: TiktokOrderRecord) => {

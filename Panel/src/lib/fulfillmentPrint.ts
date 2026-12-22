@@ -1,6 +1,7 @@
 import {
   fetchConsignmentGoods,
   fetchNonSalesDos,
+  fetchOrdersSetting,
   type B2BPrintConfig,
   type OrderRecord,
 } from "@/lib/api";
@@ -100,8 +101,18 @@ export async function generateFulfillmentPrintDocument(
     };
   }
 
-  const blobUrl = printCfg?.enabled
-    ? await generateCustomPrintPackPdfBlobUrl([{ order, mark }], printCfg)
+  let effectivePrintCfg = printCfg;
+  if (effectivePrintCfg === undefined) {
+    try {
+      const settingsRes = await fetchOrdersSetting();
+      effectivePrintCfg = settingsRes?.setting?.b2b_print_config ?? null;
+    } catch {
+      effectivePrintCfg = null;
+    }
+  }
+
+  const blobUrl = effectivePrintCfg?.enabled
+    ? await generateCustomPrintPackPdfBlobUrl([{ order, mark }], effectivePrintCfg)
     : order.ref_document?.po_snapshot_urls?.length
       ? await generateCustomPrintPackPdfBlobUrl([{ order, mark }], null)
       : await generateMergedDoAndInvPdfBlobUrl(order);

@@ -269,6 +269,8 @@ export function TradeOrdersPage() {
   // Upload PO OCR & Multi-PO Draft state
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const attachPoInputRef = useRef<HTMLInputElement | null>(null);
+  const attachPoTargetDocRef = useRef<string | null>(null);
   const uploadPdfBlobUrl = useMemo(() => {
     if (!uploadFile) return null;
     return URL.createObjectURL(uploadFile);
@@ -2374,12 +2376,54 @@ export function TradeOrdersPage() {
         if (pages.length > 0) {
           await uploadOrderPoSnapshots(ord.doc_number, pages);
         }
-      } catch {
-        // Non-blocking snapshot upload
+      } catch (err) {
+        console.error("PO snapshot upload failed for", ord.doc_number, err);
+        notifications.show({
+          color: "orange",
+          title: "PO Snapshot Upload Warning",
+          message: `PO ${ord.po_number || ord.doc_number} created, but PO page image upload failed.`,
+        });
       }
     }
     queryClient.invalidateQueries({ queryKey: ["orders", "B2B"] });
   };
+
+  const attachPoMutation = useMutation({
+    mutationFn: async ({ docNumber, file }: { docNumber: string; file: File }) => {
+      let pages: string[] = [];
+      if (file.type.includes("pdf") || file.name.toLowerCase().endsWith(".pdf")) {
+        pages = await renderPdfFilePagesToDataUrls(file);
+      } else if (file.type.startsWith("image/")) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(String(reader.result || ""));
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+        if (dataUrl.startsWith("data:image/")) pages = [dataUrl];
+      }
+      if (pages.length === 0) {
+        throw new Error("Could not read PDF or image pages.");
+      }
+      return uploadOrderPoSnapshots(docNumber, pages);
+    },
+    onSuccess: (res, vars) => {
+      queryClient.invalidateQueries({ queryKey: ["orders", "B2B"] });
+      queryClient.invalidateQueries({ queryKey: ["orders", "fulfillment"] });
+      notifications.show({
+        color: "green",
+        title: "PO Attached",
+        message: `Attached ${res.po_snapshot_urls.length} PO page(s) to ${vars.docNumber}.`,
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({
+        color: "red",
+        title: "Attach PO Failed",
+        message: err.message || "Could not attach PO.",
+      });
+    },
+  });
 
   const registerSinglePoMutation = useMutation({
     mutationFn: (po: DraftPoState) =>
@@ -3449,6 +3493,21 @@ export function TradeOrdersPage() {
                             </ActionIcon>
                           </Menu.Target>
                           <Menu.Dropdown>
+                            {!order.ref_document?.po_file_url &&
+                              !(
+                                order.ref_document?.po_snapshot_urls &&
+                                order.ref_document.po_snapshot_urls.length > 0
+                              ) && (
+                                <Menu.Item
+                                  disabled={attachPoMutation.isPending}
+                                  onClick={() => {
+                                    attachPoTargetDocRef.current = order.doc_number;
+                                    attachPoInputRef.current?.click();
+                                  }}
+                                >
+                                  Attach PO
+                                </Menu.Item>
+                              )}
                             {!hasDo ? (
                               <>
                                 {!order.ref_document?.po_file_url &&
@@ -5018,7 +5077,22 @@ export function TradeOrdersPage() {
                 onChange={(e) => toggleAutoSyncMutation.mutate(e.currentTarget.checked)}
               />
             </Group>
-          </Paper>
+            <input
+        ref={attachPoInputRef}
+        type="file"
+        accept="application/pdf,image/*"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const file = e.currentTarget.files?.[0] || null;
+          e.currentTarget.value = "";
+          const docNumber = attachPoTargetDocRef.current;
+          attachPoTargetDocRef.current = null;
+          if (file && docNumber) {
+            attachPoMutation.mutate({ docNumber, file });
+          }
+        }}
+      />
+    </Paper>
 
           <Group justify="space-between" align="center">
             <Text size="xs" c="dimmed">
@@ -5334,6 +5408,21 @@ export function TradeOrdersPage() {
       />
     </Stack>
       )}
+      <input
+        ref={attachPoInputRef}
+        type="file"
+        accept="application/pdf,image/*"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const file = e.currentTarget.files?.[0] || null;
+          e.currentTarget.value = "";
+          const docNumber = attachPoTargetDocRef.current;
+          attachPoTargetDocRef.current = null;
+          if (file && docNumber) {
+            attachPoMutation.mutate({ docNumber, file });
+          }
+        }}
+      />
     </Paper>
   );
 }

@@ -208,26 +208,31 @@ export const App2Picker: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           ? data.complete
           : data.pending;
 
-    return source.filter((ord) => {
-      if (route.view === 'pending' && subTab !== 'All' && ord.zone !== subTab) {
-        return false;
-      }
-      if (
-        route.view === 'goods-ready' &&
-        subTab !== 'All' &&
-        ord.fulfillment_status !== subTab
-      ) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        ord.po_number.toLowerCase().includes(q) ||
-        ord.do_number.toLowerCase().includes(q) ||
-        ord.chain_name.toLowerCase().includes(q) ||
-        ord.location_name.toLowerCase().includes(q) ||
-        ord.mark.toLowerCase().includes(q)
-      );
-    });
+    const priority = (t?: string) =>
+      t === 'Urgent' ? 0 : t === 'Appointment' ? 1 : 2;
+
+    return source
+      .filter((ord) => {
+        if (route.view === 'pending' && subTab !== 'All' && ord.zone !== subTab) {
+          return false;
+        }
+        if (
+          route.view === 'goods-ready' &&
+          subTab !== 'All' &&
+          ord.fulfillment_status !== subTab
+        ) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          ord.po_number.toLowerCase().includes(q) ||
+          ord.do_number.toLowerCase().includes(q) ||
+          ord.chain_name.toLowerCase().includes(q) ||
+          ord.location_name.toLowerCase().includes(q) ||
+          ord.mark.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => priority(a.fulfillment_type) - priority(b.fulfillment_type));
   }, [route.view, data, subTab, searchQuery]);
 
   const completeGroups = useMemo(() => {
