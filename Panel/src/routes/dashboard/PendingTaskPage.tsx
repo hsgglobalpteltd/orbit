@@ -189,18 +189,44 @@ export function PendingTaskPage() {
   const fulfillmentPriority = (t?: string): number =>
     t === "Urgent" ? 0 : t === "Appointment" ? 1 : 2;
 
+  const groupSameLocation = <T,>(
+    items: T[],
+    getPriority: (item: T) => number,
+    getLocKey: (item: T) => string
+  ): T[] => {
+    const sorted = [...items].sort((a, b) => getPriority(a) - getPriority(b));
+    const buckets = new Map<string, T[]>();
+    for (const item of sorted) {
+      const key = `${getPriority(item)}::${getLocKey(item)}`;
+      const list = buckets.get(key);
+      if (list) list.push(item);
+      else buckets.set(key, [item]);
+    }
+    return Array.from(buckets.values()).flat();
+  };
+
   const filteredDelivery = useMemo(() => {
     const raw = deliverySearch.trim();
-    const mapped = deliveryOrders
-      .map((order, idx) => ({
-        order,
-        mark: order.mark_group?.trim() || indexToAlphaMark(idx),
-      }))
-      .sort(
-        (a, b) =>
-          fulfillmentPriority(a.order.fulfillment_type) -
-          fulfillmentPriority(b.order.fulfillment_type)
-      );
+    const base = deliveryOrders.map((order, idx) => ({
+      order,
+      mark: order.mark_group?.trim() || indexToAlphaMark(idx),
+    }));
+    const mapped = groupSameLocation(
+      base,
+      (x) => fulfillmentPriority(x.order.fulfillment_type),
+      ({ order }) => {
+        const buyer = String(order.buyer_details?.chain_name || order.buyer_details?.buyer_name || "")
+          .trim()
+          .toUpperCase();
+        const loc = String(
+          order.buyer_details?.location_name || order.buyer_details?.delivery_address || ""
+        )
+          .trim()
+          .toUpperCase();
+        const pc = String(order.buyer_details?.postal_code || "").trim().toUpperCase();
+        return loc || pc ? `${buyer}__${loc}__${pc}` : order.doc_number;
+      }
+    );
     if (!raw) return mapped;
     const isMarkOnly = raw.endsWith(".");
     const q = (isMarkOnly ? raw.slice(0, -1) : raw).trim().toUpperCase();

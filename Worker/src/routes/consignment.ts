@@ -912,7 +912,7 @@ consignmentRoutes.get("/orders", async (c) => {
   const orderType = c.req.query("order_type")?.trim();
   const status = c.req.query("status")?.trim();
 
-  const [all, chainRows, addrRows] = await Promise.all([
+  const [all, chainRows, addrRows, mfRows] = await Promise.all([
     cachedTableMirror<ConsignmentOrderRecord[]>(
       c.env,
       "orders_consignment",
@@ -942,6 +942,18 @@ consignmentRoutes.get("/orders", async (c) => {
           { select: "id,chain_id", limit: 5000 }
         )) || []
     ),
+    supabaseQuery<
+      Array<{
+        consignment_order_id?: string | null;
+        fulfillment_status?: string;
+        logs?: Array<Record<string, unknown>>;
+        pod_details?: Record<string, unknown>;
+      }>
+    >(c.env, "orders_fulfillment", {
+      select: "consignment_order_id,fulfillment_status,logs,pod_details",
+      rawParams: ["consignment_order_id=not.is.null"],
+      limit: 2000,
+    }).catch(() => []),
   ]);
 
   const chainById = new Map<string, string>();
@@ -959,6 +971,18 @@ consignmentRoutes.get("/orders", async (c) => {
     }
   }
 
+  const mfByConsId = new Map<
+    string,
+    {
+      fulfillment_status?: string;
+      logs?: Array<Record<string, unknown>>;
+      pod_details?: Record<string, unknown>;
+    }
+  >();
+  for (const mf of mfRows || []) {
+    if (mf.consignment_order_id) mfByConsId.set(mf.consignment_order_id, mf);
+  }
+
   const filtered = all
     .filter((o) => {
       if (supplierId && o.supplier_id !== supplierId) return false;
@@ -967,13 +991,54 @@ consignmentRoutes.get("/orders", async (c) => {
       if (status && status !== "ALL" && o.status !== status) return false;
       return true;
     })
-    .map((o) => ({
-      ...o,
-      chain_name:
-        (o.outlet_id ? addrChainMap.get(o.outlet_id) : undefined) ||
-        chainByBuyerId.get(o.buyer_id) ||
-        o.buyer_name,
-    }));
+    .map((o) => {
+      const mf = mfByConsId.get(o.doc_number);
+      const mfPod = (mf?.pod_details || {}) as Record<string, unknown>;
+      const existingRef = (o.ref_document || {}) as Record<string, unknown>;
+      const isDone =
+        o.status === "Delivered" ||
+        o.status === "Collected" ||
+        mf?.fulfillment_status === "Delivered" ||
+        mf?.fulfillment_status === "Collected";
+      const isReturn = o.order_type === "COR";
+      const doRef = String(existingRef.do_number || `DO-${o.doc_number}`);
+      const gdnNum = String(
+        existingRef.gdn_number || (isDone && !isReturn ? `GDN-${doRef}` : "")
+      );
+      const grtnNum = String(
+        existingRef.grtn_number || (isDone && isReturn ? `GRTN-${o.doc_number}` : "")
+      );
+      const mfProofs = [
+        ...(typeof mfPod.signed_paper_img === "string" && mfPod.signed_paper_img
+          ? [mfPod.signed_paper_img]
+          : []),
+        ...(Array.isArray(mfPod.supporting_images)
+          ? (mfPod.supporting_images as string[]).filter(Boolean)
+          : []),
+      ];
+      const existingProofs = Array.isArray(existingRef.proof_images)
+        ? (existingRef.proof_images as string[])
+        : [];
+      const mergedProofs = existingProofs.length > 0 ? existingProofs : mfProofs;
+      const combinedLogs = [
+        ...(Array.isArray(o.logs) ? o.logs : []),
+        ...(Array.isArray(mf?.logs) ? (mf.logs as ConsignmentOrderRecord["logs"]) : []),
+      ].sort((a, b) => Number(a?.timestamp || 0) - Number(b?.timestamp || 0));
+      return {
+        ...o,
+        ref_document: {
+          ...existingRef,
+          ...(gdnNum ? { gdn_number: gdnNum } : {}),
+          ...(grtnNum ? { grtn_number: grtnNum } : {}),
+          ...(mergedProofs.length > 0 ? { proof_images: mergedProofs } : {}),
+        },
+        logs: combinedLogs,
+        chain_name:
+          (o.outlet_id ? addrChainMap.get(o.outlet_id) : undefined) ||
+          chainByBuyerId.get(o.buyer_id) ||
+          o.buyer_name,
+      };
+    });
   return c.json({ orders: filtered });
 });
 

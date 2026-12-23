@@ -1,9 +1,22 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { IconSearch } from "@tabler/icons-react";
-import { Button, Group, Modal, Select, Stack, Table, Text, TextInput } from "@/ui";
+import {
+  Box,
+  Center,
+  Group,
+  Loader,
+  Modal,
+  Paper,
+  ScrollArea,
+  Select,
+  SimpleGrid,
+  Stack,
+  Table,
+  Text,
+  TextInput,
+} from "@/ui";
 import { PageContainer } from "../../../../shared/components/PageContainer";
-import { DataTable } from "../../../../shared/components/DataTable";
 import {
   fetchConsignmentInventory,
   fetchConsignmentLedger,
@@ -14,8 +27,6 @@ import {
 export function ConsignmentStockPanel() {
   const [search, setSearch] = useState("");
   const [filterSupplierId, setFilterSupplierId] = useState<string | null>(null);
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(15);
   const [ledgerTarget, setLedgerTarget] = useState<ConsignmentInventoryRecord | null>(null);
 
   const inventoryQuery = useQuery({
@@ -64,20 +75,39 @@ export function ConsignmentStockPanel() {
     });
   }, [inventoryQuery.data, filterSupplierId, search]);
 
-  const sorted = useMemo(
-    () =>
-      [...filtered].sort((a, b) =>
-        `${a.buyer_name}-${a.outlet_name}-${a.sku}`.localeCompare(
-          `${b.buyer_name}-${b.outlet_name}-${b.sku}`
-        )
-      ),
-    [filtered]
-  );
-
-  const paginated = useMemo(
-    () => sorted.slice((page - 1) * pageSize, page * pageSize),
-    [sorted, page, pageSize]
-  );
+  const storeGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        buyer_name: string;
+        outlet_name: string;
+        delivery_address: string;
+        items: ConsignmentInventoryRecord[];
+      }
+    >();
+    const sorted = [...filtered].sort((a, b) =>
+      `${a.buyer_name}-${a.outlet_name}-${a.sku}`.localeCompare(
+        `${b.buyer_name}-${b.outlet_name}-${b.sku}`
+      )
+    );
+    for (const r of sorted) {
+      const key = `${r.buyer_id}__${r.outlet_id || r.outlet_name || "DEFAULT"}`;
+      let group = map.get(key);
+      if (!group) {
+        group = {
+          key,
+          buyer_name: r.buyer_name || "",
+          outlet_name: r.outlet_name || "-",
+          delivery_address: r.delivery_address || "",
+          items: [],
+        };
+        map.set(key, group);
+      }
+      group.items.push(r);
+    }
+    return Array.from(map.values());
+  }, [filtered]);
 
   return (
     <>
@@ -87,10 +117,7 @@ export function ConsignmentStockPanel() {
           placeholder="Search outlet, address, buyer, supplier, SKU..."
           leftSection={<IconSearch size={15} />}
           value={search}
-          onChange={(e) => {
-            setSearch(e.currentTarget.value);
-            setPage(1);
-          }}
+          onChange={(e) => setSearch(e.currentTarget.value)}
         />
         <Select
           w={240}
@@ -98,110 +125,83 @@ export function ConsignmentStockPanel() {
           placeholder="Filter by Supplier"
           data={supplierOptions}
           value={filterSupplierId}
-          onChange={(v) => {
-            setFilterSupplierId(v);
-            setPage(1);
-          }}
+          onChange={(v) => setFilterSupplierId(v)}
         />
       </Group>
 
-      <DataTable
-        loading={inventoryQuery.isLoading}
-        empty={paginated.length === 0}
-        emptyText="No consignment stock in any outlet yet."
-        pagination={{
-          page,
-          totalPages: Math.max(1, Math.ceil(sorted.length / pageSize)),
-          pageSize: String(pageSize),
-          onPageChange: setPage,
-          onPageSizeChange: (v) => {
-            setPageSize(Number(v) || 15);
-            setPage(1);
-          },
-          totalCount: sorted.length,
-          countLabel: "items",
-        }}
-        header={
-          <Table.Tr>
-            <Table.Th w={180}>Outlet / Address</Table.Th>
-            <Table.Th w={160}>Buyer</Table.Th>
-            <Table.Th w={150}>Supplier</Table.Th>
-            <Table.Th w={105}>SKU</Table.Th>
-            <Table.Th>Product Name</Table.Th>
-            <Table.Th w={85} ta="right">
-              Delivered
-            </Table.Th>
-            <Table.Th w={85} ta="right">
-              Returned
-            </Table.Th>
-            <Table.Th w={85} ta="right">
-              Scan Sold
-            </Table.Th>
-            <Table.Th w={85} ta="right">
-              Balance
-            </Table.Th>
-            <Table.Th w={95}>Action</Table.Th>
-          </Table.Tr>
-        }
-      >
-        {paginated.map((r) => (
-          <Table.Tr key={r.id}>
-            <Table.Td>
-              <Text size="xs" fw={600} truncate>
-                {r.outlet_name || "-"}
-              </Text>
-              {r.delivery_address && (
-                <Text size="11px" c="dimmed" truncate>
-                  {r.delivery_address}
-                </Text>
-              )}
-            </Table.Td>
-            <Table.Td>
-              <Text size="xs" truncate>
-                {r.buyer_name}
-              </Text>
-            </Table.Td>
-            <Table.Td>
-              <Text size="xs" truncate>
-                {r.supplier_name || "HSG GLOBAL"}
-              </Text>
-            </Table.Td>
-            <Table.Td>
-              <Text size="xs" ff="monospace" fw={700}>
-                {r.sku}
-              </Text>
-            </Table.Td>
-            <Table.Td>
-              <Text size="xs">{r.product_name}</Text>
-            </Table.Td>
-            <Table.Td ta="right">
-              <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
-                {r.delivered_qty}
-              </Text>
-            </Table.Td>
-            <Table.Td ta="right">
-              <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
-                {r.returned_qty}
-              </Text>
-            </Table.Td>
-            <Table.Td ta="right">
-              <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
-                {r.sold_qty}
-              </Text>
-            </Table.Td>
-            <Table.Td ta="right">
-              <Text size="xs" fw={700} style={{ fontVariantNumeric: "tabular-nums" }}>
-                {r.balance_qty}
-              </Text>
-            </Table.Td>
-            <Table.Td>
-              <Button size="xs" variant="default" onClick={() => setLedgerTarget(r)}>
-                Ledger
-              </Button>
-            </Table.Td>
-          </Table.Tr>
-        ))}
-      </DataTable>
+      <Box flex={1} mih={0} style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}>
+        {inventoryQuery.isLoading ? (
+          <Center flex={1}>
+            <Loader size="sm" />
+          </Center>
+        ) : storeGroups.length === 0 ? (
+          <Center flex={1}>
+            <Text size="sm" c="dimmed">
+              No consignment stock in any outlet yet.
+            </Text>
+          </Center>
+        ) : (
+          <ScrollArea flex={1} mih={0}>
+            <SimpleGrid cols={{ base: 1, md: 2, lg: 3 }} spacing="sm">
+              {storeGroups.map((store) => (
+                <Paper
+                  key={store.key}
+                  withBorder
+                  radius="md"
+                  p="sm"
+                  style={{ display: "flex", flexDirection: "column" }}
+                >
+                  <Box
+                    pb="xs"
+                    mb="xs"
+                    style={{ borderBottom: "1px solid var(--mantine-color-default-border)" }}
+                  >
+                    <Text size="sm" fw={700} truncate>
+                      {store.outlet_name}
+                    </Text>
+                    <Text size="xs" c="dimmed" truncate>
+                      {store.buyer_name}
+                    </Text>
+                  </Box>
+                  <Stack gap={6}>
+                    {store.items.map((r) => (
+                      <Group
+                        key={r.id}
+                        justify="space-between"
+                        align="center"
+                        wrap="nowrap"
+                        gap="xs"
+                        py={4}
+                        style={{
+                          borderBottom: "1px solid var(--mantine-color-default-border)",
+                          cursor: "pointer",
+                        }}
+                        onClick={() => setLedgerTarget(r)}
+                      >
+                        <Box miw={0} flex={1}>
+                          <Text size="xs" ff="monospace" fw={700} truncate>
+                            {r.sku}
+                          </Text>
+                          <Text size="xs" c="dimmed" truncate>
+                            {r.product_name}
+                          </Text>
+                        </Box>
+                        <Text
+                          size="xs"
+                          fw={700}
+                          style={{ flexShrink: 0, fontVariantNumeric: "tabular-nums" }}
+                        >
+                          {r.balance_qty}
+                        </Text>
+                      </Group>
+                    ))}
+                  </Stack>
+                </Paper>
+              ))}
+            </SimpleGrid>
+          </ScrollArea>
+        )}
+      </Box>
 
       {/* Stock In / Out Ledger Modal */}
       <Modal

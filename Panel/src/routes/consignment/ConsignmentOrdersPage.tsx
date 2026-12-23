@@ -4,9 +4,12 @@ import { IconPlus, IconSearch, IconTrash, IconUpload } from "@tabler/icons-react
 import {
   ActionIcon,
   Anchor,
+  Box,
   Button,
+  Center,
   Group,
   Image,
+  Loader,
   Menu,
   Modal,
   NumberInput,
@@ -49,6 +52,7 @@ import {
   fetchBuyerLocations,
   fetchBuyers,
   fetchConsignmentGoods,
+  fetchConsignmentInventory,
   fetchConsignmentOrders,
   fetchSuppliers,
   generateConsignmentGdn,
@@ -131,6 +135,7 @@ export function ConsignmentOrdersPage() {
   const [addNoteTarget, setAddNoteTarget] = useState<ConsignmentOrderRecord | null>(null);
   const [addNoteText, setAddNoteText] = useState("");
   const [viewNoteTarget, setViewNoteTarget] = useState<ConsignmentOrderRecord | null>(null);
+  const [inspectInvTarget, setInspectInvTarget] = useState<ConsignmentOrderRecord | null>(null);
   const [pdfModal, setPdfModal] = useState<{
     open: boolean;
     title: string;
@@ -142,6 +147,16 @@ export function ConsignmentOrdersPage() {
   const ordersQuery = useQuery({
     queryKey: ["consignment-orders"],
     queryFn: () => fetchConsignmentOrders(),
+  });
+
+  const storeInventoryQuery = useQuery({
+    queryKey: [
+      "consignment-inventory",
+      inspectInvTarget?.buyer_id,
+      inspectInvTarget?.outlet_id,
+    ],
+    queryFn: () => fetchConsignmentInventory(inspectInvTarget?.buyer_id),
+    enabled: Boolean(inspectInvTarget),
   });
 
   // Lazy-load modal reference data only when Create Delivery/Return modal is open
@@ -849,8 +864,18 @@ export function ConsignmentOrdersPage() {
               const isReturn = o.order_type === "COR";
               const isDelivered = o.status === "Delivered" || o.status === "Collected";
               const refDo = String(o.ref_document?.do_number || "");
-              const refGdn = String(o.ref_document?.gdn_number || o.gdn_number || "");
-              const refGrtn = String(o.ref_document?.grtn_number || o.grtn_number || "");
+              const refGdn = String(
+                o.ref_document?.gdn_number ||
+                  o.gdn_number ||
+                  (o.status === "Delivered" && !isReturn
+                    ? `GDN-${refDo || o.doc_number}`
+                    : "")
+              );
+              const refGrtn = String(
+                o.ref_document?.grtn_number ||
+                  o.grtn_number ||
+                  (o.status === "Collected" && isReturn ? `GRTN-${o.doc_number}` : "")
+              );
               const refProofs = Array.isArray(o.ref_document?.proof_images)
                 ? (o.ref_document?.proof_images as string[])
                 : [];
@@ -968,7 +993,7 @@ export function ConsignmentOrdersPage() {
                         </Menu.Item>
                         <Menu.Item onClick={() => setLogsTarget(o)}>Logs</Menu.Item>
                       </TableSplitButton>
-                    ) : isHsg && !isDelivered ? (
+                    ) : isHsg && !isDelivered && !refGdn && !refGrtn ? (
                       <TableSplitButton
                         label="Logs"
                         onClick={() => setLogsTarget(o)}
@@ -977,11 +1002,14 @@ export function ConsignmentOrdersPage() {
                           Revoke DO
                         </Menu.Item>
                       </TableSplitButton>
-                    ) : isDelivered ? (
+                    ) : isDelivered || Boolean(refGdn || refGrtn) ? (
                       <TableSplitButton
                         label="Logs"
                         onClick={() => setLogsTarget(o)}
                       >
+                        <Menu.Item onClick={() => setInspectInvTarget(o)}>
+                          Inspect Inventory
+                        </Menu.Item>
                         <Menu.Item
                           onClick={() => {
                             setAddNoteText("");
@@ -1250,6 +1278,65 @@ export function ConsignmentOrdersPage() {
             loading={revokeDoMutation.isPending}
             onConfirm={() => revokeDoTarget && revokeDoMutation.mutate(revokeDoTarget.id)}
           />
+
+          <Modal
+            opened={Boolean(inspectInvTarget)}
+            onClose={() => setInspectInvTarget(null)}
+            title={`Store Inventory — ${inspectInvTarget?.chain_name || inspectInvTarget?.buyer_name || ""}${inspectInvTarget?.outlet_name ? ` - ${inspectInvTarget.outlet_name}` : ""}`}
+            size="md"
+            centered
+          >
+            {storeInventoryQuery.isLoading ? (
+              <Center py="lg">
+                <Loader size="sm" />
+              </Center>
+            ) : (
+              (() => {
+                const storeItems = (storeInventoryQuery.data?.inventory || []).filter(
+                  (item) =>
+                    !inspectInvTarget?.outlet_id || item.outlet_id === inspectInvTarget.outlet_id
+                );
+                if (storeItems.length === 0) {
+                  return (
+                    <Text size="xs" c="dimmed" ta="center" py="md">
+                      No consignment stock in this store yet.
+                    </Text>
+                  );
+                }
+                return (
+                  <Stack gap={6}>
+                    {storeItems.map((item) => (
+                      <Group
+                        key={item.id}
+                        justify="space-between"
+                        align="center"
+                        wrap="nowrap"
+                        gap="xs"
+                        py={6}
+                        style={{ borderBottom: "1px solid var(--mantine-color-default-border)" }}
+                      >
+                        <Box miw={0} flex={1}>
+                          <Text size="xs" ff="monospace" fw={700} truncate>
+                            {item.sku}
+                          </Text>
+                          <Text size="xs" c="dimmed" truncate>
+                            {item.product_name}
+                          </Text>
+                        </Box>
+                        <Text
+                          size="xs"
+                          fw={700}
+                          style={{ flexShrink: 0, fontVariantNumeric: "tabular-nums" }}
+                        >
+                          {item.balance_qty}
+                        </Text>
+                      </Group>
+                    ))}
+                  </Stack>
+                );
+              })()
+            )}
+          </Modal>
 
           <Modal
             opened={Boolean(addNoteTarget)}

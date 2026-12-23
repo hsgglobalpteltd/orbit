@@ -306,6 +306,38 @@ export async function hydrateFulfillmentRows(
     coMap.set(String(o.doc_number || ""), o);
   }
 
+  const coOutletIds = Array.from(
+    new Set(
+      (consignmentOrders || [])
+        .map((o) => String(o.outlet_id || "").trim())
+        .filter(Boolean)
+    )
+  );
+  const coChainByOutletId = new Map<string, string>();
+  if (coOutletIds.length > 0) {
+    const [addrRows, chainRows] = await Promise.all([
+      supabaseQuery<Array<{ id: string; chain_id?: string | null }>>(env, "buyer_addresses", {
+        select: "id,chain_id",
+        filters: { id: `in.(${coOutletIds.map((id) => `"${id.replace(/"/g, "")}"`).join(",")})` },
+        limit: 500,
+      }),
+      supabaseQuery<Array<{ id: string; chain_name?: string | null }>>(env, "buyer_chains", {
+        select: "id,chain_name",
+        limit: 2000,
+      }),
+    ]);
+    const chainById = new Map<string, string>();
+    for (const ch of chainRows || []) {
+      if (ch.id && ch.chain_name) chainById.set(ch.id, String(ch.chain_name).trim());
+    }
+    for (const a of addrRows || []) {
+      if (a.id && a.chain_id) {
+        const cname = chainById.get(a.chain_id);
+        if (cname) coChainByOutletId.set(a.id, cname);
+      }
+    }
+  }
+
   return rows.map((mf) => {
     const isConsignment = Boolean(mf.consignment_order_id);
     const isReturn = mf.type === "Return";
@@ -321,6 +353,10 @@ export async function hydrateFulfillmentRows(
       ? {
           buyer_id: ord.buyer_id,
           buyer_name: ord.buyer_name,
+          chain_name:
+            String(ord.chain_name || "").trim() ||
+            (ord.outlet_id ? coChainByOutletId.get(String(ord.outlet_id).trim()) || "" : "") ||
+            String(ord.buyer_name || ""),
           location_name: ord.outlet_name,
           delivery_address: ord.delivery_address,
         }
