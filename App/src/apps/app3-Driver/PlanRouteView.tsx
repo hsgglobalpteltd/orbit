@@ -24,6 +24,31 @@ import {
   IconNavigation,
 } from '@tabler/icons-react';
 import { fetchDriverRoadRoutes, type DriverOrder, type DriverRouteLeg } from './api';
+import { formatDMY, formatHM } from '../../core/utils/date';
+import { DriverInspectOrderView } from './DriverInspectOrderView';
+
+function renderMustDeliverLine(ord: DriverOrder) {
+  if (ord.fulfillment_type === 'Urgent') {
+    const dStr = ord.delivery_date ? formatDMY(ord.delivery_date) : '';
+    return dStr ? (
+      <Text size="11px" fw={600} c="red.7" truncate>
+        Must Deliver by {dStr}
+      </Text>
+    ) : null;
+  }
+  if (ord.fulfillment_type === 'Appointment' || ord.appointment_at) {
+    const ts = ord.appointment_at || ord.delivery_date;
+    if (!ts) return null;
+    const hm = ord.appointment_at ? ` ${formatHM(ord.appointment_at)}` : '';
+    return (
+      <Text size="11px" fw={600} c="blue.7" truncate>
+        Must Deliver by {formatDMY(ts)}
+        {hm}
+      </Text>
+    );
+  }
+  return null;
+}
 
 const PLAN_STORAGE_KEY = 'oa_driver_plan_route_v1';
 const WAREHOUSE_COORDS: [number, number] = [1.3237245661879422, 103.89729355350018];
@@ -693,114 +718,22 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
   return (
     <Box h="100%" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       {inspectOrder && (
-        <Box
-          h="100%"
-          bg="#ffffff"
-          style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
-        >
-          <Group
-            justify="space-between"
-            align="center"
-            wrap="nowrap"
-            px="md"
-            py="sm"
-            style={{ flexShrink: 0, borderBottom: '1px solid #e2e8f0' }}
-          >
-            <Group gap="xs" wrap="nowrap" miw={0} flex={1}>
-              <Box
-                w={26}
-                h={26}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  border: `1.5px solid ${getReadinessInfo(inspectOrder).color}`,
-                  borderRadius: 4,
-                  color: getReadinessInfo(inspectOrder).color,
-                  fontWeight: 800,
-                  fontSize: 13,
-                  flexShrink: 0,
-                }}
-              >
-                {inspectOrder.mark || '-'}
-              </Box>
-              <Text size="sm" fw={700} truncate>
-                {inspectOrder.do_number || inspectOrder.doc_number}
-              </Text>
-            </Group>
-            <Button
-              size="xs"
-              color="hsgGreen"
-              style={{ flexShrink: 0 }}
-              onClick={() => {
-                if (!plan.selectedDocs.includes(inspectOrder.doc_number)) {
-                  toggleSelect(inspectOrder.doc_number);
-                }
-                setInspectOrder(null);
-              }}
-            >
-              {plan.selectedDocs.includes(inspectOrder.doc_number)
-                ? 'Already in Plan'
-                : 'Add to Plan'}
-            </Button>
-          </Group>
-
-          <ScrollArea flex={1} mih={0} px="md" py="sm">
-            <Stack gap="xs">
-              <Text size="sm" fw={700} style={{ color: getReadinessInfo(inspectOrder).color }}>
-                {getReadinessInfo(inspectOrder).label}
-              </Text>
-              <Text size="xs" fw={600}>
-                {inspectOrder.chain_name || inspectOrder.buyer_name} — {inspectOrder.location_name}
-              </Text>
-              <Text size="xs" c="dimmed">
-                {inspectOrder.delivery_address} {inspectOrder.postal_code}
-              </Text>
-              <Divider />
-              <Text size="xs" fw={700}>
-                Items ({inspectOrder.items.length})
-              </Text>
-              <Stack gap={6}>
-                {inspectOrder.items.map((it, i) => (
-                  <Box
-                    key={`${it.sku}-${i}`}
-                    pb={6}
-                    style={{ borderBottom: '1px solid #f1f5f9' }}
-                  >
-                    <Group justify="space-between" align="center" wrap="nowrap" gap="xs">
-                      <Text size="xs" fw={600} truncate style={{ minWidth: 0, flex: 1 }}>
-                        {it.sku} — {String(it.product_name || '').toUpperCase()}
-                      </Text>
-                      <Text
-                        size="xs"
-                        fw={700}
-                        style={{ flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}
-                      >
-                        {it.qty}
-                      </Text>
-                    </Group>
-                    {it.remark && (
-                      <Text size="11px" c="dimmed" truncate>
-                        {it.remark}
-                      </Text>
-                    )}
-                  </Box>
-                ))}
-              </Stack>
-            </Stack>
-          </ScrollArea>
-
-          <Box p="sm" style={{ flexShrink: 0, borderTop: '1px solid #e2e8f0' }}>
-            <Button
-              size="md"
-              fullWidth
-              variant="default"
-              onClick={() => setInspectOrder(null)}
-            >
-              Close
-            </Button>
-          </Box>
-        </Box>
+        <DriverInspectOrderView
+          order={inspectOrder}
+          readiness={getReadinessInfo(inspectOrder)}
+          onClose={() => setInspectOrder(null)}
+          actionButton={{
+            label: plan.selectedDocs.includes(inspectOrder.doc_number)
+              ? 'Already in Plan'
+              : 'Add to Plan',
+            onClick: () => {
+              if (!plan.selectedDocs.includes(inspectOrder.doc_number)) {
+                toggleSelect(inspectOrder.doc_number);
+              }
+              setInspectOrder(null);
+            },
+          }}
+        />
       )}
 
       {adjustOrder && (
@@ -1228,6 +1161,7 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
                                   {t.ord.chain_name || t.ord.buyer_name} —{' '}
                                   {t.ord.location_name || '-'}
                                 </Text>
+                                {renderMustDeliverLine(t.ord)}
                                 <Text size="11px" c="dimmed">
                                   {minutesToDisplay(t.arrivalMins)} →{' '}
                                   {minutesToDisplay(t.departMins)} ({t.stopMins}m · {t.driveMins}m
@@ -1320,7 +1254,7 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
                           },
                         }}
                       />
-                      <UnstyledButton flex={1} miw={0} onClick={() => setInspectOrder(ord)}>
+                      <Box flex={1} miw={0}>
                         <Group gap="xs" wrap="nowrap">
                           <Text size="sm" fw={800} w={24} style={{ color: readiness.color }}>
                             {ord.mark || '-'}
@@ -1329,9 +1263,10 @@ export const PlanRouteView: React.FC<PlanRouteViewProps> = ({
                             <Text size="xs" fw={600} truncate>
                               {ord.chain_name || ord.buyer_name} — {ord.location_name || '-'}
                             </Text>
+                            {renderMustDeliverLine(ord)}
                           </Box>
                         </Group>
-                      </UnstyledButton>
+                      </Box>
                       <ActionIcon
                         size="md"
                         variant="transparent"

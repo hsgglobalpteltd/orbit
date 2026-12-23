@@ -72,7 +72,8 @@ import {
 } from './api';
 import { CollectReturnView } from './CollectReturnView';
 import { ConfirmItemsSlidePage } from './ConfirmItemsSlidePage';
-import { PlanRouteView } from './PlanRouteView';
+import { PlanRouteView, getReadinessInfo } from './PlanRouteView';
+import { DriverInspectOrderView } from './DriverInspectOrderView';
 
 type DriverRoute =
   | { view: 'map' }
@@ -226,6 +227,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
   const [postalCoords] = useState<Record<string, { lat: number; lng: number }>>({});
   const [selectedMapOrder, setSelectedMapOrder] = useState<DriverOrder | null>(null);
+  const [inspectMapOrder, setInspectMapOrder] = useState<DriverOrder | null>(null);
   const [selectedMapReturn, setSelectedMapReturn] = useState<DriverReturnOrder | null>(null);
   const [confirmSlide, setConfirmSlide] = useState<
     | { kind: 'load'; order: DriverOrder }
@@ -440,10 +442,10 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   // Sync selectedMapOrder with fresh data after load/unload
   useEffect(() => {
     if (!selectedMapOrder) return;
-    const all = [...data.in_progress, ...data.pending];
+    const all = [...data.in_progress, ...data.pending, ...(data.not_ready || [])];
     const updated = all.find((o) => o.doc_number === selectedMapOrder.doc_number) || null;
     setSelectedMapOrder(updated);
-  }, [data.in_progress, data.pending, selectedMapOrder]);
+  }, [data.in_progress, data.pending, data.not_ready, selectedMapOrder]);
 
   // Coordinates come directly from the order/return lat_lng snapshot column.
 
@@ -517,7 +519,9 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     L.marker(WAREHOUSE_COORDS, { icon: warehouseIcon }).addTo(layer);
 
     // 2. Active orders (ON mode = sorted timelineOrders + route polyline; OFF mode = all loaded + pending)
-    const ordersToPlot = jobOn ? timelineOrders : [...data.in_progress, ...data.pending];
+    const ordersToPlot = jobOn
+      ? timelineOrders
+      : [...data.in_progress, ...data.pending, ...(data.not_ready || [])];
     const searchLower = mapSearch.trim().toLowerCase();
     const bounds: L.LatLngExpression[] = [WAREHOUSE_COORDS];
 
@@ -614,10 +618,17 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             ? `<span style="position:absolute;top:-6px;right:-7px;min-width:16px;height:16px;padding:0 3px;border-radius:999px;background:#1C2818;border:1.5px solid #FFFFFF;color:#FFFFFF;font-size:9px;font-weight:900;display:flex;align-items:center;justify-content:center;line-height:1;box-shadow:0 1px 3px rgba(0,0,0,0.3);">#${stopNum}</span>`
             : '';
 
+        const subLabel =
+          ord.fulfillment_type === 'Urgent'
+            ? `<div style="margin-top:2px;font-size:9px;font-weight:800;line-height:1;color:#DC2626;white-space:nowrap;text-shadow:0 0 3px #fff,0 0 3px #fff,0 1px 2px #fff;">Urgent</div>`
+            : ord.fulfillment_type === 'Appointment' || ord.appointment_at
+              ? `<div style="margin-top:2px;font-size:9px;font-weight:800;line-height:1;color:#2563EB;white-space:nowrap;text-shadow:0 0 3px #fff,0 0 3px #fff,0 1px 2px #fff;">Appt</div>`
+              : '';
+
         const icon = L.divIcon({
-          html: `<div style="position:relative;background:${pinColor};border:${border};border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:#fff;box-shadow:0 2px 5px rgba(0,0,0,0.35);">${
+          html: `<div style="display:flex;flex-direction:column;align-items:center;width:26px;"><div style="position:relative;background:${pinColor};border:${border};border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:#fff;box-shadow:0 2px 5px rgba(0,0,0,0.35);">${
             ord.mark || '•'
-          }${stopBadge}</div>`,
+          }${stopBadge}</div>${subLabel}</div>`,
           className: '',
           iconSize: [26, 26],
           iconAnchor: [anchorX, 13],
@@ -683,10 +694,17 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         const isSelected = selectedMapReturn?.doc_number === ro.doc_number;
         const border = isSelected ? '2.5px solid #1C2818' : '1.5px solid #FFFFFF';
 
+        const retSubLabel =
+          ro.fulfillment_type === 'Urgent'
+            ? `<div style="margin-top:2px;font-size:9px;font-weight:800;line-height:1;color:#DC2626;white-space:nowrap;text-shadow:0 0 3px #fff,0 0 3px #fff,0 1px 2px #fff;">Urgent</div>`
+            : ro.fulfillment_type === 'Appointment' || ro.appointment_at
+              ? `<div style="margin-top:2px;font-size:9px;font-weight:800;line-height:1;color:#2563EB;white-space:nowrap;text-shadow:0 0 3px #fff,0 0 3px #fff,0 1px 2px #fff;">Appt</div>`
+              : '';
+
         const icon = L.divIcon({
-          html: `<div style="background:${pinColor};border:${border};border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:#fff;box-shadow:0 2px 5px rgba(0,0,0,0.35);">${
+          html: `<div style="display:flex;flex-direction:column;align-items:center;width:26px;"><div style="background:${pinColor};border:${border};border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:#fff;box-shadow:0 2px 5px rgba(0,0,0,0.35);">${
             ro.mark || 'R'
-          }</div>`,
+          }</div>${retSubLabel}</div>`,
           className: '',
           iconSize: [26, 26],
           iconAnchor: [anchorX, 13],
@@ -1876,7 +1894,7 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         {/* Keep Route Map always mounted in background so Cancel/tab switches never blank the map */}
         <Box
           style={{
-            display: route.view === 'map' ? 'flex' : 'none',
+            display: route.view === 'map' && !inspectMapOrder ? 'flex' : 'none',
             flexDirection: 'column',
             flex: 1,
             minHeight: 0,
@@ -2311,7 +2329,16 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                                 >
                                   Load Goods
                                 </Button>
-                              ) : null}
+                              ) : (
+                                <Button
+                                  size="sm"
+                                  color="hsgGreen"
+                                  style={{ flex: 1 }}
+                                  onClick={() => setInspectMapOrder(selectedMapOrder)}
+                                >
+                                  Inspect
+                                </Button>
+                              )}
                             </Group>
                           }
                         />
@@ -2686,6 +2713,12 @@ export const App3Driver: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             onOpenDetail={(docNumber) => navigate({ view: 'collect-detail', docNumber })}
             onCloseDetail={() => navigate({ view: 'collect' })}
             onReload={loadOrders}
+          />
+        ) : route.view === 'map' && inspectMapOrder ? (
+          <DriverInspectOrderView
+            order={inspectMapOrder}
+            readiness={getReadinessInfo(inspectMapOrder)}
+            onClose={() => setInspectMapOrder(null)}
           />
         ) : route.view === 'map' ? null : loading ? (
           <Center h="100%">
