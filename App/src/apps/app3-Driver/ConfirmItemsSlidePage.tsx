@@ -42,10 +42,8 @@ export interface ConfirmItemsSlidePageProps {
 
 function buildCtnText(item: ConfirmSlideItem): string {
   const qty = Number(item.qty || 0);
-  const packing = Number(item.packing || 0);
-  const hasSku = Boolean((item.sku || '').trim());
-  if (!hasSku && packing <= 0) return '';
-  const pack = packing || 1;
+  const pack = Number(item.packing || 0);
+  if (pack <= 0) return '';
   const ctns = Number.isInteger(qty / pack) ? qty / pack : (qty / pack).toFixed(2);
   return `${ctns} CTN`;
 }

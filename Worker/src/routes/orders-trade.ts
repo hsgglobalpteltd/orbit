@@ -1569,6 +1569,66 @@ ordersRoutes.post("/:docNumber/po-snapshots", async (c) => {
   return c.json({ po_snapshot_urls: urls, order: updated });
 });
 
+// POST /api/orders/trade/stage-po-snapshots (Pre-stage PO page images before Register PO)
+ordersRoutes.post("/stage-po-snapshots", async (c) => {
+  if (!c.env.R2_BUCKET) {
+    return c.json({ error: "Storage bucket is not configured." }, 500);
+  }
+  const body = await readJsonBody(c);
+  const pages = Array.isArray(body.pages)
+    ? body.pages.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    : [];
+  if (pages.length === 0) {
+    return c.json({ error: "At least one page image is required." }, 400);
+  }
+
+  const token = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  const versionTs = Date.now();
+  const urls: string[] = [];
+  const keys: string[] = [];
+
+  for (let i = 0; i < pages.length; i++) {
+    const dataUrl = pages[i].trim();
+    const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!match) continue;
+    const mime = match[1];
+    const ext = mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : "png";
+    const binStr = atob(match[2]);
+    const bytes = new Uint8Array(binStr.length);
+    for (let j = 0; j < binStr.length; j++) bytes[j] = binStr.charCodeAt(j);
+
+    const filename = `staging_${token}_p${i + 1}.${ext}`;
+    const key = `orders/po-img/${filename}`;
+    await c.env.R2_BUCKET.put(key, bytes, {
+      httpMetadata: { contentType: mime },
+    });
+    keys.push(key);
+    urls.push(`https://orbit.hsgglobalpteltd.workers.dev/api/orders/trade/po-image/${filename}?v=${versionTs}`);
+  }
+
+  if (urls.length === 0) {
+    return c.json({ error: "No valid image pages provided." }, 400);
+  }
+
+  return c.json({ urls, keys });
+});
+
+// DELETE /api/orders/trade/stage-po-snapshots (Clean up unused staged PO snapshots on cancel)
+ordersRoutes.delete("/stage-po-snapshots", async (c) => {
+  if (!c.env.R2_BUCKET) return c.json({ ok: true, deleted: 0 });
+  const body = await readJsonBody(c);
+  const keys = Array.isArray(body.keys)
+    ? body.keys.filter(
+        (k): k is string =>
+          typeof k === "string" && k.startsWith("orders/po-img/staging_")
+      )
+    : [];
+  if (keys.length > 0) {
+    await Promise.all(keys.map((k) => c.env.R2_BUCKET!.delete(k)));
+  }
+  return c.json({ ok: true, deleted: keys.length });
+});
+
 // GET /api/orders/po-image/:filename (Serve Retailer PO page snapshot from R2)
 ordersRoutes.get("/po-image/:filename", async (c) => {
   if (!c.env.R2_BUCKET) return c.notFound();
@@ -2586,6 +2646,9 @@ ordersRoutes.post("/batch-po", async (c) => {
         ? rec.delivery_date
         : now + 4 * 24 * 60 * 60 * 1000;
     const poItems = Array.isArray(rec.po_items) ? (rec.po_items as OrderLineItem[]) : [];
+    const poSnapshotUrls = Array.isArray(rec.po_snapshot_urls)
+      ? rec.po_snapshot_urls.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+      : [];
 
     const record: OrderRecord = {
       doc_number: docNumber,
@@ -2601,7 +2664,7 @@ ordersRoutes.post("/batch-po", async (c) => {
         do_items: poItems.filter((it) => !it.exclude_from_do),
         gdn_items: [],
       },
-      ref_document: {},
+      ref_document: poSnapshotUrls.length > 0 ? { po_snapshot_urls: poSnapshotUrls } : {},
       final_invoice: {},
       issue_remark: "",
       lat_lng: await resolveBuyerAddressLatLng(c.env, buyerDetails),
@@ -2623,6 +2686,14 @@ ordersRoutes.post("/batch-po", async (c) => {
       single: true,
     });
     createdOrders.push(inserted || record);
+  }
+
+  if (createdOrders.length > 0) {
+    await Promise.all([
+      invalidateTableCache(c.env, "orders_delivery_300"),
+      invalidateTableCache(c.env, "orders_fulfillment_hydrated"),
+      invalidateKvKeys(c.env, ["orders_pending_counts_v1"]),
+    ]);
   }
 
   const topError =
@@ -2876,18 +2947,62 @@ ordersRoutes.get("/", async (c) => {
         return hay.includes(qLower);
       });
 
+    const consList = consRowsRaw || [];
+    const chainNameByOutletId = new Map<string, string>();
+    if (consList.length > 0) {
+      const [addrRows, chainRows] = await Promise.all([
+        supabaseQuery<Array<{ id: string; chain_id?: string | null }>>(c.env, "buyer_addresses", {
+          select: "id,chain_id",
+          limit: 5000,
+        }),
+        supabaseQuery<Array<{ id: string; chain_name?: string | null }>>(c.env, "buyer_chains", {
+          select: "id,chain_name",
+          limit: 2000,
+        }),
+      ]);
+      const chainById = new Map<string, string>();
+      for (const ch of chainRows || []) {
+        if (ch.id && ch.chain_name) chainById.set(ch.id, String(ch.chain_name).trim());
+      }
+      for (const a of addrRows || []) {
+        if (a.id && a.chain_id) {
+          const cname = chainById.get(a.chain_id);
+          if (cname) chainNameByOutletId.set(a.id, cname);
+        }
+      }
+    }
+
     const mapConsignmentToOrder = (r: ConsignmentOrderRecord): OrderRecord => {
       const ref = (r.ref_document || {}) as Record<string, unknown>;
       const refFulfillmentStatus = String(ref.fulfillment_status || r.fulfillment_status || "Pending Fulfillment");
       const refDoNumber = String(ref.do_number || `DO-${r.doc_number}`);
-      const refGdnNumber = String(ref.gdn_number || r.gdn_number || "");
-      const refGrtnNumber = String(ref.grtn_number || r.grtn_number || "");
+      const isDone = r.status === "Delivered" || r.status === "Collected" || refFulfillmentStatus === "Delivered";
+      const isReturn = r.order_type === "COR";
+      const refGdnNumber = String(
+        ref.gdn_number || r.gdn_number || (isDone && !isReturn ? `GDN-${refDoNumber}` : "")
+      );
+      const refGrtnNumber = String(
+        ref.grtn_number || r.grtn_number || (isDone && isReturn ? `GRTN-${r.doc_number}` : "")
+      );
       const refDeliveredAt = Number(ref.delivered_at || r.delivered_at || 0) || undefined;
       const refDriver = String(ref.driver_name || r.driver_name || ref.picked_by || r.picked_by || "");
-      const isDone = r.status === "Delivered" || r.status === "Collected" || refFulfillmentStatus === "Delivered";
+      const resolvedChainName =
+        String((r as unknown as Record<string, unknown>).chain_name || "").trim() ||
+        (r.outlet_id ? chainNameByOutletId.get(r.outlet_id) || "" : "");
+      const mappedDoItems = (Array.isArray(r.items) ? r.items : []).map((it) => ({
+        sku: it.sku,
+        stock_number: (it as unknown as Record<string, unknown>).stock_number as string | undefined,
+        barcode: (it as unknown as Record<string, unknown>).barcode as string | undefined,
+        buyer_sku: it.buyer_sku || "",
+        product_name: it.product_name,
+        uom: it.uom || "EA",
+        unit_price: 0,
+        qty: Number(it.qty) || 0,
+        packing: Number(it.packing) || 1,
+      }));
       return {
         doc_number: r.doc_number,
-        channel: r.order_type === "COR" ? "Consignment Return" : "Consignment",
+        channel: isReturn ? "Consignment Return" : "Consignment",
         source: "consignment",
         po_number: r.doc_number,
         status: isDone ? "Completed" : "Approved",
@@ -2899,23 +3014,17 @@ ordersRoutes.get("/", async (c) => {
         last_handled_by: refDriver,
         lat_lng: "",
         buyer_details: {
+          buyer_id: r.buyer_id,
+          address_id: r.outlet_id || undefined,
           buyer_name: r.buyer_name,
-          chain_name: r.buyer_name,
+          chain_name: resolvedChainName,
           location_name: r.outlet_name || r.delivery_address || "",
           delivery_address: r.delivery_address || "",
-          postal_code: "",
+          postal_code: r.postal_code || "",
         },
         order_items: {
-          po_items: [],
-          do_items: (Array.isArray(r.items) ? r.items : []).map((it) => ({
-            sku: it.sku,
-            buyer_sku: it.buyer_sku || "",
-            product_name: it.product_name,
-            uom: it.uom || "EA",
-            unit_price: 0,
-            qty: Number(it.qty) || 0,
-            packing: Number(it.packing) || 1,
-          })),
+          po_items: mappedDoItems,
+          do_items: mappedDoItems,
           gdn_items: [],
         },
         ref_document: {
@@ -3024,7 +3133,13 @@ ordersRoutes.get("/", async (c) => {
       };
     });
 
-    const combined = [...enrichedB2b, ...mappedNs, ...enrichedCons].sort((a, b) =>
+    const combined = [...enrichedB2b, ...mappedNs, ...enrichedCons]
+      .filter((o) => {
+        if (fulfillmentTab !== "Pending") return true;
+        const fs = String(o.fulfillment_status || "").trim();
+        return fs !== "Delivered" && fs !== "Collected" && fs !== "Cancelled";
+      })
+      .sort((a, b) =>
       fulfillmentTab === "Pending"
         ? (a.create_date || 0) - (b.create_date || 0)
         : (b.updated_at || b.create_date || 0) - (a.updated_at || a.create_date || 0)

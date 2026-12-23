@@ -977,12 +977,33 @@ export function detectPoPages(payload: { pdf: string; mime_type?: string }) {
   });
 }
 
+export function stagePoSnapshots(pages: string[]) {
+  return apiFetch<{ urls: string[]; keys: string[] }>(
+    "/api/orders/trade/stage-po-snapshots",
+    {
+      method: "POST",
+      body: JSON.stringify({ pages }),
+    }
+  );
+}
+
+export function cleanupStagedPoSnapshots(keys: string[]) {
+  return apiFetch<{ ok: boolean; deleted: number }>(
+    "/api/orders/trade/stage-po-snapshots",
+    {
+      method: "DELETE",
+      body: JSON.stringify({ keys }),
+    }
+  );
+}
+
 export function batchCreatePoOrders(payload: {
   orders: Array<{
     po_number: string;
     delivery_date?: number;
     buyer_details: OrderRecord["buyer_details"];
     po_items: OrderLineItem[];
+    po_snapshot_urls?: string[];
   }>;
   created_by?: string;
 }) {

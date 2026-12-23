@@ -839,15 +839,14 @@ export const App2Picker: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               {items.map((it, idx) => {
                 const key = `${detailOrder.doc_number}:${idx}`;
                 const checked = Boolean(checkedSkus[key]);
-                const hasSku = Boolean(it.sku.trim());
                 const pack = Number(it.packing || 0);
                 const ctnText =
-                  !hasSku && pack <= 0
+                  pack <= 0
                     ? ''
                     : `${
-                        Number.isInteger(it.qty / (pack || 1))
-                          ? it.qty / (pack || 1)
-                          : (it.qty / (pack || 1)).toFixed(2)
+                        Number.isInteger(it.qty / pack)
+                          ? it.qty / pack
+                          : (it.qty / pack).toFixed(2)
                       } CTN`;
 
                 const itemMark = `${detailOrder.mark || 'X'}${idx + 1}`;

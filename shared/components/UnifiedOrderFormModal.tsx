@@ -61,6 +61,7 @@ export interface UnifiedOrderLineItem {
   qty: number;
   packing: number | null;
   unit_price: number;
+  total_amount?: number;
   tax_type: "SR9" | "SR9i" | "ZR";
   remarks: string[];
   remark: string;
@@ -387,7 +388,11 @@ export function UnifiedOrderFormModal({
     setLinePacking(item.sku_mode === "catalog" && item.packing ? item.packing : "");
     setLinePrice(item.unit_price);
     setLineTax(item.tax_type || "SR9");
-    setLineTotal(Math.round(item.qty * item.unit_price * 100) / 100);
+    setLineTotal(
+      typeof item.total_amount === "number"
+        ? item.total_amount
+        : Math.round(item.qty * item.unit_price * 100) / 100
+    );
     const existingRemark =
       Array.isArray(item.remarks) && item.remarks.length > 0
         ? item.remarks.join("\n")
@@ -448,6 +453,7 @@ export function UnifiedOrderFormModal({
       qty: Math.max(1, Math.floor(Number(lineQty) || 1)),
       packing: packingVal,
       unit_price: hidePricing ? 0 : Math.max(0, Number(linePrice) || 0),
+      total_amount: hidePricing ? 0 : Math.max(0, Math.round((Number(lineTotal) || 0) * 100) / 100),
       tax_type: hidePricing ? "ZR" : lineTax,
       remarks: cleanedRemarks,
       remark: cleanedRemarks.join("\n"),
@@ -469,7 +475,9 @@ export function UnifiedOrderFormModal({
     let subtotal = 0;
     let gst = 0;
     for (const it of form.items) {
-      const lineTotal = it.qty * it.unit_price;
+      const rawLineTotal =
+        typeof it.total_amount === "number" ? it.total_amount : it.qty * it.unit_price;
+      const lineTotal = Math.round(rawLineTotal * 100) / 100;
       if (it.tax_type === "SR9") {
         subtotal += lineTotal;
         gst += lineTotal * 0.09;
@@ -806,7 +814,7 @@ export function UnifiedOrderFormModal({
                             </Table.Td>
                             <Table.Td ta="right">
                               <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
-                                ${(it.qty * it.unit_price).toFixed(2)}
+                                ${(typeof it.total_amount === "number" ? it.total_amount : it.qty * it.unit_price).toFixed(2)}
                               </Text>
                             </Table.Td>
                           </>

@@ -52,6 +52,7 @@ import {
 import {
   fetchBuyerLocations,
   fetchBuyers,
+  fetchConsignmentGoods,
   fetchNonSalesDos,
   fetchOrderLogs,
   fetchOrders,
@@ -63,6 +64,7 @@ import {
   type OrderRecord,
 } from "@/lib/api";
 import {
+  buildConsignmentOrderPdfBlobUrl,
   formatDateDMY,
   generateB2BPdfBlobUrl,
   generateB2CDoAndOrPdfBlobUrl,
@@ -552,6 +554,68 @@ export function ManageFulfillmentPage() {
           blobUrl,
           loading: false,
         });
+        return;
+      }
+      if (
+        (order.source === "consignment" ||
+          order.channel === "Consignment" ||
+          order.channel === "Consignment Return") &&
+        docType === "PO"
+      ) {
+        setViewer({ title: `CO — ${order.doc_number}`, blobUrl: null, loading: true });
+        const goodsRes = await fetchConsignmentGoods().catch(() => ({ goods: [] }));
+        const allGoods = goodsRes.goods || [];
+        const buyerGoods = allGoods.filter(
+          (g) => !order.buyer_details?.buyer_id || g.buyer_id === order.buyer_details.buyer_id
+        );
+        const doItems = order.order_items?.do_items || order.order_items?.po_items || [];
+        const coItems = doItems.map((it) => {
+          const rec = it as unknown as Record<string, unknown>;
+          const skuTrim = String(it.sku || "").trim().toUpperCase();
+          const stockTrim = String(rec.stock_number || "").trim().toUpperCase();
+          const nameLow = String(it.product_name || "").trim().toLowerCase();
+          const findMatch = (list: typeof allGoods) =>
+            list.find(
+              (g) =>
+                (stockTrim && g.sku.trim().toUpperCase() === stockTrim) ||
+                (skuTrim &&
+                  (String(g.assigned_sku || "").trim().toUpperCase() === skuTrim ||
+                    g.sku.trim().toUpperCase() === skuTrim)) ||
+                (nameLow && g.product_name.trim().toLowerCase() === nameLow)
+            );
+          const matched = findMatch(buyerGoods) || findMatch(allGoods);
+          return {
+            sku: it.sku,
+            stock_number: String(rec.stock_number || "") || matched?.sku || "",
+            barcode: String(rec.barcode || "") || matched?.barcode || "",
+            product_name: matched?.product_name || it.product_name,
+            uom: it.uom || "EA",
+            qty: Number(it.qty || 0),
+            packing: Number(it.packing || 1),
+            remark: it.remark || "",
+            unit_price: Number(it.unit_price || 0),
+            rsp: Number(matched?.unit_price || rec.rsp || it.unit_price || 0),
+          };
+        });
+        const coPdfUrl = await buildConsignmentOrderPdfBlobUrl({
+          id: order.doc_number,
+          doc_number: order.doc_number,
+          order_type: order.channel === "Consignment Return" ? "COR" : "CO",
+          source: "OP",
+          supplier_id: "HSG",
+          supplier_name: "HSG GLOBAL PTE LTD",
+          buyer_id: order.buyer_details?.buyer_id || "",
+          buyer_name: order.buyer_details?.buyer_name || "",
+          outlet_id: order.buyer_details?.address_id || null,
+          outlet_name: order.buyer_details?.location_name || "",
+          delivery_address: order.buyer_details?.delivery_address || "",
+          delivery_date: formatDateDMY(order.delivery_date || order.create_date),
+          remark: "",
+          status: order.status || "In Progress",
+          items: coItems,
+          created_at: Number(order.create_date || Date.now()),
+        });
+        setViewer({ title: `CO — ${order.doc_number}`, blobUrl: coPdfUrl, loading: false });
         return;
       }
       if (docType === "PO") {
@@ -1403,7 +1467,11 @@ export function ManageFulfillmentPage() {
                                   c="var(--mantine-color-text)"
                                   onClick={() => openSingleDocument(order, "PO")}
                                 >
-                                  PO
+                                  {order.source === "consignment" ||
+                                  order.channel === "Consignment" ||
+                                  order.channel === "Consignment Return"
+                                    ? "CO"
+                                    : "PO"}
                                 </Anchor>
                                 {Boolean(order.ref_document?.gdn_number) && (
                                   <Anchor

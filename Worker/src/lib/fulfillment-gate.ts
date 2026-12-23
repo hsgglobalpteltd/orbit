@@ -444,7 +444,6 @@ export async function syncFulfillmentToSource(
         : String(existingCons.status || "In Progress");
 
     const existingRef = (existingCons.ref_document as Record<string, unknown>) || {};
-    const existingPod = (existingCons.pod_details as Record<string, unknown>) || {};
     const mfPod = (mf.pod_details as Record<string, unknown>) || {};
 
     const nextRef: Record<string, unknown> = {
@@ -454,12 +453,14 @@ export async function syncFulfillmentToSource(
       ...(opts.grtn_number
         ? { grtn_number: opts.grtn_number, grtn_date: opts.grtn_date || now }
         : {}),
+      ...(mfPod.completed_at ? { delivered_at: mfPod.completed_at } : {}),
+      ...(mfPod.driver_name ? { driver_name: mfPod.driver_name } : {}),
+      ...(mfPod.signed_paper_img ? { signed_paper_img: mfPod.signed_paper_img } : {}),
     };
 
     const consPatch: Record<string, unknown> = {
       status: nextConsStatus,
       ref_document: nextRef,
-      pod_details: { ...existingPod, ...mfPod },
       updated_at: now,
     };
     if (isDone && !existingCons.confirmed_at) {

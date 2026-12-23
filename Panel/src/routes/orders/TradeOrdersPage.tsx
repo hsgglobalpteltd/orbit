@@ -59,6 +59,7 @@ import {
 } from "@/ui";
 import {
   batchCreatePoOrders,
+  cleanupStagedPoSnapshots,
   counterGdnWithCn,
   createBuyerAddress,
   createBuyerPriceSheet,
@@ -87,6 +88,7 @@ import {
   saveOrderInvoice,
   sendOrderToMillion,
   sendOrdersToMillionBatch,
+  stagePoSnapshots,
   updateMillionSyncSettings,
   updateOrder,
   uploadOrderPoSnapshots,
@@ -144,6 +146,8 @@ interface DraftPoState {
   matched_address_id: string | null;
   matched_chain_name: string | null;
   items: ParsedPoLineItem[];
+  staged_po_snapshot_urls?: string[];
+  staged_po_snapshot_keys?: string[];
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -287,6 +291,7 @@ export function TradeOrdersPage() {
   const [selectedBuyerId, setSelectedBuyerId] = useState<string | null>(null);
   const [isParsingPo, setIsParsingPo] = useState(false);
   const [draftPos, setDraftPos] = useState<DraftPoState[]>([]);
+  const [uploadWasMultiPo, setUploadWasMultiPo] = useState(false);
   const [activeDraftIdx, setActiveDraftIdx] = useState(0);
   const [catalogProducts, setCatalogProducts] = useState<PoListingCatalogProduct[]>([]);
   const [listingReviewOpen, setListingReviewOpen] = useState(false);
@@ -729,8 +734,19 @@ export function TradeOrdersPage() {
     };
   };
 
+  type UnifiedPoMutationVars = {
+    val: UnifiedOrderFormValue;
+    mode: "custom" | "edit" | "upload";
+    editingDocNumber: string | null;
+    activeDraft: DraftPoState | null;
+    draftIdx: number;
+    isMultiPo: boolean;
+    uploadFile: File | null;
+  };
+
   const saveUnifiedPoMutation = useMutation({
-    mutationFn: async (val: UnifiedOrderFormValue) => {
+    mutationFn: async (vars: UnifiedPoMutationVars) => {
+      const { val, mode, editingDocNumber, activeDraft: activeDraftObj, isMultiPo, uploadFile: fileForUpload } = vars;
       const activeBuyer = val.buyer_id ? buyers.find((b) => b.id === val.buyer_id) : undefined;
       const isCustom = !activeBuyer;
       const deliveryMs = val.delivery_date
@@ -776,8 +792,8 @@ export function TradeOrdersPage() {
         remarks: it.remarks.length > 0 ? it.remarks : undefined,
       }));
 
-      if (unifiedPoMode === "edit" && editingOrderDocNumber) {
-        const res = await updateOrder(editingOrderDocNumber, {
+      if (mode === "edit" && editingDocNumber) {
+        const res = await updateOrder(editingDocNumber, {
           delivery_date: deliveryMs,
           buyer_details,
           po_items,
@@ -786,8 +802,9 @@ export function TradeOrdersPage() {
         return { kind: "edit" as const, order: res.order };
       }
 
-      if (unifiedPoMode === "upload") {
+      if (mode === "upload") {
         const poNum = val.po_number.trim() || `PO-${Date.now()}`;
+        const stagedUrls = activeDraftObj?.staged_po_snapshot_urls || [];
         const res = await batchCreatePoOrders({
           orders: [
             {
@@ -795,6 +812,7 @@ export function TradeOrdersPage() {
               delivery_date: deliveryMs,
               buyer_details,
               po_items,
+              po_snapshot_urls: stagedUrls.length > 0 ? stagedUrls : undefined,
             },
           ],
           created_by: currentUser?.name || currentUser?.email || "Operator",
@@ -803,13 +821,39 @@ export function TradeOrdersPage() {
         if (!created) {
           throw new Error(res.errors?.[0]?.error || "Failed to register uploaded PO.");
         }
-        const activeDraftObj = draftPos[activeDraftIdx];
-        if (activeDraftObj && uploadFile) {
-          void uploadPoSnapshotsForCreatedOrders(
+        if (stagedUrls.length === 0 && fileForUpload) {
+          const draftForUpload = activeDraftObj
+            ? { ...activeDraftObj, purchase_order_number: poNum }
+            : {
+                purchase_order_number: poNum,
+                page_numbers: [],
+                already_exists: false,
+                po_buyer_name: "",
+                buyer_mismatch: false,
+                detected_buyer_id: null,
+                detected_buyer_name: null,
+                delivery_date: "",
+                delivery_to: "",
+                location_name: "",
+                delivery_address: "",
+                postal_code: "",
+                matched_address_id: null,
+                matched_chain_name: null,
+                items: [],
+              };
+          const uploadedMap = await uploadPoSnapshotsForCreatedOrders(
             [created],
-            [{ ...activeDraftObj, purchase_order_number: poNum }],
-            uploadFile
+            [draftForUpload],
+            fileForUpload,
+            isMultiPo
           );
+          const snapUrls = uploadedMap.get(created.doc_number);
+          if (snapUrls && snapUrls.length > 0) {
+            created.ref_document = {
+              ...(created.ref_document || {}),
+              po_snapshot_urls: snapUrls,
+            };
+          }
         }
         return { kind: "upload" as const, order: created };
       }
@@ -826,7 +870,11 @@ export function TradeOrdersPage() {
       });
       return { kind: "custom" as const, order: res.order };
     },
-    onMutate: async (val) => {
+    onMutate: async (vars) => {
+      const { val, mode, editingDocNumber, activeDraft: activeDraftObj, draftIdx } = vars;
+      const stagedUrls =
+        mode === "upload" ? activeDraftObj?.staged_po_snapshot_urls || [] : [];
+
       await queryClient.cancelQueries({ queryKey: ["orders", "B2B"] });
       const prevQueries = queryClient.getQueriesData<{ orders: OrderRecord[]; total: number }>({
         queryKey: ["orders", "B2B"],
@@ -853,12 +901,12 @@ export function TradeOrdersPage() {
       }));
       const optimisticOrder: OrderRecord = {
         doc_number:
-          unifiedPoMode === "edit" && editingOrderDocNumber
-            ? editingOrderDocNumber
+          mode === "edit" && editingDocNumber
+            ? editingDocNumber
             : `TEMP-${now}`,
         po_number: optimisticPo,
         channel: "B2B",
-        source: unifiedPoMode === "upload" ? "upload_po" : "direct",
+        source: mode === "upload" ? "upload_po" : "direct",
         status: "Pending",
         create_date: createMs,
         delivery_date: deliveryMs,
@@ -875,7 +923,7 @@ export function TradeOrdersPage() {
           postal_code: val.postal_code.trim(),
         } as OrderRecord["buyer_details"],
         order_items: { po_items: optimisticItems, do_items: [], gdn_items: [] },
-        ref_document: {},
+        ref_document: stagedUrls.length > 0 ? { po_snapshot_urls: stagedUrls } : {},
         final_invoice: {},
         logs: [],
         created_by: currentUser?.name || currentUser?.email || "Operator",
@@ -885,12 +933,17 @@ export function TradeOrdersPage() {
         { queryKey: ["orders", "B2B"] },
         (old) => {
           if (!old || !Array.isArray(old.orders)) return old;
-          if (unifiedPoMode === "edit" && editingOrderDocNumber) {
+          if (mode === "edit" && editingDocNumber) {
             return {
               ...old,
               orders: old.orders.map((o) =>
-                o.doc_number === editingOrderDocNumber
-                  ? { ...o, ...optimisticOrder, doc_number: o.doc_number }
+                o.doc_number === editingDocNumber
+                  ? {
+                      ...o,
+                      ...optimisticOrder,
+                      doc_number: o.doc_number,
+                      ref_document: o.ref_document,
+                    }
                   : o
               ),
             };
@@ -903,16 +956,16 @@ export function TradeOrdersPage() {
         }
       );
 
-      if (unifiedPoMode === "upload") {
-        const remaining = draftPos.filter((_, i) => i !== activeDraftIdx);
+      if (mode === "upload") {
+        const remaining = draftPos.filter((_, i) => i !== draftIdx);
         if (remaining.length > 0 && selectedBuyerId) {
-          const nextIdx = Math.min(activeDraftIdx, remaining.length - 1);
+          const nextIdx = Math.min(draftIdx, remaining.length - 1);
           setDraftPos(remaining);
           setActiveDraftIdx(nextIdx);
           setUnifiedPoInitialValue(buildDraftInitialValue(remaining[nextIdx], selectedBuyerId));
         } else {
           setUnifiedPoOpen(false);
-          resetUploadModal();
+          resetUploadModal({ skipCleanup: true });
         }
       } else {
         setUnifiedPoOpen(false);
@@ -2182,7 +2235,40 @@ export function TradeOrdersPage() {
         matched_chain_name: po.matched_chain_name || null,
         items: po.items || [],
       }));
+      if (mapped.length > 0 && !mapped.some((p) => p.buyer_mismatch)) {
+        const isMultiPo = mapped.length > 1;
+        const isPdf = file.type.includes("pdf") || file.name.toLowerCase().endsWith(".pdf");
+        const isImg = file.type.startsWith("image/");
+        await Promise.all(
+          mapped.map(async (po) => {
+            try {
+              const pageNums = po.page_numbers;
+              if (isMultiPo && (!Array.isArray(pageNums) || pageNums.length === 0)) {
+                return;
+              }
+              let pages: string[] = [];
+              if (isPdf) {
+                pages = await renderPdfFilePagesToDataUrls(file, pageNums);
+              } else if (isImg) {
+                pages = [base64];
+              }
+              if (pages.length > 0) {
+                const staged = await stagePoSnapshots(pages);
+                po.staged_po_snapshot_urls = staged.urls;
+                po.staged_po_snapshot_keys = staged.keys;
+              }
+            } catch (err) {
+              console.warn(
+                "PO snapshot staging failed for",
+                po.purchase_order_number || "PO",
+                err
+              );
+            }
+          })
+        );
+      }
       setDraftPos(mapped);
+      setUploadWasMultiPo(mapped.length > 1);
       setActiveDraftIdx(0);
       setSaveAddrChainId(null);
       setEditingSkuCell(null);
@@ -2247,11 +2333,18 @@ export function TradeOrdersPage() {
     }
   };
 
-  const resetUploadModal = () => {
+  const resetUploadModal = (opts?: { skipCleanup?: boolean }) => {
+    if (!opts?.skipCleanup) {
+      const keysToDelete = draftPos.flatMap((d) => d.staged_po_snapshot_keys || []);
+      if (keysToDelete.length > 0) {
+        void cleanupStagedPoSnapshots(keysToDelete).catch(() => {});
+      }
+    }
     setUploadModalOpen(false);
     setUploadFile(null);
     setSelectedBuyerId(null);
     setDraftPos([]);
+    setUploadWasMultiPo(false);
     setActiveDraftIdx(0);
     setCatalogProducts([]);
     setSaveAddrChainId(null);
@@ -2359,16 +2452,21 @@ export function TradeOrdersPage() {
           qty: Number(it.qty) || 0,
           exclude_from_do: Boolean(it.exclude_from_do),
         })),
+      po_snapshot_urls: po.staged_po_snapshot_urls?.length
+        ? po.staged_po_snapshot_urls
+        : undefined,
     };
   };
 
   const uploadPoSnapshotsForCreatedOrders = async (
     createdOrders: OrderRecord[],
     draftSnapshot: DraftPoState[],
-    file: File | null
-  ) => {
-    if (!file || createdOrders.length === 0) return;
-    const isMultiPo = draftSnapshot.length > 1;
+    file: File | null,
+    isMultiPoOverride?: boolean
+  ): Promise<Map<string, string[]>> => {
+    const uploadedByDoc = new Map<string, string[]>();
+    if (!file || createdOrders.length === 0) return uploadedByDoc;
+    const isMultiPo = isMultiPoOverride ?? draftSnapshot.length > 1;
     for (let idx = 0; idx < createdOrders.length; idx++) {
       const ord = createdOrders[idx];
       try {
@@ -2378,6 +2476,10 @@ export function TradeOrdersPage() {
             (d) => d.purchase_order_number.trim().toUpperCase() === ordPo
           ) ||
           (createdOrders.length === draftSnapshot.length ? draftSnapshot[idx] : undefined);
+        if (matchedDraft?.staged_po_snapshot_urls?.length) {
+          uploadedByDoc.set(ord.doc_number, matchedDraft.staged_po_snapshot_urls);
+          continue;
+        }
         const pageNums = matchedDraft?.page_numbers;
         if (isMultiPo && (!Array.isArray(pageNums) || pageNums.length === 0)) {
           notifications.show({
@@ -2387,9 +2489,23 @@ export function TradeOrdersPage() {
           });
           continue;
         }
-        const pages = await renderPdfFilePagesToDataUrls(file, pageNums);
+        let pages: string[] = [];
+        if (file.type.includes("pdf") || file.name.toLowerCase().endsWith(".pdf")) {
+          pages = await renderPdfFilePagesToDataUrls(file, pageNums);
+        } else if (file.type.startsWith("image/")) {
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(String(reader.result || ""));
+            reader.onerror = reject;
+            reader.readAsDataURL(file);
+          });
+          if (dataUrl.startsWith("data:image/")) pages = [dataUrl];
+        }
         if (pages.length > 0) {
-          await uploadOrderPoSnapshots(ord.doc_number, pages);
+          const upRes = await uploadOrderPoSnapshots(ord.doc_number, pages);
+          if (Array.isArray(upRes.po_snapshot_urls)) {
+            uploadedByDoc.set(ord.doc_number, upRes.po_snapshot_urls);
+          }
         }
       } catch (err) {
         console.error("PO snapshot upload failed for", ord.doc_number, err);
@@ -2401,6 +2517,7 @@ export function TradeOrdersPage() {
       }
     }
     queryClient.invalidateQueries({ queryKey: ["orders", "B2B"] });
+    return uploadedByDoc;
   };
 
   const attachPoMutation = useMutation({
@@ -2563,12 +2680,18 @@ export function TradeOrdersPage() {
   };
 
   const registerSinglePoMutation = useMutation({
-    mutationFn: (po: DraftPoState) =>
-      batchCreatePoOrders({
+    mutationFn: async (po: DraftPoState) => {
+      const res = await batchCreatePoOrders({
         orders: [buildDraftOrderPayload(po)],
         created_by: actorName,
-      }),
-    onSuccess: (res, po) => {
+      });
+      const createdPo = res.orders?.[0];
+      if (createdPo && uploadFile) {
+        await uploadPoSnapshotsForCreatedOrders([createdPo], [po], uploadFile);
+      }
+      return res;
+    },
+    onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["orders", "B2B"] });
       queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
       const createdPo = res.orders?.[0];
@@ -2577,11 +2700,10 @@ export function TradeOrdersPage() {
         notifications.show({ color: "red", title: "Register PO Failed", message: errMsg });
         return;
       }
-      void uploadPoSnapshotsForCreatedOrders([createdPo], [po], uploadFile);
       const remaining = draftPos.filter((_, i) => i !== activeDraftIdx);
       setEditingSkuCell(null);
       if (remaining.length === 0) {
-        resetUploadModal();
+        resetUploadModal({ skipCleanup: true });
       } else {
         setDraftPos(remaining);
         setActiveDraftIdx(Math.min(activeDraftIdx, remaining.length - 1));
@@ -2602,16 +2724,21 @@ export function TradeOrdersPage() {
   });
 
   const registerDraftPosMutation = useMutation({
-    mutationFn: () =>
-      batchCreatePoOrders({
+    mutationFn: async () => {
+      const res = await batchCreatePoOrders({
         orders: draftPos.map(buildDraftOrderPayload),
         created_by: actorName,
-      }),
+      });
+      const createdList = res.orders || [];
+      if (createdList.length > 0 && uploadFile) {
+        await uploadPoSnapshotsForCreatedOrders(createdList, draftPos, uploadFile);
+      }
+      return res;
+    },
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ["orders", "B2B"] });
       queryClient.invalidateQueries({ queryKey: ["orders", "pending-counts"] });
       const createdList = res.orders || [];
-      void uploadPoSnapshotsForCreatedOrders(createdList, draftPos, uploadFile);
       const createdCount = createdList.length;
       const errList = res.errors || [];
       if (errList.length > 0) {
@@ -2621,7 +2748,7 @@ export function TradeOrdersPage() {
         );
         setActiveDraftIdx(0);
       } else {
-        resetUploadModal();
+        resetUploadModal({ skipCleanup: true });
       }
       notifications.show({
         color: errList.length > 0 ? "yellow" : "green",
@@ -4774,7 +4901,7 @@ export function TradeOrdersPage() {
             <Button
               variant="default"
               disabled={isParsingPo}
-              onClick={resetUploadModal}
+              onClick={() => resetUploadModal()}
             >
               Cancel
             </Button>
@@ -5531,7 +5658,17 @@ export function TradeOrdersPage() {
         catalogProducts={unifiedCatalogProducts}
         getCatalogPrice={getUnifiedCatalogPrice}
         onBuyerChange={(buyerId) => setUnifiedActiveBuyerId(buyerId)}
-        onSubmit={(val) => saveUnifiedPoMutation.mutate(val)}
+        onSubmit={(val) =>
+          saveUnifiedPoMutation.mutate({
+            val,
+            mode: unifiedPoMode,
+            editingDocNumber: editingOrderDocNumber,
+            activeDraft: unifiedPoMode === "upload" ? draftPos[activeDraftIdx] || null : null,
+            draftIdx: activeDraftIdx,
+            isMultiPo: unifiedPoMode === "upload" ? uploadWasMultiPo : false,
+            uploadFile: unifiedPoMode === "upload" ? uploadFile : null,
+          })
+        }
       />
     </Stack>
       )}
