@@ -12,16 +12,28 @@ function randomCode6(): string {
   return out;
 }
 
+function randomDigits9(): string {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return String(100000000 + (buf[0] % 900000000));
+}
+
 export function generateOrbitInvNumber(): string {
   return `INV${randomCode6()}`;
+}
+
+export function normalizeInvoiceId(raw?: string | null): string {
+  const s = String(raw || "").trim().toUpperCase();
+  return s.startsWith("INV") && s.length > 3 ? s.slice(3) : s;
 }
 
 export function generateOrbitCnNumber(): string {
   return `CN${randomCode6()}`;
 }
 
-export function formatInvoiceDisplay(invNumber?: string | null, millionInvNumber?: string | null): string {
-  const inv = String(invNumber || "").trim();
+export function formatInvoiceDisplay(idOrInv?: string | null, millionInvNumber?: string | null): string {
+  const code = normalizeInvoiceId(idOrInv);
+  const inv = code ? `INV${code}` : "";
   const mil = String(millionInvNumber || "").trim();
   if (!inv) return mil || "-";
   return mil ? `${inv} ${mil}` : inv;
@@ -109,11 +121,9 @@ export function computeInvoiceTotals(
 
 export interface UnifiedInvoiceRecord {
   id: string;
-  inv_number: string;
   million_inv_number: string;
-  party_type: string;
+  source: string;
   company_code: string;
-  channel: string;
   status: string;
   inv_date: number;
   due_date: number;
@@ -125,19 +135,67 @@ export interface UnifiedInvoiceRecord {
   subtotal: number;
   gst_amount: number;
   grand_total: number;
-  million_sync: Record<string, unknown>;
   created_by: string;
   logs: Array<Record<string, unknown>>;
   created_at: number;
   updated_at: number;
 }
 
+function normalizeInvoiceSource(raw?: string): string {
+  const s = String(raw || "").trim();
+  const u = s.toUpperCase();
+  if (u === "B2B" || u === "TRADE") return "Trade";
+  if (u === "B2C" || u === "RETAIL" || u === "DIRECT CONSUMER") return "Retail";
+  if (u === "TIKTOK") return "TikTok";
+  if (u === "NSO" || u === "NON-SALES" || u === "NON SALES") return "NSO";
+  if (u === "CONSIGNMENT" || u === "CON") return "Consignment";
+  return s || "Trade";
+}
+
+async function resolveInvoiceBilling(
+  env: SupabaseEnv,
+  buyerDetails: Record<string, unknown> | undefined | null,
+  rawSource?: string
+): Promise<{ source: string; company_code: string; payment_terms_days: number }> {
+  const bd = buyerDetails || {};
+  const source = normalizeInvoiceSource(rawSource || String(bd.source || bd.channel || ""));
+  let companyCode = String(bd.company_code || bd.buyer_code || "").trim();
+  let terms = Math.max(0, Math.floor(Number(bd.payment_terms_days || 0)));
+
+  const buyerId = String(bd.buyer_id || "").trim();
+  if ((!companyCode || !terms) && buyerId) {
+    const buyer = await supabaseQuery<{ company_code?: string; payment_terms_days?: number }>(
+      env,
+      "buyer_registries",
+      {
+        select: "company_code,payment_terms_days",
+        filters: { id: buyerId },
+        limit: 1,
+        single: true,
+      }
+    ).catch(() => null);
+    if (buyer) {
+      if (!companyCode) companyCode = String(buyer.company_code || "").trim();
+      if (!terms && buyer.payment_terms_days != null) {
+        terms = Math.max(0, Math.floor(Number(buyer.payment_terms_days || 0)));
+      }
+    }
+  }
+
+  if (!companyCode) {
+    companyCode = source === "Retail" || source === "TikTok" ? "CASH" : buyerId || "CASH";
+  }
+  return { source, company_code: companyCode, payment_terms_days: terms };
+}
+
 export async function createUnifiedInvoice(
   env: SupabaseEnv,
   input: {
+    id?: string;
     inv_number?: string;
     million_inv_number?: string;
     buyer_details?: Record<string, unknown>;
+    source?: string;
     order_channel?: string;
     inv_date?: number;
     bill_to?: string;
@@ -145,9 +203,8 @@ export async function createUnifiedInvoice(
     items: Array<Record<string, unknown>>;
     created_by: string;
     links?: Array<{
+      ref_id?: string;
       order_id?: string;
-      tiktok_output_id?: string;
-      b2c_output_id?: string;
       do_number?: string;
       allocated_amount?: number;
     }>;
@@ -155,40 +212,40 @@ export async function createUnifiedInvoice(
 ): Promise<UnifiedInvoiceRecord> {
   const now = Date.now();
   const invDate = Number(input.inv_date || now);
-  const invNumber = String(input.inv_number || "").trim() || generateOrbitInvNumber();
+  const id = normalizeInvoiceId(input.id || input.inv_number) || randomCode6();
   const millionInv = String(input.million_inv_number || "").trim();
-  const party = resolvePartyClassification(input.buyer_details, input.order_channel);
+  const billing = await resolveInvoiceBilling(
+    env,
+    input.buyer_details,
+    input.source || input.order_channel
+  );
   const totals = computeInvoiceTotals(
     input.items as Array<{ qty?: number; unit_price?: number; tax_type?: string }>
   );
-  const dueDate = invDate + party.payment_terms_days * 24 * 60 * 60 * 1000;
-  const id = `INVREC-${now}-${randomCode6()}`;
+  const dueDate = invDate + billing.payment_terms_days * 24 * 60 * 60 * 1000;
 
   const row: UnifiedInvoiceRecord = {
     id,
-    inv_number: invNumber,
     million_inv_number: millionInv,
-    party_type: party.party_type,
-    company_code: party.company_code,
-    channel: party.channel,
+    source: billing.source,
+    company_code: billing.company_code,
     status: "Issued",
     inv_date: invDate,
     due_date: dueDate,
     buyer_id: String(input.buyer_details?.buyer_id || ""),
     bill_to: String(input.bill_to || input.buyer_details?.bill_to || input.buyer_details?.buyer_name || ""),
     billing_address: String(input.billing_address || input.buyer_details?.billing_address || ""),
-    payment_terms_days: party.payment_terms_days,
+    payment_terms_days: billing.payment_terms_days,
     items: input.items,
     subtotal: totals.subtotal,
     gst_amount: totals.gst_amount,
     grand_total: totals.grand_total,
-    million_sync: millionInv ? { synced: true, synced_at: now } : { synced: false },
     created_by: input.created_by,
     logs: [
       {
         action: "Invoice Created",
         actionBy: input.created_by,
-        remark: `Issued ${formatInvoiceDisplay(invNumber, millionInv)}`,
+        remark: `Issued ${formatInvoiceDisplay(id, millionInv)}`,
         timestamp: now,
       },
     ],
@@ -208,11 +265,9 @@ export async function createUnifiedInvoice(
     await supabaseQuery(env, "invoice_order_links", {
       method: "POST",
       body: {
-        id: `INVLNK-${now}-${i + 1}-${randomCode6()}`,
+        id: randomDigits9(),
         invoice_id: id,
-        order_id: lnk.order_id || null,
-        tiktok_output_id: lnk.tiktok_output_id || "",
-        b2c_output_id: lnk.b2c_output_id || "",
+        ref_id: lnk.ref_id || lnk.order_id || "",
         do_number: lnk.do_number || "",
         allocated_amount: Number(lnk.allocated_amount ?? totals.grand_total),
         created_at: now,

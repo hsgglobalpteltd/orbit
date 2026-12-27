@@ -18,6 +18,7 @@ export interface OrderFormModalProps {
   size?: string | number;
   leftWidth?: number;
   footerLeft?: ReactNode;
+  extraFooterActions?: ReactNode;
 }
 
 /**
@@ -41,6 +42,7 @@ export function OrderFormModal({
   size = "92%",
   leftWidth = 410,
   footerLeft,
+  extraFooterActions,
 }: OrderFormModalProps) {
   return (
     <Modal
@@ -105,6 +107,7 @@ export function OrderFormModal({
           <Button variant="default" size="xs" onClick={onClose}>
             {cancelLabel}
           </Button>
+          {extraFooterActions}
           <Button
             size="xs"
             loading={submitLoading}

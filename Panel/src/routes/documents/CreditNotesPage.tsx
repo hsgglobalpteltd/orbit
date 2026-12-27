@@ -1,5 +1,5 @@
-import { AccountingDocsPanel } from "./AccountingDocsPanel";
+import { PageContainer } from "../../../../shared/components/PageContainer";
 
 export function CreditNotesPage() {
-  return <AccountingDocsPanel kind="cn" />;
+  return <PageContainer title="Credit Note" />;
 }

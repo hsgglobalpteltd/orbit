@@ -1148,8 +1148,8 @@ retailRoutes.post("/outputs/:id/invoice", async (c) => {
   await createUnifiedInvoice(c.env, {
     inv_number: orbitInvNumber,
     million_inv_number: invNo,
-    buyer_details: { buyer_name: "Direct Consumer (hsgglobal.sg)" },
-    order_channel: "B2C",
+    buyer_details: { company_code: "CASH", buyer_name: "Direct Consumer (hsgglobal.sg)" },
+    source: "Retail",
     bill_to: "Direct Consumer (hsgglobal.sg)",
     items: outItems.map((it) => ({
       sku: String(it.sku || ""),
@@ -1161,7 +1161,7 @@ retailRoutes.post("/outputs/:id/invoice", async (c) => {
     created_by: actor,
     links: [
       {
-        b2c_output_id: id,
+        ref_id: id,
         allocated_amount: Number(body.invoice_amount ?? existingOut?.total_amount ?? 0),
       },
     ],

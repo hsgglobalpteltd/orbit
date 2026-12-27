@@ -1,7 +1,10 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { IconPrinter } from "@tabler/icons-react";
 import {
   Box,
+  Button,
   Center,
+  Group,
   Loader,
   Modal,
   Stack,
@@ -34,6 +37,8 @@ export interface PdfModuleProps {
   height?: string;
   fullScreen?: boolean;
   onPrint?: () => void;
+  hideToolbar?: boolean;
+  showPrintButton?: boolean;
 }
 
 /**
@@ -58,8 +63,12 @@ export function PdfModule({
   height = "80vh",
   fullScreen = false,
   onPrint,
+  hideToolbar = false,
+  showPrintButton = false,
 }: PdfModuleProps) {
   const srcUrl = blobUrl ?? pdfUrl ?? null;
+  const iframeSrc =
+    srcUrl && hideToolbar && !srcUrl.includes("#") ? `${srcUrl}#toolbar=0` : srcUrl;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const onPrintRef = useRef(onPrint);
   onPrintRef.current = onPrint;
@@ -75,7 +84,7 @@ export function PdfModule({
     };
   }, [opened, srcUrl]);
   const hasTabs = Boolean(tabs && tabs.length > 0);
-  const headerNode = hasTabs ? (
+  const baseHeader = hasTabs ? (
     <Tabs
       value={activeTab}
       onChange={(val) => {
@@ -96,6 +105,42 @@ export function PdfModule({
     title
   );
 
+  const handleHeaderPrint = () => {
+    onPrintRef.current?.();
+    try {
+      const win = iframeRef.current?.contentWindow;
+      if (win) {
+        win.focus();
+        win.print();
+        return;
+      }
+    } catch {
+      // Fallback to window print if iframe access is blocked
+    }
+    window.print();
+  };
+
+  const headerNode = showPrintButton ? (
+    <Group justify="space-between" align="center" wrap="nowrap" gap="sm" w="100%">
+      <Box miw={0} flex={1}>
+        {baseHeader}
+      </Box>
+      {!loading && srcUrl && (
+        <Button
+          size="xs"
+          variant="default"
+          leftSection={<IconPrinter size={14} stroke={1.6} />}
+          onClick={handleHeaderPrint}
+          style={{ flexShrink: 0 }}
+        >
+          Print
+        </Button>
+      )}
+    </Group>
+  ) : (
+    baseHeader
+  );
+
   return (
     <Modal
       opened={opened}
@@ -107,6 +152,7 @@ export function PdfModule({
       title={opened ? headerNode : null}
       styles={{
         content: { overflow: "hidden" },
+        title: showPrintButton ? { flex: 1, marginRight: 8 } : undefined,
         header: {
           borderBottom: "1px solid var(--mantine-color-default-border)",
           padding: hasTabs ? "8px 16px 0 16px" : "12px 16px",
@@ -129,10 +175,10 @@ export function PdfModule({
                 </Text>
               </Stack>
             </Center>
-          ) : srcUrl ? (
+          ) : iframeSrc ? (
             <iframe
               ref={iframeRef}
-              src={srcUrl}
+              src={iframeSrc}
               title={typeof title === "string" && iframeTitle === "Document Preview" ? title : iframeTitle}
               style={{ width: "100%", height: "100%", border: 0, display: "block" }}
               onLoad={() => {

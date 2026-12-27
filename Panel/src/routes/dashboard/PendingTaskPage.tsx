@@ -27,6 +27,7 @@ import {
   type TiktokOrderRecord,
 } from "@/lib/api";
 import { generateFulfillmentPrintDocument } from "@/lib/fulfillmentPrint";
+import { getStoredUser } from "@/lib/session";
 import { PageContainer } from "../../../../shared/components/PageContainer";
 import { PdfModule } from "../../../../shared/components/PdfModule";
 import { Footer } from "../../../../shared/components/shell/Footer";
@@ -46,18 +47,20 @@ function indexToReturnMark(index: number): string {
   return `R${indexToAlphaMark(index)}`;
 }
 
-function readPrintedMap(): Record<string, number> {
+type PrintedEntry = number | { at: number; by: string };
+
+function readPrintedMap(): Record<string, PrintedEntry> {
   try {
     const raw = localStorage.getItem(PRINTED_STORAGE_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, number>;
+    const parsed = JSON.parse(raw) as Record<string, PrintedEntry>;
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
   }
 }
 
-function savePrintedMap(map: Record<string, number>): void {
+function savePrintedMap(map: Record<string, PrintedEntry>): void {
   try {
     localStorage.setItem(PRINTED_STORAGE_KEY, JSON.stringify(map));
   } catch {
@@ -76,7 +79,7 @@ export function PendingTaskPage() {
 
   const enterFullscreen = () => setIsFullscreen(true);
   const exitFullscreen = () => setIsFullscreen(false);
-  const [printedMap, setPrintedMap] = useState<Record<string, number>>(() => readPrintedMap());
+  const [printedMap, setPrintedMap] = useState<Record<string, PrintedEntry>>(() => readPrintedMap());
   const [generatingAwbId, setGeneratingAwbId] = useState<string | null>(null);
   const [viewer, setViewer] = useState<{
     title: string;
@@ -92,8 +95,12 @@ export function PendingTaskPage() {
 
   const markAsPrinted = (key: string) => {
     if (!key) return;
+    const actor = getStoredUser()?.name || getStoredUser()?.email || "";
     setPrintedMap((prev) => {
-      const next = { ...prev, [key]: Date.now() };
+      const next: Record<string, PrintedEntry> = {
+        ...prev,
+        [key]: { at: Date.now(), by: actor },
+      };
       savePrintedMap(next);
       return next;
     });
@@ -414,7 +421,14 @@ export function PendingTaskPage() {
             ) : (
               <Stack gap={0}>
                 {filteredTiktok.map((ord) => {
-                  const hasTracking = Boolean(String(ord.tracking_number || "").trim());
+                  const tracking = String(ord.tracking_number || "").trim();
+                  const hasTracking = Boolean(
+                    tracking &&
+                      tracking.toUpperCase() !== "N/A" &&
+                      tracking !== "-" &&
+                      tracking.toLowerCase() !== "null" &&
+                      tracking.toLowerCase() !== "undefined"
+                  );
                   return (
                     <Group
                       key={ord.id}
@@ -552,23 +566,36 @@ export function PendingTaskPage() {
                             {locName}
                           </Text>
                         )}
-                        {(order.po_number || order.doc_number) && (
-                          <Text size="11px" ff="monospace" c="dimmed" truncate>
-                            {order.po_number || order.doc_number}
-                          </Text>
-                        )}
                       </Box>
                       <Stack gap={2} align="flex-end" style={{ flexShrink: 0 }}>
-                        <Button
-                          size="compact-xs"
-                          variant="default"
-                          onClick={() => void handlePrintDelivery(order, mark)}
-                        >
-                          Print Document
-                        </Button>
-                        {isPrinted && (
-                          <Text size="10px" fw={600} c="teal">
-                            Printed
+                        <Box pos="relative" style={{ display: "inline-flex" }}>
+                          <Button
+                            size="compact-xs"
+                            variant="default"
+                            onClick={() => void handlePrintDelivery(order, mark)}
+                          >
+                            Print Document
+                          </Button>
+                          {!isPrinted && (
+                            <Box
+                              aria-hidden="true"
+                              style={{
+                                position: "absolute",
+                                top: -4,
+                                right: 8,
+                                width: 9,
+                                height: 9,
+                                borderRadius: "50%",
+                                backgroundColor: "#e03131",
+                                border: "1.5px solid var(--mantine-color-body)",
+                                pointerEvents: "none",
+                              }}
+                            />
+                          )}
+                        </Box>
+                        {(order.po_number || order.doc_number) && (
+                          <Text fz={10.5} ff="monospace" c="dimmed" lh={1.1} ta="right">
+                            {order.po_number || order.doc_number}
                           </Text>
                         )}
                       </Stack>
@@ -713,6 +740,8 @@ export function PendingTaskPage() {
         blobUrl={viewer?.blobUrl}
         loading={Boolean(viewer?.loading)}
         iframeTitle={viewer?.title}
+        hideToolbar
+        showPrintButton
         onPrint={() => {
           if (viewer?.printKey) {
             markAsPrinted(viewer.printKey);

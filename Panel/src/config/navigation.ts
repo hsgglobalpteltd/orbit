@@ -90,10 +90,11 @@ export const NAV_SECTIONS: NavSection[] = [
     label: "Documents",
     icon: IconFiles,
     links: [
-      { label: "Documents", to: "/documents" },
-      { label: "Tax Invoices", to: "/documents/tax-invoices" },
-      { label: "Credit Notes", to: "/documents/credit-notes" },
-      { label: "Letterhead", to: "/documents/letterhead" },
+      { label: "Tax Invoice", to: "/documents/tax-invoice" },
+      { label: "Credit Note", to: "/documents/credit-note" },
+      { label: "Debit Note", to: "/documents/debit-note" },
+      { label: "Files Directory", to: "/document/file-directory" },
+      { label: "Generate Letter", to: "/document/generate-letter" },
     ],
   },
   {

@@ -239,6 +239,7 @@ export function TradeOrdersPage() {
     }>
   >([]);
   const [bulkDoActiveIdx, setBulkDoActiveIdx] = useState(0);
+  const [bulkDoResetTick, setBulkDoResetTick] = useState(0);
   const [isChangingBulkDoLocation, setIsChangingBulkDoLocation] = useState(false);
   const [syncDoIdx, setSyncDoIdx] = useState(0);
   const [syncDoNumber, setSyncDoNumber] = useState("");
@@ -719,16 +720,22 @@ export function TradeOrdersPage() {
         const sku = String(it.sku || "").trim();
         const rawPack = Number(it.packing || 1);
         const rawTax = String((it as { tax_type?: string }).tax_type || "SR9");
+        const isDelisted =
+          Boolean((it as { is_delisted?: boolean }).is_delisted) || Number(it.qty) === 0;
+        const itemRemark =
+          String((it as { remark?: string }).remark || "") ||
+          (isDelisted ? "Delisted / Discontinued" : "");
         return {
           sku,
           sku_mode: sku ? "catalog" : "custom",
           product_name: String(it.product_name || ""),
-          qty: Math.max(1, Math.floor(Number(it.qty || 1))),
+          qty: isDelisted ? 0 : Math.max(1, Math.floor(Number(it.qty || 1))),
           packing: sku ? Math.max(1, Math.floor(rawPack || 1)) : null,
           unit_price: Number(it.unit_price || 0),
           tax_type: rawTax === "ZR" ? "ZR" : rawTax === "SR9i" ? "SR9i" : "SR9",
-          remarks: [],
-          remark: "",
+          remarks: itemRemark ? [itemRemark] : [],
+          remark: itemRemark,
+          ...(isDelisted ? { is_delisted: true } : {}),
         };
       }),
     };
@@ -1091,12 +1098,13 @@ export function TradeOrdersPage() {
           sku,
           sku_mode: sku ? "catalog" : "custom",
           product_name: it.product_name || "",
-          qty: Number(it.qty || 1) || 1,
+          qty: Number(it.qty ?? 0),
           packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
           unit_price: Number(it.unit_price || 0) || 0,
           tax_type: it.tax_type === "ZR" ? "ZR" : it.tax_type === "SR9i" ? "SR9i" : "SR9",
           remarks: remarksArr,
           remark: remarksArr.join("\n"),
+          ...(Number(it.qty ?? 0) === 0 ? { is_delisted: true } : {}),
         };
       }),
     });
@@ -3075,7 +3083,7 @@ export function TradeOrdersPage() {
           sku,
           sku_mode: sku ? "catalog" : "custom",
           product_name: String(it.product_name || ""),
-          qty: Number(it.qty || 1) || 1,
+          qty: Number(it.qty ?? 0),
           packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
           unit_price: Number(it.unit_price || 0) || 0,
           tax_type:
@@ -3088,6 +3096,7 @@ export function TradeOrdersPage() {
                   : "SR9",
           remarks: remarksArr,
           remark: remarksArr.join("\n"),
+          ...(Number(it.qty ?? 0) === 0 ? { is_delisted: true } : {}),
         };
       }),
     };
@@ -3169,7 +3178,7 @@ export function TradeOrdersPage() {
           sku,
           sku_mode: sku ? "catalog" : "custom",
           product_name: String(it.product_name || ""),
-          qty: Number(it.qty || 1) || 1,
+          qty: Number(it.qty ?? 0),
           packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
           unit_price: Number(it.unit_price || 0) || 0,
           tax_type:
@@ -3182,10 +3191,106 @@ export function TradeOrdersPage() {
                   : "SR9",
           remarks: remarksArr,
           remark: remarksArr.join("\n"),
+          ...(Number(it.qty ?? 0) === 0 ? { is_delisted: true } : {}),
         };
       }),
     };
   }, [invModalOrder, invNumber, invLines, buyers, allBuyerLocationsQuery.data]);
+
+  const bulkInitialValue = useMemo<Partial<UnifiedOrderFormValue> | undefined>(() => {
+    const activeDraft = bulkDoDrafts[bulkDoActiveIdx] || bulkDoDrafts[0];
+    if (!activeDraft) return undefined;
+    const bd = (activeDraft.buyer_details || {}) as Record<string, unknown>;
+    const isCash = String(bd.channel || "").trim() === "Direct Consumer";
+    const matchedBuyer = !isCash
+      ? buyers.find(
+          (b) =>
+            b.id === bd.buyer_id ||
+            b.buyer_name.trim().toLowerCase() ===
+              String(bd.buyer_name || activeDraft.buyer_name || "").trim().toLowerCase()
+        )
+      : undefined;
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+    const matchedChain = matchedBuyer
+      ? (bd.chain_name
+          ? allChains.find(
+              (c) =>
+                c.buyer_id === matchedBuyer.id &&
+                c.chain_name.trim().toLowerCase() === String(bd.chain_name || "").trim().toLowerCase()
+            )
+          : undefined) || allChains.find((c) => c.buyer_id === matchedBuyer.id)
+      : undefined;
+    const buyerAddrs = matchedBuyer
+      ? allAddresses.filter((a) => a.buyer_id === matchedBuyer.id)
+      : [];
+    const defaultBillingAddr =
+      buyerAddrs.find(
+        (a) =>
+          String(a.address_type || "").toLowerCase() === "billing" &&
+          matchedBuyer?.default_billing_address_id === a.id
+      ) ||
+      buyerAddrs.find((a) => String(a.address_type || "").toLowerCase() === "billing");
+    const accountKey = matchedBuyer
+      ? matchedChain
+        ? `buyer:${matchedBuyer.id}:chain:${matchedChain.id}`
+        : `buyer:${matchedBuyer.id}`
+      : "__CUSTOM__";
+    const termsDays = Number(
+      bd.payment_terms_days ?? (isCash ? 0 : matchedBuyer?.payment_terms_days ?? 30)
+    );
+    const formatSgYmd = (ms?: number) =>
+      ms
+        ? new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Asia/Singapore",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+          }).format(new Date(ms))
+        : "";
+    return {
+      po_number: activeDraft.po_number,
+      do_number: activeDraft.do_number,
+      delivery_date: formatSgYmd(activeDraft.delivery_date),
+      account_key: accountKey,
+      buyer_id: matchedBuyer?.id || "",
+      chain_id: matchedChain?.id || "",
+      chain_name: matchedChain?.chain_name || String(bd.chain_name || ""),
+      recipient_name:
+        matchedChain?.chain_name || String(bd.buyer_name || activeDraft.buyer_name || ""),
+      contact_name: String(bd.contact_name || ""),
+      contact_phone: String(bd.contact_phone || ""),
+      location_name: activeDraft.location_name,
+      delivery_address: activeDraft.delivery_address,
+      postal_code: activeDraft.postal_code,
+      address_id: activeDraft.matched_address_id || "",
+      chargeable: bd.chargeable === "NC" && !matchedBuyer ? "NC" : "C",
+      particulars: String(bd.particulars || matchedBuyer?.company_code || ""),
+      bill_to: String(bd.bill_to || matchedBuyer?.buyer_name || activeDraft.buyer_name || ""),
+      billing_address: activeDraft.billing_address || defaultBillingAddr?.full_address || "",
+      payment_terms: termsDays > 0 ? `${termsDays} Days` : "Cash Sales",
+      items: activeDraft.items.map((it) => {
+        const sku = String(it.sku || "").trim();
+        const rawTax = String(it.tax_type || "SR9");
+        return {
+          sku,
+          sku_mode: (sku ? "catalog" : "custom") as "catalog" | "custom",
+          product_name: String(it.product_name || ""),
+          qty: Number(it.qty ?? 0),
+          packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
+          unit_price: Number(it.unit_price || 0),
+          tax_type: (rawTax === "ZR" ? "ZR" : rawTax === "SR9i" ? "SR9i" : "SR9") as
+            | "SR9"
+            | "SR9i"
+            | "ZR",
+          remarks: Array.isArray(it.remarks) ? it.remarks : it.remark ? [it.remark] : [],
+          remark: String(it.remark || ""),
+          ...(Number(it.qty ?? 0) === 0 ? { is_delisted: true } : {}),
+        };
+      }),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bulkDoDrafts.length > 0, bulkDoActiveIdx, bulkDoDrafts[bulkDoActiveIdx]?.doc_number, bulkDoResetTick, buyers, allBuyerLocationsQuery.data]);
 
   const updateDoLine = (idx: number, patch: Partial<OrderLineItem>) => {
     setDoLines((prev) => prev.map((line, i) => (i === idx ? { ...line, ...patch } : line)));
@@ -4140,605 +4245,153 @@ export function TradeOrdersPage() {
         )}
       </Modal>
 
-      {/* Bulk Generate DO's & INV's Modal (2-Column Fixed Height matching Upload PO) */}
-      <Modal
-        opened={bulkDoDrafts.length > 0}
-        onClose={() => {
-          if (!bulkSaveDraftDoMutation.isPending && !bulkGenerateDoMutation.isPending) {
-            setBulkDoDrafts([]);
-          }
-        }}
-        title={
-          flowMode === "final_to_finance"
-            ? `Generate DO's & INV's (${bulkDoDrafts.length} Orders)`
-            : `Generate Delivery Orders (${bulkDoDrafts.length} Orders)`
-        }
-        size="92%"
-        centered
-        styles={{
-          content: { overflow: "hidden" },
-          body: {
-            height: "78vh",
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          },
-        }}
-      >
-        {(() => {
-          const activeDraft = bulkDoDrafts[bulkDoActiveIdx] || bulkDoDrafts[0];
-          if (!activeDraft) return null;
-          const allChecked = bulkDoDrafts.every((d) => d.checked);
-          const allHaveDo = bulkDoDrafts.every((d) => Boolean(d.do_number.trim()));
-          const allHaveBilling =
-            flowMode !== "final_to_finance" ||
-            bulkDoDrafts.every((d) => Boolean(d.billing_address.trim()));
-          const updateActiveDraft = (
-            patch: Partial<typeof activeDraft>
-          ) => {
-            setBulkDoDrafts((prev) =>
-              prev.map((d, i) => (i === bulkDoActiveIdx ? { ...d, ...patch } : d))
-            );
-          };
-
-          return (
-            <>
-              <Flex flex={1} mih={0} gap="md" style={{ overflow: "hidden" }}>
-                {/* Column 1 (Left): DO Header & Delivery Details (100% matching Generate DO & INV) */}
-                <ScrollArea w={405} style={{ flexShrink: 0 }} type="auto">
-                  <Stack gap="sm" pr="md">
-                    <Group justify="space-between" align="center">
-                      {bulkDoDrafts.length > 1 ? (
-                        <Group gap={4} align="center">
-                          <ActionIcon
-                            size="sm"
-                            variant="default"
-                            radius="xl"
-                            aria-label="Previous order"
-                            disabled={bulkDoActiveIdx === 0}
-                            onClick={() => {
-                              setIsChangingBulkDoLocation(false);
-                              setBulkDoActiveIdx((i) => Math.max(0, i - 1));
-                            }}
-                          >
-                            <IconChevronLeft size={14} />
-                          </ActionIcon>
-                          <Text size="xs" fw={700} px={6}>
-                            Order {bulkDoActiveIdx + 1} of {bulkDoDrafts.length}
-                          </Text>
-                          <ActionIcon
-                            size="sm"
-                            variant="default"
-                            radius="xl"
-                            aria-label="Next order"
-                            disabled={bulkDoActiveIdx >= bulkDoDrafts.length - 1}
-                            onClick={() => {
-                              setIsChangingBulkDoLocation(false);
-                              setBulkDoActiveIdx((i) =>
-                                Math.min(bulkDoDrafts.length - 1, i + 1)
-                              );
-                            }}
-                          >
-                            <IconChevronRight size={14} />
-                          </ActionIcon>
-                        </Group>
-                      ) : (
-                        <Text size="xs" fw={600}>
-                          Order 1 of 1
-                        </Text>
-                      )}
-                      <Text size="xs" c="dimmed">
-                        {bulkDoDrafts.filter((d) => d.checked).length}/{bulkDoDrafts.length} checked
-                      </Text>
-                    </Group>
-
-                    <TextInput
-                      label={flowMode === "final_to_finance" ? "DO & INV Number" : "DO Number"}
-                      placeholder="DO number from Million System (e.g. DO002570)"
-                      required
-                      disabled={flowMode === "final_to_finance"}
-                      value={activeDraft.do_number}
-                      onChange={(e) =>
-                        updateActiveDraft({ do_number: e.currentTarget.value })
-                      }
-                    />
-
-                    <Group grow>
-                      <TextInput
-                        label="PO Number"
-                        value={activeDraft.po_number}
-                        disabled
-                      />
-                      <TextInput
-                        label="Delivery Date"
-                        value={
-                          activeDraft.delivery_date
-                            ? formatDateDMY(activeDraft.delivery_date)
-                            : "-"
-                        }
-                        readOnly
-                      />
-                    </Group>
-
-                    <Group justify="space-between" align="center">
-                      <Text size="xs" c="dimmed" fw={500}>
-                        Delivery Location
-                      </Text>
-                      <Button
-                        size="compact-xs"
-                        variant="subtle"
-                        onClick={() => setIsChangingBulkDoLocation((v) => !v)}
-                      >
-                        {isChangingBulkDoLocation ? "Cancel" : "Change"}
-                      </Button>
-                    </Group>
-
-                    {isChangingBulkDoLocation && (
-                      <Select
-                        label="Search Outlet Name"
-                        placeholder="Type outlet name to change location..."
-                        searchable
-                        clearable
-                        nothingFoundMessage="No outlet found"
-                        data={bulkDoAddressOptions}
-                        value={activeDraft.matched_address_id}
-                        onChange={(addrId) => {
-                          const found = bulkDoSavedAddresses.find((a) => a.id === addrId);
-                          if (found) {
-                            updateActiveDraft({
-                              matched_address_id: found.id,
-                              location_name: found.location_name,
-                              postal_code: found.postal_code,
-                              delivery_address: found.address,
-                              buyer_details: {
-                                ...(activeDraft.buyer_details || {}),
-                                address_id: found.id,
-                                location_name: found.location_name,
-                                postal_code: found.postal_code,
-                                delivery_address: found.address,
-                              },
-                            });
-                            setIsChangingBulkDoLocation(false);
-                          }
-                        }}
-                      />
-                    )}
-
-                    <TextInput
-                      label="Buyer / Chain"
-                      value={
-                        activeDraft.buyer_details?.chain_name ||
-                        activeDraft.buyer_name ||
-                        "-"
-                      }
-                      readOnly
-                    />
-
-                    <Group gap="xs" wrap="nowrap" align="flex-end">
-                      <TextInput
-                        flex={1}
-                        label="Location / Outlet Name"
-                        value={activeDraft.location_name || "-"}
-                        readOnly
-                      />
-                      <TextInput
-                        w={110}
-                        label="Postal Code"
-                        value={activeDraft.postal_code || "-"}
-                        readOnly
-                      />
-                    </Group>
-
-                    <Textarea
-                      label="Delivery Address"
-                      rows={2}
-                      value={activeDraft.delivery_address || "-"}
-                      readOnly
-                    />
-
-                    {flowMode === "final_to_finance" && (
-                      <Textarea
-                        label="Billing Address"
-                        placeholder="Enter billing address (required for INV)"
-                        required
-                        error={
-                          !activeDraft.billing_address.trim()
-                            ? "Billing address is required for Invoice"
-                            : undefined
-                        }
-                        rows={2}
-                        value={activeDraft.billing_address}
-                        onChange={(e) =>
-                          updateActiveDraft({
-                            billing_address: e.currentTarget.value,
-                            buyer_details: {
-                              ...(activeDraft.buyer_details || {}),
-                              billing_address: e.currentTarget.value,
-                            },
-                          })
-                        }
-                      />
-                    )}
-
-                    <Divider />
-
-                    <Group justify="space-between">
-                      <Text size="xs" c="dimmed">
-                        Total DO Qty
-                      </Text>
-                      <Text size="sm" fw={700}>
-                        {(() => {
-                          const totalEa = activeDraft.items.reduce(
-                            (sum, l) => sum + (Number(l.qty) || 0),
-                            0
-                          );
-                          const totalCtn = activeDraft.items.reduce((sum, l) => {
-                            const q = Number(l.qty) || 0;
-                            const p = Number(l.packing) || 1;
-                            return sum + (p > 0 ? q / p : q);
-                          }, 0);
-                          const ctnFmt = Number.isInteger(totalCtn)
-                            ? String(totalCtn)
-                            : totalCtn.toFixed(2);
-                          return `${totalEa} EA | ${ctnFmt} CTN`;
-                        })()}
-                      </Text>
-                    </Group>
-                  </Stack>
-                </ScrollArea>
-
-                <Divider orientation="vertical" />
-
-                {/* Column 2 (Right): Delivery Order Items Table + Sticky Totals Bar (matching Generate DO & INV) */}
-                <Box
-                  flex={1}
-                  miw={0}
-                  mih={0}
-                  style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}
-                >
-                  <Group justify="space-between" align="center" mb="xs">
-                    <Text size="sm" fw={600}>
-                      Delivery Order Items ({activeDraft.items.length})
-                    </Text>
-                    <Group gap="xs">
-                      <Button
-                        size="xs"
-                        variant="default"
-                        onClick={() =>
-                          updateActiveDraft({
-                            items: activeDraft.original_items.map((it) => ({ ...it })),
-                          })
-                        }
-                      >
-                        Reset to PO
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="default"
-                        leftSection={<IconPlus size={14} />}
-                        onClick={() =>
-                          updateActiveDraft({
-                            items: [
-                              ...activeDraft.items,
-                              { ...createEmptyLine(), tax_type: "SR9" as const },
-                            ],
-                          })
-                        }
-                      >
-                        Add Line
-                      </Button>
-                    </Group>
-                  </Group>
-
-                  <Box
-                    flex={1}
-                    mih={0}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      border: "1px solid var(--mantine-color-default-border)",
-                      borderRadius: "var(--mantine-radius-default)",
-                      overflow: "hidden",
-                    }}
-                  >
-                    <ScrollArea flex={1} mih={0}>
-                      <Table highlightOnHover>
-                        <Table.Thead>
-                          <Table.Tr>
-                            <Table.Th w={110}>SKU</Table.Th>
-                            <Table.Th>Description</Table.Th>
-                            <Table.Th w={85}>Qty</Table.Th>
-                            <Table.Th w={75}>Packing</Table.Th>
-                            <Table.Th w={90}>Unit Price</Table.Th>
-                            <Table.Th w={95}>Tax Code</Table.Th>
-                            <Table.Th w={150}>Remark</Table.Th>
-                            <Table.Th w={40} />
-                          </Table.Tr>
-                        </Table.Thead>
-                        <Table.Tbody>
-                          {activeDraft.items.map((it, itemIdx) => (
-                            <Table.Tr key={`${it.sku}-${itemIdx}`}>
-                              <Table.Td>
-                                <TextInput
-                                  size="xs"
-                                  value={it.sku}
-                                  onChange={(e) => {
-                                    const val = e.currentTarget.value;
-                                    const nextItems = activeDraft.items.map((x, j) =>
-                                      j === itemIdx ? { ...x, sku: val } : x
-                                    );
-                                    updateActiveDraft({ items: nextItems });
-                                  }}
-                                />
-                              </Table.Td>
-                              <Table.Td>
-                                <TextInput
-                                  size="xs"
-                                  value={it.product_name}
-                                  onChange={(e) => {
-                                    const val = e.currentTarget.value.toUpperCase();
-                                    const nextItems = activeDraft.items.map((x, j) =>
-                                      j === itemIdx ? { ...x, product_name: val } : x
-                                    );
-                                    updateActiveDraft({ items: nextItems });
-                                  }}
-                                />
-                              </Table.Td>
-                              <Table.Td>
-                                <NumberInput
-                                  size="xs"
-                                  min={0}
-                                  hideControls
-                                  rightSection={
-                                    <Text size="xs" c="dimmed">
-                                      EA
-                                    </Text>
-                                  }
-                                  rightSectionWidth={28}
-                                  rightSectionPointerEvents="none"
-                                  value={it.qty}
-                                  onChange={(v) => {
-                                    const nextItems = activeDraft.items.map((x, j) =>
-                                      j === itemIdx ? { ...x, qty: Number(v) || 0 } : x
-                                    );
-                                    updateActiveDraft({ items: nextItems });
-                                  }}
-                                />
-                              </Table.Td>
-                              <Table.Td>
-                                <NumberInput
-                                  size="xs"
-                                  min={0}
-                                  hideControls
-                                  value={it.packing ?? (it.sku?.trim() ? 1 : 0)}
-                                  onChange={(v) => {
-                                    const nextItems = activeDraft.items.map((x, j) =>
-                                      j === itemIdx
-                                        ? { ...x, packing: Math.max(0, Number(v) || 0) }
-                                        : x
-                                    );
-                                    updateActiveDraft({ items: nextItems });
-                                  }}
-                                />
-                              </Table.Td>
-                              <Table.Td>
-                                <NumberInput
-                                  size="xs"
-                                  min={0}
-                                  decimalScale={4}
-                                  hideControls
-                                  value={it.unit_price ?? 0}
-                                  onChange={(v) => {
-                                    const nextItems = activeDraft.items.map((x, j) =>
-                                      j === itemIdx
-                                        ? { ...x, unit_price: Number(v) || 0 }
-                                        : x
-                                    );
-                                    updateActiveDraft({ items: nextItems });
-                                  }}
-                                />
-                              </Table.Td>
-                              <Table.Td>
-                                <Select
-                                  size="xs"
-                                  data={[
-                                    { value: "SR9", label: "SR9" },
-                                    { value: "SR9i", label: "SR9i" },
-                                    { value: "ZR", label: "ZR" },
-                                  ]}
-                                  value={
-                                    it.tax_type ||
-                                    ((it.sku || "").toUpperCase().includes("BCRS") ||
-                                    (it.product_name || "").toUpperCase().includes("BCRS")
-                                      ? "ZR"
-                                      : "SR9")
-                                  }
-                                  onChange={(val) => {
-                                    const nextItems = activeDraft.items.map((x, j) =>
-                                      j === itemIdx
-                                        ? {
-                                            ...x,
-                                            tax_type: (val === "SR9i" || val === "ZR"
-                                              ? val
-                                              : "SR9") as "SR9" | "SR9i" | "ZR",
-                                          }
-                                        : x
-                                    );
-                                    updateActiveDraft({ items: nextItems });
-                                  }}
-                                />
-                              </Table.Td>
-                              <Table.Td>
-                                <TextInput
-                                  size="xs"
-                                  placeholder="Line remark"
-                                  value={it.remark || ""}
-                                  onChange={(e) => {
-                                    const val = e.currentTarget.value;
-                                    const nextItems = activeDraft.items.map((x, j) =>
-                                      j === itemIdx ? { ...x, remark: val } : x
-                                    );
-                                    updateActiveDraft({ items: nextItems });
-                                  }}
-                                />
-                              </Table.Td>
-                              <Table.Td>
-                                <ActionIcon
-                                  size="sm"
-                                  variant="subtle"
-                                  color="gray"
-                                  aria-label="Delete line"
-                                  onClick={() => {
-                                    const nextItems = activeDraft.items.filter(
-                                      (_, j) => j !== itemIdx
-                                    );
-                                    updateActiveDraft({ items: nextItems });
-                                  }}
-                                >
-                                  <IconTrash size={15} stroke={1.6} />
-                                </ActionIcon>
-                              </Table.Td>
-                            </Table.Tr>
-                          ))}
-                        </Table.Tbody>
-                      </Table>
-                    </ScrollArea>
-
-                    {/* Sticky Bottom Totals Bar matching Invoice */}
-                    {(() => {
-                      let totalTaxable = 0;
-                      let totalZeroTax = 0;
-                      let totalTax = 0;
-                      for (const item of activeDraft.items) {
-                        const q = Number(item.qty || 0);
-                        const amt = Number(item.unit_price || 0) * q;
-                        const t = item.tax_type || "SR9";
-                        if (t === "ZR") {
-                          totalZeroTax += amt;
-                        } else if (t === "SR9i") {
-                          const taxable = amt / 1.09;
-                          totalTaxable += taxable;
-                          totalTax += amt - taxable;
-                        } else {
-                          totalTaxable += amt;
-                          totalTax += amt * 0.09;
-                        }
-                      }
-                      const subtotal = totalTaxable + totalZeroTax;
-                      const totalAmount = subtotal + totalTax;
-                      const hasZeroTaxItems = activeDraft.items.some(
-                        (i) => (i.tax_type || "SR9") === "ZR"
-                      );
-
-                      return (
-                        <Group
-                          justify="flex-end"
-                          align="center"
-                          px="md"
-                          py="xs"
-                          bg="var(--mantine-color-body)"
-                          style={{
-                            borderTop: "1px solid var(--mantine-color-default-border)",
-                            flexShrink: 0,
-                          }}
-                        >
-                          <Group gap="lg">
-                            <Text size="xs" c="dimmed">
-                              Taxable:{" "}
-                              <Text
-                                span
-                                fw={600}
-                                c="var(--mantine-color-text)"
-                                style={{ fontVariantNumeric: "tabular-nums" }}
-                              >
-                                ${totalTaxable.toFixed(2)}
-                              </Text>
-                            </Text>
-                            {hasZeroTaxItems && (
-                              <Text size="xs" c="dimmed">
-                                Zero-Rated:{" "}
-                                <Text
-                                  span
-                                  fw={600}
-                                  c="var(--mantine-color-text)"
-                                  style={{ fontVariantNumeric: "tabular-nums" }}
-                                >
-                                  ${totalZeroTax.toFixed(2)}
-                                </Text>
-                              </Text>
-                            )}
-                            <Text size="xs" c="dimmed">
-                              Subtotal:{" "}
-                              <Text
-                                span
-                                fw={600}
-                                c="var(--mantine-color-text)"
-                                style={{ fontVariantNumeric: "tabular-nums" }}
-                              >
-                                ${subtotal.toFixed(2)}
-                              </Text>
-                            </Text>
-                            <Text size="xs" c="dimmed">
-                              GST (9%):{" "}
-                              <Text
-                                span
-                                fw={600}
-                                c="var(--mantine-color-text)"
-                                style={{ fontVariantNumeric: "tabular-nums" }}
-                              >
-                                ${totalTax.toFixed(2)}
-                              </Text>
-                            </Text>
-                            <Text size="sm" fw={700} style={{ fontVariantNumeric: "tabular-nums" }}>
-                              Total: ${totalAmount.toFixed(2)}
-                            </Text>
-                          </Group>
-                        </Group>
-                      );
-                    })()}
-                  </Box>
-                </Box>
-              </Flex>
-
-              <Divider my="sm" />
-
-              <Group justify="space-between" align="center">
-                <Checkbox
-                  label="I have checked the order items"
-                  checked={activeDraft.checked}
-                  onChange={(e) =>
-                    updateActiveDraft({ checked: e.currentTarget.checked })
-                  }
-                />
-                <Group gap="sm">
-                  <Button
-                    variant="default"
-                    onClick={() => setBulkDoDrafts([])}
-                  >
-                    Cancel
-                  </Button>
-                <Button
-                  variant="light"
-                  loading={bulkSaveDraftDoMutation.isPending}
-                  onClick={() => bulkSaveDraftDoMutation.mutate(bulkDoDrafts)}
-                >
-                  Save Draft DO
-                </Button>
-                <Button
-                  loading={bulkGenerateDoMutation.isPending}
-                  disabled={!allChecked || !allHaveDo || !allHaveBilling}
-                  onClick={() => bulkGenerateDoMutation.mutate(bulkDoDrafts)}
-                >
-                  {flowMode === "final_to_finance"
-                    ? "Generate DO & INV"
-                    : "Save Delivery Orders"}
-                </Button>
-                </Group>
-              </Group>
-            </>
+      {/* Bulk Generate DO's & INV's Modal (UnifiedOrderFormModal) */}
+      {(() => {
+        const activeDraft = bulkDoDrafts[bulkDoActiveIdx] || bulkDoDrafts[0];
+        if (!activeDraft) return null;
+        const allChecked = bulkDoDrafts.every((d) => d.checked);
+        const allHaveDo = bulkDoDrafts.every((d) => Boolean(d.do_number.trim()));
+        const allHaveBilling =
+          flowMode !== "final_to_finance" ||
+          bulkDoDrafts.every((d) => Boolean(d.billing_address.trim()));
+        const updateActiveDraft = (patch: Partial<typeof activeDraft>) => {
+          setBulkDoDrafts((prev) =>
+            prev.map((d, i) => (i === bulkDoActiveIdx ? { ...d, ...patch } : d))
           );
-        })()}
-      </Modal>
+        };
+        return (
+          <UnifiedOrderFormModal
+            key={`${activeDraft.doc_number}-${bulkDoActiveIdx}-${bulkDoResetTick}`}
+            opened={bulkDoDrafts.length > 0}
+            onClose={() => {
+              if (!bulkSaveDraftDoMutation.isPending && !bulkGenerateDoMutation.isPending) {
+                setBulkDoDrafts([]);
+              }
+            }}
+            title={
+              flowMode === "final_to_finance"
+                ? `Generate DO's & INV's (${bulkDoDrafts.length} Orders)`
+                : `Generate Delivery Orders (${bulkDoDrafts.length} Orders)`
+            }
+            submitLabel={
+              flowMode === "final_to_finance"
+                ? "Generate DO & INV"
+                : "Save Delivery Orders"
+            }
+            submitLoading={bulkGenerateDoMutation.isPending}
+            submitDisabledOverride={!allChecked || !allHaveDo || !allHaveBilling}
+            showDoNumber
+            doNumberLabel="DO & INV Number"
+            doNumberRequired
+            doNumberDisabled
+            showPoFields
+            lockAccount
+            buyers={unifiedBuyers}
+            catalogProducts={unifiedCatalogProducts}
+            getCatalogPrice={getUnifiedCatalogPrice}
+            initialValue={bulkInitialValue}
+            headerNotice={
+              <Group justify="space-between" align="center" mb={4}>
+                {bulkDoDrafts.length > 1 ? (
+                  <Group gap={4} align="center">
+                    <ActionIcon
+                      size="sm"
+                      variant="default"
+                      radius="xl"
+                      aria-label="Previous order"
+                      disabled={bulkDoActiveIdx === 0}
+                      onClick={() => {
+                        setIsChangingBulkDoLocation(false);
+                        setBulkDoActiveIdx((i) => Math.max(0, i - 1));
+                      }}
+                    >
+                      <IconChevronLeft size={14} />
+                    </ActionIcon>
+                    <Text size="xs" fw={700} px={6}>
+                      Order {bulkDoActiveIdx + 1} of {bulkDoDrafts.length}
+                    </Text>
+                    <ActionIcon
+                      size="sm"
+                      variant="default"
+                      radius="xl"
+                      aria-label="Next order"
+                      disabled={bulkDoActiveIdx >= bulkDoDrafts.length - 1}
+                      onClick={() => {
+                        setIsChangingBulkDoLocation(false);
+                        setBulkDoActiveIdx((i) => Math.min(bulkDoDrafts.length - 1, i + 1));
+                      }}
+                    >
+                      <IconChevronRight size={14} />
+                    </ActionIcon>
+                  </Group>
+                ) : (
+                  <Text size="xs" fw={600}>
+                    Order 1 of 1
+                  </Text>
+                )}
+                <Text size="xs" c="dimmed">
+                  {bulkDoDrafts.filter((d) => d.checked).length}/{bulkDoDrafts.length} checked
+                </Text>
+              </Group>
+            }
+            rightHeaderExtra={
+              <Button
+                size="xs"
+                variant="default"
+                onClick={() => {
+                  updateActiveDraft({ items: activeDraft.original_items });
+                  setBulkDoResetTick((t) => t + 1);
+                }}
+              >
+                Reset to PO
+              </Button>
+            }
+            footerLeft={
+              <Checkbox
+                label="I have checked the order items"
+                checked={activeDraft.checked}
+                onChange={(e) => updateActiveDraft({ checked: e.currentTarget.checked })}
+              />
+            }
+            extraFooterActions={
+              <Button
+                size="xs"
+                variant="light"
+                loading={bulkSaveDraftDoMutation.isPending}
+                onClick={() => bulkSaveDraftDoMutation.mutate(bulkDoDrafts)}
+              >
+                Save Draft DO
+              </Button>
+            }
+            onValueChange={(val) => {
+              const delivMs = val.delivery_date
+                ? new Date(`${val.delivery_date}T00:00:00+08:00`).getTime()
+                : activeDraft.delivery_date;
+              updateActiveDraft({
+                delivery_date: delivMs,
+                location_name: val.location_name,
+                delivery_address: val.delivery_address,
+                postal_code: val.postal_code,
+                billing_address: val.billing_address,
+                matched_address_id: val.address_id || activeDraft.matched_address_id,
+                items: val.items.map((it) => ({
+                  sku: it.sku,
+                  product_name: it.product_name,
+                  uom: "EA",
+                  packing: it.packing ?? undefined,
+                  qty: it.qty,
+                  unit_price: it.unit_price,
+                  tax_type: it.tax_type,
+                  remark: it.remark || undefined,
+                  remarks: it.remarks.length > 0 ? it.remarks : undefined,
+                })),
+              });
+            }}
+            onSubmit={() => bulkGenerateDoMutation.mutate(bulkDoDrafts)}
+          />
+        );
+      })()}
+
 
       {/* Unified Generate / Edit Delivery Order Modal */}
       <UnifiedOrderFormModal

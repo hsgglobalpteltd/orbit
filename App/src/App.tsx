@@ -14,13 +14,13 @@ import { APP_REGISTRY, type AppRegistryItem } from './core/types/auth';
 import { flushOaOutbox, syncOaFulfillmentVersions } from './core/lib/offlineQueue';
 
 const App2Picker = lazy(() =>
-  import('./apps/app2-Picker').then((m) => ({ default: m.App2Picker }))
+  import('./apps/Picker-App').then((m) => ({ default: m.App2Picker }))
 );
 const App3Driver = lazy(() =>
-  import('./apps/app3-Driver').then((m) => ({ default: m.App3Driver }))
+  import('./apps/Driver-App').then((m) => ({ default: m.App3Driver }))
 );
 const TiktokApp = lazy(() =>
-  import('./apps/tiktok').then((m) => ({ default: m.TiktokApp }))
+  import('./apps/Tiktok-App').then((m) => ({ default: m.TiktokApp }))
 );
 
 const PageLoader: React.FC = () => (
@@ -43,13 +43,13 @@ export const App: React.FC = () => {
     try {
       const path = window.location.pathname;
       if (path.startsWith('/picker')) {
-        return APP_REGISTRY.find((a) => a.moduleCode === 'app2-Picker') || null;
+        return APP_REGISTRY.find((a) => a.moduleCode === 'Picker-App') || null;
       }
       if (path.startsWith('/driver')) {
-        return APP_REGISTRY.find((a) => a.moduleCode === 'app3-Driver') || null;
+        return APP_REGISTRY.find((a) => a.moduleCode === 'Driver-App') || null;
       }
       if (path.startsWith('/tiktok')) {
-        return APP_REGISTRY.find((a) => a.moduleCode === 'tiktok') || null;
+        return APP_REGISTRY.find((a) => a.moduleCode === 'Tiktok-App') || null;
       }
       const saved = sessionStorage.getItem('ib_active_app_code');
       if (saved) {
@@ -142,21 +142,21 @@ export const App: React.FC = () => {
   }
 
   if (effectiveApp) {
-    if (effectiveApp.moduleCode === 'app2-Picker') {
+    if (effectiveApp.moduleCode === 'Picker-App') {
       return (
         <Suspense fallback={<PageLoader />}>
           <App2Picker onBack={handleBackToHub} />
         </Suspense>
       );
     }
-    if (effectiveApp.moduleCode === 'app3-Driver') {
+    if (effectiveApp.moduleCode === 'Driver-App') {
       return (
         <Suspense fallback={<PageLoader />}>
           <App3Driver onBack={handleBackToHub} />
         </Suspense>
       );
     }
-    if (effectiveApp.moduleCode === 'tiktok') {
+    if (effectiveApp.moduleCode === 'Tiktok-App') {
       return (
         <Suspense fallback={<PageLoader />}>
           <TiktokApp onBack={handleBackToHub} />

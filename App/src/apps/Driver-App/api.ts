@@ -4,7 +4,7 @@ import {
   oaMutationFetch,
   readOaSnapshot,
 } from '../../core/lib/offlineQueue';
-import { compressImageToDataUrl } from '../app2-Picker/api';
+import { compressImageToDataUrl } from '../Picker-App/api';
 
 export { compressImageToDataUrl };
 

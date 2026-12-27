@@ -15,6 +15,8 @@ export interface BuyerPriceSheetRecord {
   created_at: number;
   updated_at: number;
   buyer_id: string | null;
+  chain_id?: string;
+  chain_name?: string;
 }
 
 export interface PriceLogEntry {
@@ -182,6 +184,8 @@ buyerListingRoutes.post("/sheets", async (c) => {
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const buyerIds = parseBuyerIds(body);
   const buyerId = buyerIds[0] || null;
+  const chainId = typeof body.chain_id === "string" ? body.chain_id.trim() : "";
+  const chainName = typeof body.chain_name === "string" ? body.chain_name.trim() : "";
   const description = typeof body.description === "string" ? body.description.trim() : "";
 
   if (!name) {
@@ -197,6 +201,8 @@ buyerListingRoutes.post("/sheets", async (c) => {
       name,
       buyer_id: buyerId,
       buyer_ids: buyerIds,
+      chain_id: chainId,
+      chain_name: chainName,
       description,
       created_at: now,
       updated_at: now,
@@ -215,6 +221,8 @@ buyerListingRoutes.patch("/sheets/:id", async (c) => {
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const buyerIds = parseBuyerIds(body);
   const buyerId = buyerIds[0] || null;
+  const chainId = typeof body.chain_id === "string" ? body.chain_id.trim() : "";
+  const chainName = typeof body.chain_name === "string" ? body.chain_name.trim() : "";
   const description = typeof body.description === "string" ? body.description.trim() : "";
 
   if (!name) {
@@ -228,6 +236,8 @@ buyerListingRoutes.patch("/sheets/:id", async (c) => {
       name,
       buyer_id: buyerId,
       buyer_ids: buyerIds,
+      chain_id: chainId,
+      chain_name: chainName,
       description,
       updated_at: Date.now(),
     },
@@ -320,8 +330,8 @@ buyerListingRoutes.post("/items/batch", async (c) => {
 
   const now = Date.now();
   const records = itemsInput.map((item, idx) => {
-    const productSku = String(item.product_sku || "").trim();
-    const productName = String(item.product_name || "").trim();
+    const productSku = String(item.product_sku || "").trim().toUpperCase();
+    const productName = String(item.product_name || "").trim().toUpperCase();
     const listingType = String(item.listing_type || "Permanent").trim();
     const costPrice = toNullableNumber(item.cost_price);
     const buyerPrice = toNullableNumber(item.buyer_price);
@@ -456,9 +466,9 @@ async function resolveCatalogProductId(
 buyerListingRoutes.post("/items", async (c) => {
   const body = await readJsonBody(c);
   const sheetId = typeof body.sheet_id === "string" ? body.sheet_id.trim() : "";
-  const productSku = typeof body.product_sku === "string" ? body.product_sku.trim() : "";
-  const productName = typeof body.product_name === "string" ? body.product_name.trim() : "";
-  const buyerSku = typeof body.buyer_sku === "string" ? body.buyer_sku.trim() : "";
+  const productSku = typeof body.product_sku === "string" ? body.product_sku.trim().toUpperCase() : "";
+  const productName = typeof body.product_name === "string" ? body.product_name.trim().toUpperCase() : "";
+  const buyerSku = typeof body.buyer_sku === "string" ? body.buyer_sku.trim().toUpperCase() : "";
   const uom = typeof body.uom === "string" && body.uom.trim() ? body.uom.trim() : "CTN";
   const packSize = typeof body.pack_size === "string" ? body.pack_size.trim() : "";
   const listingType =
@@ -529,9 +539,9 @@ buyerListingRoutes.post("/quick-register", async (c) => {
   const body = await readJsonBody(c);
   const buyerId = typeof body.buyer_id === "string" ? body.buyer_id.trim() : "";
   const buyerName = typeof body.buyer_name === "string" ? body.buyer_name.trim() : "";
-  const productSku = typeof body.product_sku === "string" ? body.product_sku.trim() : "";
-  const productName = typeof body.product_name === "string" ? body.product_name.trim() : "";
-  const buyerSku = typeof body.buyer_sku === "string" ? body.buyer_sku.trim() : "";
+  const productSku = typeof body.product_sku === "string" ? body.product_sku.trim().toUpperCase() : "";
+  const productName = typeof body.product_name === "string" ? body.product_name.trim().toUpperCase() : "";
+  const buyerSku = typeof body.buyer_sku === "string" ? body.buyer_sku.trim().toUpperCase() : "";
   const uom = typeof body.uom === "string" && body.uom.trim() ? body.uom.trim() : "CTN";
   const packSize = typeof body.pack_size === "string" ? body.pack_size.trim() : "";
   const listingType =
@@ -591,11 +601,14 @@ buyerListingRoutes.post("/quick-register", async (c) => {
       filters: { sheet_id: targetSheet.id },
     })) || [];
 
-  const existingMatch = existingItems.find(
-    (it) =>
-      it.product_sku.trim().toUpperCase() === productSku.toUpperCase() ||
-      (buyerSku && it.buyer_sku && it.buyer_sku.trim().toUpperCase() === buyerSku.toUpperCase())
-  );
+  const existingMatch = existingItems.find((it) => {
+    const itBuyerSku = String(it.buyer_sku || "").trim().toUpperCase();
+    const itProdSku = String(it.product_sku || "").trim().toUpperCase();
+    if (buyerSku) {
+      return itBuyerSku === buyerSku.toUpperCase();
+    }
+    return !itBuyerSku && itProdSku === productSku.toUpperCase();
+  });
 
   if (existingMatch) {
     return c.json({
@@ -692,10 +705,10 @@ buyerListingRoutes.patch("/items/:id", async (c) => {
       : existing.product_sku;
   const productName =
     typeof body.product_name === "string" && body.product_name.trim()
-      ? body.product_name.trim()
-      : existing.product_name;
+      ? body.product_name.trim().toUpperCase()
+      : String(existing.product_name || "").toUpperCase();
   const buyerSku =
-    typeof body.buyer_sku === "string" ? body.buyer_sku.trim() : existing.buyer_sku;
+    typeof body.buyer_sku === "string" ? body.buyer_sku.trim().toUpperCase() : String(existing.buyer_sku || "").toUpperCase();
   const uom =
     typeof body.uom === "string" && body.uom.trim() ? body.uom.trim() : existing.uom;
   const packSize =
@@ -717,10 +730,16 @@ buyerListingRoutes.patch("/items/:id", async (c) => {
     "market_price" in body ? toNullableNumber(body.market_price) : existing.market_price;
 
   const now = Date.now();
+  const statusChanged = status !== String(existing.status || "active").trim().toLowerCase();
+  const logAction = statusChanged
+    ? status === "delisted"
+      ? "SKU Delisted"
+      : "SKU Re-Listed"
+    : "Price / Item Updated";
   const nextLogs: PriceLogEntry[] = [
     ...parsePriceLogs(existing.price_logs),
     {
-      action: "Price / Item Updated",
+      action: logAction,
       cost_price: costPrice,
       buyer_price: buyerPrice,
       market_price: marketPrice,

@@ -123,7 +123,7 @@ function loadDraftFromStorage(): LetterheadDraft {
 export function LetterheadPage() {
   const queryClient = useQueryClient();
   const user = getStoredUser();
-  const canEdit = getPagePermission(user, "/documents/letterhead") === "edit";
+  const canEdit = getPagePermission(user, "/document/generate-letter") === "edit";
 
   const [draft, setDraft] = useState<LetterheadDraft>(() => loadDraftFromStorage());
   const [importing, setImporting] = useState(false);

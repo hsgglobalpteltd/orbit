@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import {
   cachedKvValue,
   cachedTableMirror,
+  generateNextBuyerAddressId,
   invalidateKvKeys,
   invalidateTableCache,
   supabasePagedQuery,
@@ -718,7 +719,7 @@ buyersRoutes.post("/addresses", async (c) => {
   }
 
   const now = Date.now();
-  const id = `ADDR-${now.toString(36).toUpperCase()}`;
+  const id = await generateNextBuyerAddressId(c.env);
   const created = await supabaseQuery<BuyerAddressRecord>(c.env, "buyer_addresses", {
     method: "POST",
     body: {

@@ -21,6 +21,7 @@ import {
 import type { AppEnv } from "./users";
 import { resolveSessionAccount } from "./auth";
 import { warehouseTxRoutes } from "./warehouse-tx";
+import { createUnifiedInvoice, generateOrbitInvNumber } from "../lib/invoice-helpers";
 
 export const warehouseRoutes = new Hono<AppEnv>();
 warehouseRoutes.route("/", warehouseTxRoutes);
@@ -2305,20 +2306,83 @@ warehouseRoutes.post("/tiktok-outputs/:id/invoice", async (c) => {
     fileUrl = mergedProofs[0].url;
   }
 
+  const invNum =
+    body.invoice_number !== undefined ? String(body.invoice_number).trim() : existing.invoice_number;
+  const invAmt =
+    body.invoice_amount !== undefined ? Number(body.invoice_amount) || 0 : existing.invoice_amount;
+
   const updated = await supabaseQuery<TiktokOutputRow>(c.env, "tiktok_orders_output", {
     method: "PATCH",
     filters: { id },
     body: {
-      invoice_number:
-        body.invoice_number !== undefined ? String(body.invoice_number).trim() : existing.invoice_number,
-      invoice_amount:
-        body.invoice_amount !== undefined ? Number(body.invoice_amount) || 0 : existing.invoice_amount,
+      invoice_number: invNum,
+      invoice_amount: invAmt,
       invoice_file_url: fileUrl,
       payment_proof_urls: mergedProofs,
       updated_at: now,
     },
     single: true,
   });
+
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization")).catch(() => null);
+  const actor = String(account?.name || account?.email || "Admin");
+  const outItems = Array.isArray(existing.items) ? existing.items : [];
+  const monthMatch = String(existing.output_month || "").match(/^(\d{4})-(\d{2})$/);
+  const endOfMonthMs = monthMatch
+    ? new Date(
+        `${monthMatch[1]}-${monthMatch[2]}-${String(
+          new Date(Date.UTC(Number(monthMatch[1]), Number(monthMatch[2]), 0)).getUTCDate()
+        ).padStart(2, "0")}T23:59:59.000+08:00`
+      ).getTime()
+    : now;
+
+  const authShop = await supabaseQuery<{ buyer_id?: string }>(c.env, "tiktok_auth", {
+    select: "buyer_id",
+    filters: { seller_name: existing.shop_name },
+    limit: 1,
+    single: true,
+  }).catch(() => null);
+  const shopBuyerId = String(authShop?.buyer_id || "").trim();
+  const shopBuyer = shopBuyerId
+    ? await supabaseQuery<{ company_code?: string; buyer_name?: string; payment_terms_days?: number }>(
+        c.env,
+        "buyer_registries",
+        {
+          select: "company_code,buyer_name,payment_terms_days",
+          filters: { id: shopBuyerId },
+          limit: 1,
+          single: true,
+        }
+      ).catch(() => null)
+    : null;
+
+  await createUnifiedInvoice(c.env, {
+    inv_number: generateOrbitInvNumber(),
+    million_inv_number: invNum,
+    buyer_details: {
+      buyer_id: shopBuyerId,
+      company_code: shopBuyer?.company_code || (shopBuyerId ? "" : "CASH"),
+      buyer_name: shopBuyer?.buyer_name || existing.shop_name || "TikTok Shop",
+      payment_terms_days: shopBuyer?.payment_terms_days || 0,
+    },
+    source: "TikTok",
+    inv_date: endOfMonthMs,
+    bill_to: shopBuyer?.buyer_name || existing.shop_name || "TikTok Shop",
+    items: outItems.map((it) => ({
+      sku: String(it.sku || ""),
+      product_name: String(it.product_name || ""),
+      qty: Number(it.qty_ea || 0),
+      unit_price: Number((it as Record<string, unknown>).land_price || 0),
+      tax_type: "SR9i",
+    })),
+    created_by: actor,
+    links: [
+      {
+        ref_id: id,
+        allocated_amount: invAmt,
+      },
+    ],
+  }).catch((err) => console.error("createUnifiedInvoice (TikTok Output) failed:", err));
 
   return c.json({ ok: true, record: updated });
 });

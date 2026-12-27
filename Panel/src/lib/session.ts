@@ -69,10 +69,11 @@ export const PERMISSION_PAGES: Array<{ key: string; label: string; group: string
   { key: "/warehouse/dispose-record", label: "Dispose Record", group: "Warehouse" },
   { key: "/trade/supplier-listing", label: "Supplier Listing", group: "Trade" },
   { key: "/trade/listing", label: "Buyer Listing", group: "Trade" },
-  { key: "/documents", label: "Documents", group: "Documents" },
-  { key: "/documents/tax-invoices", label: "Tax Invoices", group: "Documents" },
-  { key: "/documents/credit-notes", label: "Credit Notes", group: "Documents" },
-  { key: "/documents/letterhead", label: "Letterhead", group: "Documents" },
+  { key: "/documents/tax-invoice", label: "Tax Invoice", group: "Documents" },
+  { key: "/documents/credit-note", label: "Credit Note", group: "Documents" },
+  { key: "/documents/debit-note", label: "Debit Note", group: "Documents" },
+  { key: "/document/file-directory", label: "Files Directory", group: "Documents" },
+  { key: "/document/generate-letter", label: "Generate Letter", group: "Documents" },
 ];
 
 export function getPagePermission(user: SessionUser | null, path: string): PermissionLevel {
@@ -80,15 +81,17 @@ export function getPagePermission(user: SessionUser | null, path: string): Permi
   if (path === "/" || path === "/account" || path === "/setting/account") return "edit";
   const normalized = path.startsWith("/trade/registry")
     ? "/trade/registry/buyers"
-    : path === "/documents/letterhead"
-      ? "/documents/letterhead"
-      : path === "/documents/tax-invoices"
-        ? "/documents/tax-invoices"
-        : path === "/documents/credit-notes"
-          ? "/documents/credit-notes"
-          : path.startsWith("/documents")
-        ? "/documents"
-        : path;
+    : path === "/document/generate-letter" || path === "/documents/letterhead"
+      ? "/document/generate-letter"
+      : path === "/documents/tax-invoice" || path === "/documents/tax-invoices"
+        ? "/documents/tax-invoice"
+        : path === "/documents/credit-note" || path === "/documents/credit-notes"
+          ? "/documents/credit-note"
+          : path === "/documents/debit-note"
+            ? "/documents/debit-note"
+            : path === "/document/file-directory" || path.startsWith("/documents")
+              ? "/document/file-directory"
+              : path;
   if (path === "/settings" || path === "/setting/system") {
     return user.role === "Administrator" ||
       user.role === "Director" ||

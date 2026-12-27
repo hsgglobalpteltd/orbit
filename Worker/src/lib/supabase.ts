@@ -277,7 +277,6 @@ const TABLE_TO_MODULES: Record<string, SyncModule[]> = {
   consignment_sheets: ["consignment"],
   invoices: ["invoices"],
   credit_notes: ["invoices"],
-  accounting_docs: ["invoices"],
   catalog_products: ["catalog"],
   retail_products: ["catalog"],
   buyer_listing_items: ["catalog"],
@@ -429,4 +428,24 @@ export async function supabasePagedQuery<T = unknown>(
   const total = totalMatch ? parseInt(totalMatch[1], 10) : data.length;
 
   return { data: Array.isArray(data) ? data : [], total };
+}
+
+/**
+ * Generates the next sequential buyer address ID in `AID000001` format.
+ */
+export async function generateNextBuyerAddressId(env: SupabaseEnv): Promise<string> {
+  const rows = await supabaseQuery<Array<{ id: string }>>(env, "buyer_addresses", {
+    select: "id",
+    order: "id.desc",
+    limit: 50,
+  });
+  let maxNum = 0;
+  for (const row of rows || []) {
+    const m = /^AID(\d+)$/.exec(String(row.id || "").trim());
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return `AID${String(maxNum + 1).padStart(6, "0")}`;
 }

@@ -11,6 +11,7 @@ import type { AppEnv } from "./users";
 import { resolveSessionAccount } from "./auth";
 import { uploadPickerProofToR2 } from "./picker";
 import { resolveBuyerAddressLatLng } from "./orders-trade";
+import { createUnifiedInvoice, generateOrbitInvNumber } from "../lib/invoice-helpers";
 
 export interface ConsignmentSheetRecord {
   id: string;
@@ -1730,22 +1731,69 @@ consignmentRoutes.get("/inventory", async (c) => {
   const buyerId = c.req.query("buyer_id")?.trim();
   const outletId = c.req.query("outlet_id")?.trim();
 
-  const all = await cachedTableMirror<ConsignmentInventoryRecord[]>(
-    c.env,
-    "consignment_inventory",
-    async () =>
-      (await supabaseQuery<ConsignmentInventoryRecord[]>(c.env, "consignment_inventory", {
-        order: "updated_at.desc",
-        limit: 5000,
-      })) || []
-  );
+  const [all, addresses, chains, buyers] = await Promise.all([
+    cachedTableMirror<ConsignmentInventoryRecord[]>(
+      c.env,
+      "consignment_inventory",
+      async () =>
+        (await supabaseQuery<ConsignmentInventoryRecord[]>(c.env, "consignment_inventory", {
+          order: "updated_at.desc",
+          limit: 5000,
+        })) || []
+    ),
+    cachedTableMirror<Array<{ id: string; location_name?: string; full_address?: string; chain_id?: string | null }>>(
+      c.env,
+      "buyer_addresses",
+      async () =>
+        (await supabaseQuery<Array<{ id: string; location_name?: string; full_address?: string; chain_id?: string | null }>>(
+          c.env,
+          "buyer_addresses",
+          { select: "id,location_name,full_address,chain_id", limit: 5000 }
+        )) || []
+    ),
+    cachedTableMirror<Array<{ id: string; chain_name?: string }>>(
+      c.env,
+      "buyer_chains",
+      async () =>
+        (await supabaseQuery<Array<{ id: string; chain_name?: string }>>(c.env, "buyer_chains", {
+          select: "id,chain_name",
+          limit: 1000,
+        })) || []
+    ),
+    cachedTableMirror<Array<{ id: string; buyer_name?: string }>>(
+      c.env,
+      "buyer_registries",
+      async () =>
+        (await supabaseQuery<Array<{ id: string; buyer_name?: string }>>(
+          c.env,
+          "buyer_registries",
+          { select: "id,buyer_name", limit: 1000 }
+        )) || []
+    ),
+  ]);
 
-  const filtered = all.filter((r) => {
-    if (supplierId && r.supplier_id !== supplierId) return false;
-    if (buyerId && r.buyer_id !== buyerId) return false;
-    if (outletId && r.outlet_id !== outletId) return false;
-    return true;
-  });
+  const addrMap = new Map(addresses.map((a) => [a.id, a]));
+  const chainMap = new Map(chains.map((ch) => [ch.id, ch]));
+  const buyerMap = new Map(buyers.map((b) => [b.id, b]));
+
+  const filtered = all
+    .filter((r) => {
+      if (supplierId && r.supplier_id !== supplierId) return false;
+      if (buyerId && r.buyer_id !== buyerId) return false;
+      if (outletId && r.outlet_id !== outletId) return false;
+      return true;
+    })
+    .map((r) => {
+      const addr = r.outlet_id ? addrMap.get(r.outlet_id) : undefined;
+      const chain = addr?.chain_id ? chainMap.get(addr.chain_id) : undefined;
+      const buyer = r.buyer_id ? buyerMap.get(r.buyer_id) : undefined;
+      return {
+        ...r,
+        outlet_name: addr?.location_name || r.outlet_name,
+        delivery_address: addr?.full_address || r.delivery_address,
+        buyer_name: chain?.chain_name || buyer?.buyer_name || r.buyer_name,
+      };
+    });
   return c.json({ inventory: filtered });
 });
 
@@ -1993,8 +2041,9 @@ consignmentRoutes.post("/scan-sales/:id/invoice", async (c) => {
   );
   if (!existing) return c.json({ error: "Scan Sale not found." }, 404);
 
-  const invNumber =
-    String(body.inv_number || "").trim() || `INV-${existing.ss_number}`;
+  const orbitInvNumber = generateOrbitInvNumber();
+  const millionInv = String(body.million_inv_number || body.inv_number || "").trim();
+  const invNumber = millionInv || orbitInvNumber;
   const now = Date.now();
   const updated = await supabaseQuery<ConsignmentScanSaleRecord>(
     c.env,
@@ -2011,7 +2060,37 @@ consignmentRoutes.post("/scan-sales/:id/invoice", async (c) => {
       single: true,
     }
   );
+
+  const session = await resolveSessionAccount(c.env, c.req.header("Authorization")).catch(() => null);
+  const actor = String(session?.name || session?.email || "Admin");
+  const ssItems = Array.isArray(existing.items) ? existing.items : [];
+  await createUnifiedInvoice(c.env, {
+    inv_number: orbitInvNumber,
+    million_inv_number: millionInv,
+    buyer_details: {
+      buyer_id: existing.buyer_id,
+      buyer_name: existing.buyer_name,
+    },
+    source: "Consignment",
+    bill_to: existing.buyer_name,
+    items: ssItems.map((it) => ({
+      sku: String(it.sku || ""),
+      product_name: String(it.product_name || ""),
+      qty: Number(it.qty || 0),
+      unit_price: Number(it.unit_price || 0),
+      tax_type: "SR9",
+    })),
+    created_by: actor,
+    links: [
+      {
+        ref_id: existing.id,
+        allocated_amount: Number(existing.ss_total || 0),
+      },
+    ],
+  }).catch((err) => console.error("createUnifiedInvoice (Consignment) failed:", err));
+
   await invalidateTableCache(c.env, "consignment_scan_sales");
+  await invalidateTableCache(c.env, "invoices");
   return c.json({ scan_sale: updated });
 });
 
@@ -2039,7 +2118,23 @@ consignmentRoutes.post("/scan-sales/:id/revoke-invoice", async (c) => {
       single: true,
     }
   );
+
+  const invLinks =
+    (await supabaseQuery<Array<{ invoice_id: string }>>(c.env, "invoice_order_links", {
+      select: "invoice_id",
+      filters: { ref_id: id },
+    }).catch(() => [])) || [];
+  for (const lnk of invLinks) {
+    if (lnk.invoice_id) {
+      await supabaseQuery(c.env, "invoices", {
+        method: "DELETE",
+        filters: { id: lnk.invoice_id },
+      }).catch(() => {});
+    }
+  }
+
   await invalidateTableCache(c.env, "consignment_scan_sales");
+  await invalidateTableCache(c.env, "invoices");
   return c.json({ scan_sale: updated });
 });
 

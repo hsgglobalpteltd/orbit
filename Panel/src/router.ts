@@ -41,6 +41,7 @@ import {
 import { LetterheadPage } from "@/routes/documents/LetterheadPage";
 import { TaxInvoicesPage } from "@/routes/documents/TaxInvoicesPage";
 import { CreditNotesPage } from "@/routes/documents/CreditNotesPage";
+import { DebitNotesPage } from "@/routes/documents/DebitNotesPage";
 import { WarehouseInventoryPage } from "@/routes/warehouse/InventoryPage";
 import { WarehouseManageStockPage } from "@/routes/warehouse/ManageStockPage";
 import { WarehouseStockCardPage } from "@/routes/warehouse/StockCardPage";
@@ -255,26 +256,32 @@ const supplierListingRoute = createRoute({
 
 const documentsRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
-  path: "/documents",
+  path: "/document/file-directory",
   component: DocumentsPage,
 });
 
 const letterheadRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
-  path: "/documents/letterhead",
+  path: "/document/generate-letter",
   component: LetterheadPage,
 });
 
 const taxInvoicesRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
-  path: "/documents/tax-invoices",
+  path: "/documents/tax-invoice",
   component: TaxInvoicesPage,
 });
 
 const creditNotesRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
-  path: "/documents/credit-notes",
+  path: "/documents/credit-note",
   component: CreditNotesPage,
+});
+
+const debitNotesRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/documents/debit-note",
+  component: DebitNotesPage,
 });
 
 const companyDocumentsRoute = createRoute({
@@ -366,6 +373,7 @@ const routeTree = rootRoute.addChildren([
     documentsRoute,
     taxInvoicesRoute,
     creditNotesRoute,
+    debitNotesRoute,
     letterheadRoute,
     companyDocumentsRoute,
     personalDocumentsRoute,

@@ -18,5 +18,9 @@ bucket_name = "ib-storage"
 binding = "CACHE_KV"
 id = "e79e215324854f73b009c0ebc856696b"
 
+[[services]]
+binding = "IB_V2"
+service = "ib-v2"
+
 [triggers]
 crons = ["*/5 * * * *"]

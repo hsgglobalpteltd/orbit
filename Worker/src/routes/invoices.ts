@@ -17,14 +17,12 @@ invoicesRoutes.get("/", async (c) => {
   const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
   if (!account) return c.json({ error: "Unauthorized." }, 401);
 
-  const channel = String(c.req.query("channel") || "").trim();
-  const partyType = String(c.req.query("party_type") || "").trim();
+  const source = String(c.req.query("source") || "").trim();
   const companyCode = String(c.req.query("company_code") || "").trim();
   const millionStatus = String(c.req.query("million_status") || "").trim(); // pending | synced
 
   const filters: Record<string, string> = {};
-  if (channel && channel !== "All") filters.channel = channel;
-  if (partyType && partyType !== "All") filters.party_type = partyType;
+  if (source && source !== "All") filters.source = source;
   if (companyCode) filters.company_code = companyCode;
 
   const [rows, links] = await Promise.all([
@@ -38,6 +36,40 @@ invoicesRoutes.get("/", async (c) => {
     }),
   ]);
 
+  const refIds = Array.from(
+    new Set(
+      (links || [])
+        .map((l) => String(l.ref_id || "").trim())
+        .filter(Boolean)
+    )
+  );
+  const orderIds = refIds.filter((id) => !id.startsWith("TT") && !id.startsWith("TKO-") && !id.startsWith("RET") && !id.startsWith("B2C") && !id.startsWith("SS"));
+  const ttIds = refIds.filter((id) => id.startsWith("TKO-"));
+  const ordersMap = new Map<string, Record<string, unknown>>();
+  const ttMap = new Map<string, Record<string, unknown>>();
+  if (orderIds.length > 0) {
+    const ordRows =
+      (await supabaseQuery<Array<Record<string, unknown>>>(c.env, "orders_delivery", {
+        select: "doc_number,po_number,ref_document,channel,source",
+        rawParams: [`doc_number=in.(${orderIds.map((id) => `"${id}"`).join(",")})`],
+        limit: 1000,
+      }).catch(() => [])) || [];
+    for (const o of ordRows) {
+      ordersMap.set(String(o.doc_number || ""), o);
+    }
+  }
+  if (ttIds.length > 0) {
+    const ttRows =
+      (await supabaseQuery<Array<Record<string, unknown>>>(c.env, "tiktok_orders_output", {
+        select: "id,output_month,shop_name,invoice_file_url",
+        rawParams: [`id=in.(${ttIds.map((id) => `"${id}"`).join(",")})`],
+        limit: 500,
+      }).catch(() => [])) || [];
+    for (const t of ttRows) {
+      ttMap.set(String(t.id || ""), t);
+    }
+  }
+
   const linkMap = new Map<string, Array<Record<string, unknown>>>();
   for (const lnk of links || []) {
     const k = String(lnk.invoice_id || "");
@@ -45,11 +77,74 @@ invoicesRoutes.get("/", async (c) => {
     linkMap.get(k)!.push(lnk);
   }
 
-  let list = (rows || []).map((r) => ({
-    ...r,
-    display_number: formatInvoiceDisplay(r.inv_number, r.million_inv_number),
-    links: linkMap.get(r.id) || [],
-  }));
+  let list = (rows || []).map((r) => {
+    const rowLinks = linkMap.get(r.id) || [];
+    const refDocs: Array<{
+      kind: string;
+      label: string;
+      doc_number?: string;
+      ref_id: string;
+      doc_type?: string;
+    }> = [];
+    for (const lnk of rowLinks) {
+      const refId = String(lnk.ref_id || "").trim();
+      const doNo = String(lnk.do_number || "").trim();
+      const ord = ordersMap.get(refId);
+      if (ord) {
+        const refDoc = (ord.ref_document || {}) as Record<string, unknown>;
+        const poNo = String(ord.po_number || "").trim();
+        const ordDo = String(refDoc.do_number || doNo || "").trim();
+        const gdnNo = String(refDoc.gdn_number || "").trim();
+        if (poNo) {
+          refDocs.push({
+            kind: "PO",
+            label: "PO",
+            doc_number: poNo,
+            ref_id: refId,
+            doc_type: refDoc.po_original_url || refDoc.po_snapshot_urls ? "ORIGINAL_PO" : "PO",
+          });
+        }
+        if (ordDo) {
+          refDocs.push({
+            kind: "DO",
+            label: "DO",
+            doc_number: ordDo,
+            ref_id: refId,
+            doc_type: "DO",
+          });
+        }
+        if (gdnNo) {
+          refDocs.push({
+            kind: "GDN",
+            label: "GDN",
+            doc_number: gdnNo,
+            ref_id: refId,
+            doc_type: "GDN",
+          });
+        }
+      } else {
+        if (doNo) {
+          refDocs.push({ kind: "DO", label: "DO", doc_number: doNo, ref_id: refId, doc_type: "DO" });
+        } else if (refId) {
+          const tt = ttMap.get(refId);
+          const k = r.source === "Consignment" ? "CO" : r.source === "TikTok" ? "TO" : r.source === "Retail" ? "RET" : "REF";
+          refDocs.push({
+            kind: k,
+            label: k,
+            doc_number: tt ? `${tt.output_month || ""} ${tt.shop_name || ""}`.trim() : refId,
+            ref_id: refId,
+            ...(tt?.invoice_file_url ? { file_url: String(tt.invoice_file_url) } : {}),
+          });
+        }
+      }
+    }
+    return {
+      ...r,
+      display_number: formatInvoiceDisplay(r.id, r.million_inv_number),
+      links: rowLinks,
+      ref_docs: refDocs,
+    };
+  });
 
   if (millionStatus === "pending") {
     list = list.filter((r) => !String(r.million_inv_number || "").trim());
@@ -60,23 +155,50 @@ invoicesRoutes.get("/", async (c) => {
   return c.json({ invoices: list });
 });
 
-// GET /api/invoices/summary (Grouped by party_type, company_code, channel)
+// GET /api/invoices/ref-order/:docNumber (Fetch single order for Ref Document PDF preview)
+invoicesRoutes.get("/ref-order/:docNumber", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+
+  const docNumber = decodeURIComponent(c.req.param("docNumber") || "").trim();
+  const order = await supabaseQuery<Record<string, unknown>>(c.env, "orders_delivery", {
+    filters: { doc_number: docNumber },
+    single: true,
+  });
+  if (!order) return c.json({ error: "Order not found." }, 404);
+  return c.json({ order });
+});
+
+// GET /api/invoices/ref-tiktok-output/:id (Fetch TikTok Output for TO PDF preview)
+invoicesRoutes.get("/ref-tiktok-output/:id", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+
+  const id = decodeURIComponent(c.req.param("id") || "").trim();
+  const record = await supabaseQuery<Record<string, unknown>>(c.env, "tiktok_orders_output", {
+    filters: { id },
+    single: true,
+  });
+  if (!record) return c.json({ error: "TikTok Output not found." }, 404);
+  return c.json({ record });
+});
+
+// GET /api/invoices/summary (Grouped by source, company_code)
 invoicesRoutes.get("/summary", async (c) => {
   const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
   if (!account) return c.json({ error: "Unauthorized." }, 401);
 
   const rows =
     (await supabaseQuery<UnifiedInvoiceRecord[]>(c.env, "invoices", {
-      select: "party_type,company_code,channel,bill_to,subtotal,gst_amount,grand_total,million_inv_number",
+      select: "source,company_code,bill_to,subtotal,gst_amount,grand_total,million_inv_number",
       limit: 2000,
     })) || [];
 
   const buckets = new Map<
     string,
     {
-      party_type: string;
+      source: string;
       company_code: string;
-      channel: string;
       bill_to: string;
       count: number;
       pending_million_count: number;
@@ -87,11 +209,10 @@ invoicesRoutes.get("/summary", async (c) => {
   >();
 
   for (const r of rows) {
-    const key = `${r.party_type}::${r.company_code}::${r.channel}`;
+    const key = `${r.source}::${r.company_code}`;
     const cur = buckets.get(key) || {
-      party_type: r.party_type,
+      source: r.source,
       company_code: r.company_code,
-      channel: r.channel,
       bill_to: r.bill_to,
       count: 0,
       pending_million_count: 0,
@@ -121,10 +242,12 @@ invoicesRoutes.post("/", async (c) => {
 
   const actor = String(account.name || account.email || "Admin");
   const created = await createUnifiedInvoice(c.env, {
+    id: typeof body.id === "string" ? body.id : undefined,
     inv_number: typeof body.inv_number === "string" ? body.inv_number : undefined,
     million_inv_number:
       typeof body.million_inv_number === "string" ? body.million_inv_number : undefined,
     buyer_details: (body.buyer_details as Record<string, unknown>) || {},
+    source: typeof body.source === "string" ? body.source : undefined,
     order_channel: typeof body.channel === "string" ? body.channel : undefined,
     inv_date: typeof body.inv_date === "number" ? body.inv_date : undefined,
     bill_to: typeof body.bill_to === "string" ? body.bill_to : undefined,
@@ -133,9 +256,8 @@ invoicesRoutes.post("/", async (c) => {
     created_by: actor,
     links: Array.isArray(body.links)
       ? (body.links as Array<{
+          ref_id?: string;
           order_id?: string;
-          tiktok_output_id?: string;
-          b2c_output_id?: string;
           do_number?: string;
           allocated_amount?: number;
         }>)
@@ -148,7 +270,7 @@ invoicesRoutes.post("/", async (c) => {
     {
       invoice: {
         ...created,
-        display_number: formatInvoiceDisplay(created.inv_number, created.million_inv_number),
+        display_number: formatInvoiceDisplay(created.id, created.million_inv_number),
       },
     },
     201
@@ -176,7 +298,7 @@ invoicesRoutes.patch("/:id/million", async (c) => {
     {
       action: "Million Invoice Updated",
       actionBy: actor,
-      remark: `Updated to ${formatInvoiceDisplay(existing.inv_number, millionInv)}`,
+      remark: `Updated to ${formatInvoiceDisplay(existing.id, millionInv)}`,
       timestamp: now,
     },
   ];
@@ -186,7 +308,6 @@ invoicesRoutes.patch("/:id/million", async (c) => {
     filters: { id },
     body: {
       million_inv_number: millionInv,
-      million_sync: millionInv ? { synced: true, synced_at: now } : { synced: false },
       logs: nextLogs,
       updated_at: now,
     },
@@ -199,7 +320,57 @@ invoicesRoutes.patch("/:id/million", async (c) => {
     invoice: {
       ...(updated || existing),
       million_inv_number: millionInv,
-      display_number: formatInvoiceDisplay(existing.inv_number, millionInv),
+      display_number: formatInvoiceDisplay(existing.id, millionInv),
+    },
+  });
+});
+
+// PATCH /api/invoices/:id/status (e.g. Mark as Paid)
+invoicesRoutes.patch("/:id/status", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+
+  const id = decodeURIComponent(c.req.param("id") || "").trim();
+  const body = (await c.req.json().catch(() => ({}))) as { status?: string };
+  const nextStatus = String(body.status || "").trim();
+  if (!nextStatus) return c.json({ error: "Status is required." }, 400);
+
+  const existing = await supabaseQuery<UnifiedInvoiceRecord>(c.env, "invoices", {
+    filters: { id },
+    single: true,
+  });
+  if (!existing) return c.json({ error: "Invoice not found." }, 404);
+
+  const now = Date.now();
+  const actor = String(account.name || account.email || "Admin");
+  const nextLogs = [
+    ...(Array.isArray(existing.logs) ? existing.logs : []),
+    {
+      action: nextStatus === "Paid" ? "Marked as Paid" : `Status: ${nextStatus}`,
+      actionBy: actor,
+      remark: `${formatInvoiceDisplay(existing.id, existing.million_inv_number)} -> ${nextStatus}`,
+      timestamp: now,
+    },
+  ];
+
+  const updated = await supabaseQuery<UnifiedInvoiceRecord>(c.env, "invoices", {
+    method: "PATCH",
+    filters: { id },
+    body: {
+      status: nextStatus,
+      logs: nextLogs,
+      updated_at: now,
+    },
+    single: true,
+  });
+
+  await invalidateTableCache(c.env, "invoices");
+
+  return c.json({
+    invoice: {
+      ...(updated || existing),
+      status: nextStatus,
+      display_number: formatInvoiceDisplay(existing.id, existing.million_inv_number),
     },
   });
 });

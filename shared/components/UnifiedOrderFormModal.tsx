@@ -65,6 +65,7 @@ export interface UnifiedOrderLineItem {
   tax_type: "SR9" | "SR9i" | "ZR";
   remarks: string[];
   remark: string;
+  is_delisted?: boolean;
 }
 
 export interface UnifiedOrderFormValue {
@@ -113,6 +114,11 @@ export interface UnifiedOrderFormModalProps {
   hideBilling?: boolean;
   hidePricing?: boolean;
   headerNotice?: ReactNode;
+  rightHeaderExtra?: ReactNode;
+  footerLeft?: ReactNode;
+  extraFooterActions?: ReactNode;
+  submitDisabledOverride?: boolean;
+  onValueChange?: (value: UnifiedOrderFormValue) => void;
   initialValue?: Partial<UnifiedOrderFormValue>;
   buyers?: UnifiedBuyerOption[];
   catalogProducts?: UnifiedProductOption[];
@@ -190,6 +196,11 @@ export function UnifiedOrderFormModal({
   hideBilling = false,
   hidePricing = false,
   headerNotice,
+  rightHeaderExtra,
+  footerLeft,
+  extraFooterActions,
+  submitDisabledOverride,
+  onValueChange,
   initialValue,
   buyers = [],
   catalogProducts = [],
@@ -223,6 +234,12 @@ export function UnifiedOrderFormModal({
       setForm(defaultFormValue(initialValue, hideCustomAccount));
     }
   }, [opened, initialValue, hideCustomAccount]);
+
+  useEffect(() => {
+    if (opened && onValueChange) {
+      onValueChange(form);
+    }
+  }, [opened, form, onValueChange]);
 
   const accountOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = hideCustomAccount
@@ -446,17 +463,24 @@ export function UnifiedOrderFormModal({
       .slice(0, 5);
     const packingVal = isCatalog ? Math.max(1, Math.floor(Number(linePacking) || 1)) : null;
 
+    const editingDelisted =
+      editingLineIdx !== null && Boolean(form.items[editingLineIdx]?.is_delisted);
     const nextItem: UnifiedOrderLineItem = {
       sku,
       sku_mode: isCatalog ? "catalog" : isVendor ? "vendor" : "custom",
       product_name: lineDesc.trim(),
-      qty: Math.max(1, Math.floor(Number(lineQty) || 1)),
+      qty: editingDelisted ? 0 : Math.max(1, Math.floor(Number(lineQty) || 1)),
       packing: packingVal,
       unit_price: hidePricing ? 0 : Math.max(0, Number(linePrice) || 0),
-      total_amount: hidePricing ? 0 : Math.max(0, Math.round((Number(lineTotal) || 0) * 100) / 100),
+      total_amount: editingDelisted
+        ? 0
+        : hidePricing
+          ? 0
+          : Math.max(0, Math.round((Number(lineTotal) || 0) * 100) / 100),
       tax_type: hidePricing ? "ZR" : lineTax,
       remarks: cleanedRemarks,
       remark: cleanedRemarks.join("\n"),
+      ...(editingDelisted ? { is_delisted: true } : {}),
     };
 
     setForm((prev) => {
@@ -507,18 +531,24 @@ export function UnifiedOrderFormModal({
         leftTitle="Recipient & Delivery"
         rightTitle="Line Items"
         rightHeaderAction={
-          <Button
-            size="xs"
-            variant="default"
-            leftSection={<IconPlus size={14} />}
-            onClick={openAddLineModal}
-          >
-            Add Line
-          </Button>
+          <Group gap="xs">
+            {rightHeaderExtra}
+            <Button
+              size="xs"
+              variant="default"
+              leftSection={<IconPlus size={14} />}
+              onClick={openAddLineModal}
+            >
+              Add Line
+            </Button>
+          </Group>
         }
+        footerLeft={footerLeft}
+        extraFooterActions={extraFooterActions}
         submitLabel={submitLabel}
         submitLoading={submitLoading}
         submitDisabled={
+          Boolean(submitDisabledOverride) ||
           form.items.length === 0 ||
           !form.recipient_name.trim() ||
           (showDoNumber && doNumberRequired && !form.do_number.trim()) ||
@@ -779,7 +809,10 @@ export function UnifiedOrderFormModal({
                     form.items.map((it, idx) => (
                       <Table.Tr
                         key={`${it.sku}-${idx}`}
-                        style={{ cursor: "pointer" }}
+                        style={{
+                          cursor: "pointer",
+                          ...(it.is_delisted ? { opacity: 0.65 } : {}),
+                        }}
                         onClick={() => openEditLineModal(idx)}
                       >
                         <Table.Td>
@@ -791,6 +824,16 @@ export function UnifiedOrderFormModal({
                           <Text size="xs" lineClamp={1}>
                             {it.product_name}
                           </Text>
+                          {it.remark && (
+                            <Text
+                              fz={11}
+                              fw={it.is_delisted || it.remark.includes("Wrong Stock Code") || it.remark.includes("Delisted") ? 600 : 400}
+                              c={it.is_delisted || it.remark.includes("Wrong Stock Code") || it.remark.includes("Delisted") ? "red" : "dimmed"}
+                              lh={1.2}
+                            >
+                              {it.remark}
+                            </Text>
+                          )}
                         </Table.Td>
                         <Table.Td ta="right">
                           <Text size="xs" style={{ fontVariantNumeric: "tabular-nums" }}>
@@ -1020,11 +1063,20 @@ export function UnifiedOrderFormModal({
             <NumberInput
               label="Qty"
               size="xs"
-              min={1}
+              min={
+                editingLineIdx !== null && form.items[editingLineIdx]?.is_delisted
+                  ? 0
+                  : 1
+              }
+              disabled={
+                editingLineIdx !== null && Boolean(form.items[editingLineIdx]?.is_delisted)
+              }
               allowDecimal={false}
               value={lineQty}
               onChange={(v) => {
-                const nextQty = Math.max(1, Number(v || 1));
+                const isDel =
+                  editingLineIdx !== null && Boolean(form.items[editingLineIdx]?.is_delisted);
+                const nextQty = isDel ? 0 : Math.max(1, Number(v || 1));
                 setLineQty(nextQty);
                 setLineTotal(Math.round(nextQty * linePrice * 100) / 100);
               }}

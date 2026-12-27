@@ -1,7 +1,11 @@
 import { Hono } from "hono";
 import { checkAndReserveStockForDo } from "../lib/stock-gate";
 import { sendToFulfillment, type SlimFulfillmentRow } from "../lib/fulfillment-gate";
-import { mergeTimelineLogs } from "../lib/invoice-helpers";
+import {
+  createUnifiedInvoice,
+  generateOrbitInvNumber,
+  mergeTimelineLogs,
+} from "../lib/invoice-helpers";
 import { invalidateKvKeys, supabaseQuery } from "../lib/supabase";
 import type { AppEnv } from "./users";
 
@@ -663,6 +667,71 @@ ordersNonSalesRoutes.post("/:id/cancel", async (c) => {
   }).catch(() => {});
 
   return c.json({ item: toNsoRecord(updated) });
+});
+
+// POST /api/orders/non-sales/:id/invoice
+ordersNonSalesRoutes.post("/:id/invoice", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const existing = await supabaseQuery<OrdersDeliveryRow>(c.env, "orders_delivery", {
+    filters: { doc_number: id },
+    single: true,
+  });
+  if (!existing) return c.json({ error: "Non-sales DO not found." }, 404);
+
+  const nso = toNsoRecord(existing);
+  const orbitInvNumber = generateOrbitInvNumber();
+  const millionInv = String(body.million_inv_number || body.inv_number || "").trim();
+  const actor = String(body.action_by || "Operator").trim() || "Operator";
+  const firstBill = nso.bill_particulars[0];
+  const companyCode = String(body.company_code || firstBill?.company_code || "CASH").trim() || "CASH";
+  const billTo = String(body.bill_to || firstBill?.party_name || nso.bill_to || nso.recipient_name || "").trim();
+  const invItems = (nso.items || []).map((it) => ({
+    sku: String(it.sku || ""),
+    product_name: String(it.product_name || ""),
+    qty: Number(it.delivered_qty ?? it.qty ?? 0),
+    unit_price: Number(it.unit_price || 0),
+    tax_type: String(it.tax_type || "SR9"),
+  }));
+
+  const created = await createUnifiedInvoice(c.env, {
+    inv_number: orbitInvNumber,
+    million_inv_number: millionInv,
+    buyer_details: {
+      company_code: companyCode,
+      buyer_name: billTo,
+      billing_address: nso.delivery_address || "",
+    },
+    source: "NSO",
+    bill_to: billTo,
+    billing_address: nso.delivery_address || "",
+    items: invItems,
+    created_by: actor,
+    links: [
+      {
+        ref_id: existing.doc_number,
+        do_number: existing.doc_number,
+        allocated_amount: Number(body.allocated_amount ?? 0) || undefined,
+      },
+    ],
+  });
+
+  const now = Date.now();
+  await supabaseQuery(c.env, "orders_delivery", {
+    method: "PATCH",
+    filters: { doc_number: id },
+    body: {
+      ref_document: {
+        ...(existing.ref_document || {}),
+        inv_number: `INV${created.id}`,
+        orbit_inv_number: `INV${created.id}`,
+        million_inv_number: millionInv,
+      },
+      updated_at: now,
+    },
+  }).catch(() => {});
+
+  return c.json({ invoice: created });
 });
 
 // DELETE /api/orders/non-sales/:id

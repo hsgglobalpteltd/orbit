@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import {
   cachedTableMirror,
+  generateNextBuyerAddressId,
   invalidateTableCache,
   supabaseQuery,
 } from "../lib/supabase";
@@ -972,10 +973,11 @@ b2bPortalRoutes.post("/outlets", async (c) => {
   }
 
   const now = Date.now();
+  const id = await generateNextBuyerAddressId(c.env);
   const created = await supabaseQuery<BuyerAddressRecord>(c.env, "buyer_addresses", {
     method: "POST",
     body: {
-      id: `BADDR-${now}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+      id,
       buyer_id: buyerId,
       chain_id: null,
       location_type: "Outlet",

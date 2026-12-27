@@ -286,9 +286,27 @@ export async function resolveBuyerAddressLatLng(
         })) || []
       : [];
 
+  const addressId = String(buyerDetails?.address_id || "").trim();
+  const loc = normText(buyerDetails?.location_name);
+  const matched =
+    (addressId ? addrs.find((a) => a.id === addressId) : undefined) ||
+    (p.length >= 5 ? addrs.find((a) => normPostal(a.postal_code) === p) : undefined) ||
+    (loc.length >= 3
+      ? addrs.find((a) => {
+          const n = normText(a.location_name);
+          return n && (n.includes(loc) || loc.includes(n));
+        })
+      : undefined);
+
+  if (matched?.id && buyerDetails && !String(buyerDetails.address_id || "").trim()) {
+    buyerDetails.address_id = matched.id;
+  }
+  if (matched?.lat_lng && String(matched.lat_lng).trim()) {
+    return String(matched.lat_lng).trim();
+  }
+
   const withCoords = addrs.filter((a) => String(a.lat_lng || "").trim().length > 0);
   if (withCoords.length > 0) {
-    const addressId = String(buyerDetails?.address_id || "").trim();
     if (addressId) {
       const byId = withCoords.find((a) => a.id === addressId);
       if (byId?.lat_lng) return String(byId.lat_lng).trim();
@@ -298,7 +316,6 @@ export async function resolveBuyerAddressLatLng(
       const byPostal = withCoords.find((a) => normPostal(a.postal_code) === p);
       if (byPostal?.lat_lng) return String(byPostal.lat_lng).trim();
     }
-    const loc = normText(buyerDetails?.location_name);
     if (loc.length >= 3) {
       const byLoc = withCoords.find((a) => {
         const n = normText(a.location_name);
@@ -2311,15 +2328,27 @@ Rules:
   // Build buyer listing lookup maps (buyer_sku + product_sku)
   const listingByBuyerSku = new Map<string, Record<string, unknown>>();
   const listingByOurSku = new Map<string, Record<string, unknown>>();
+  const activeBuyerSkusByOurSku = new Map<string, string[]>();
   for (const item of buyerListingItems) {
     const bSku = String(item.buyer_sku || "").trim();
     const ourSku = String(item.product_sku || "").trim();
+    const isItemActive = String(item.status || "active").trim().toLowerCase() !== "delisted";
     if (bSku) {
       listingByBuyerSku.set(normalizeSkuKey(bSku), item);
       listingByBuyerSku.set(stripLeadingZerosIfNumeric(bSku), item);
     }
     if (ourSku) {
-      listingByOurSku.set(normalizeSkuKey(ourSku), item);
+      const k = normalizeSkuKey(ourSku);
+      if (isItemActive || !listingByOurSku.has(k)) {
+        listingByOurSku.set(k, item);
+      }
+      if (isItemActive && bSku) {
+        const list = activeBuyerSkusByOurSku.get(k) || [];
+        if (!list.includes(bSku)) {
+          list.push(bSku);
+          activeBuyerSkusByOurSku.set(k, list);
+        }
+      }
     }
   }
 
@@ -2511,7 +2540,16 @@ Rules:
                   : 1;
 
       const isCartonUom = CARTON_UOM_REGEX.test(rawUom) || uomPack > 1;
-      const convertedQty = isCartonUom && effectivePacking > 1 ? rawQty * effectivePacking : rawQty;
+      const isDelisted =
+        Boolean(matchedListing) &&
+        String(matchedListing?.status || "active").trim().toLowerCase() === "delisted";
+
+      const effectiveRawQty = isDelisted ? 0 : rawQty;
+      const convertedQty = isDelisted
+        ? 0
+        : isCartonUom && effectivePacking > 1
+          ? rawQty * effectivePacking
+          : rawQty;
       const computedUnitPrice =
         convertedQty > 0 && totalAmount > 0
           ? Number((totalAmount / convertedQty).toFixed(4))
@@ -2519,22 +2557,33 @@ Rules:
             ? Number(matchedListing.buyer_price)
             : 0;
 
+      const activeBuyerSkus = sku
+        ? activeBuyerSkusByOurSku.get(normalizeSkuKey(sku)) || []
+        : [];
+      const delistedRemark =
+        activeBuyerSkus.length > 0
+          ? `Wrong Stock Code (Re-Order: ${activeBuyerSkus.join(" / ")})`
+          : "Delisted / Discontinued";
+
       targetPo.items.push({
         buyer_sku: buyerSku,
         ean13,
         description,
-        raw_qty: rawQty,
+        raw_qty: effectiveRawQty,
         raw_uom: rawUom || (isCartonUom ? "CTN" : "EA"),
         packing: effectivePacking,
         qty: convertedQty,
-        is_carton_converted: isCartonUom && effectivePacking > 1,
-        total_amount: totalAmount,
+        is_carton_converted: !isDelisted && isCartonUom && effectivePacking > 1,
+        total_amount: isDelisted ? 0 : totalAmount,
         matched: Boolean(sku),
         matched_via: matchedVia,
         sku,
         product_name: productName,
         unit_price: computedUnitPrice,
         exclude_from_do: false,
+        ...(isDelisted
+          ? { is_delisted: true, remark: delistedRemark }
+          : {}),
       });
     }
   });
@@ -3743,14 +3792,14 @@ ordersRoutes.patch("/:docNumber/invoice", async (c) => {
     inv_number: orbitInvNumber,
     million_inv_number: millionInvNumber,
     buyer_details: (existing.buyer_details || {}) as Record<string, unknown>,
-    order_channel: existing.channel || "B2B",
+    source: existing.channel === "B2B" ? "Trade" : existing.channel || "Trade",
     inv_date: invDate,
     billing_address: billingAddress || existing.buyer_details?.billing_address || "",
     items: invItems as unknown as Array<Record<string, unknown>>,
     created_by: actionBy,
     links: [
       {
-        order_id: existing.doc_number,
+        ref_id: existing.doc_number,
         do_number: existing.ref_document?.do_number || "",
         allocated_amount: total,
       },
@@ -4588,7 +4637,7 @@ ordersRoutes.delete("/:docNumber/invoice", async (c) => {
   const invLinks =
     (await supabaseQuery<Array<{ invoice_id: string }>>(c.env, "invoice_order_links", {
       select: "invoice_id",
-      filters: { order_id: docNumber },
+      filters: { ref_id: docNumber },
     })) || [];
   for (const lnk of invLinks) {
     if (lnk.invoice_id) {
@@ -4807,8 +4856,27 @@ ordersRoutes.post("/million-invoice", async (c) => {
       single: true,
     });
     if (updated) updatedOrders.push(updated);
+
+    const invLinks =
+      (await supabaseQuery<Array<{ invoice_id: string }>>(c.env, "invoice_order_links", {
+        select: "invoice_id",
+        filters: { ref_id: entry.doc_number },
+      }).catch(() => [])) || [];
+    for (const lnk of invLinks) {
+      if (lnk.invoice_id) {
+        await supabaseQuery(c.env, "invoices", {
+          method: "PATCH",
+          filters: { id: lnk.invoice_id },
+          body: {
+            million_inv_number: entry.million_inv_number,
+            updated_at: now,
+          },
+        }).catch(() => {});
+      }
+    }
   }
 
+  await invalidateTableCache(c.env, "invoices");
   return c.json({ orders: updatedOrders });
 });
 

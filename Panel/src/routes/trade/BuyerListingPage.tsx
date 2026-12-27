@@ -45,6 +45,7 @@ import {
   createBuyerPriceSheet,
   deleteBuyerListingItem,
   deleteBuyerPriceSheet,
+  fetchBuyerChains,
   fetchBuyerPriceSheets,
   fetchBuyers,
   fetchCatalogProducts,
@@ -256,6 +257,7 @@ export function BuyerListingPage() {
   }>({ open: false, editing: null });
   const [sheetName, setSheetName] = useState("");
   const [sheetBuyerIds, setSheetBuyerIds] = useState<string[]>([]);
+  const [sheetChainId, setSheetChainId] = useState<string | null>(null);
   const [sheetDesc, setSheetDesc] = useState("");
 
   // Delete Confirm Modal
@@ -268,6 +270,11 @@ export function BuyerListingPage() {
   const buyersQuery = useQuery({
     queryKey: ["buyers"],
     queryFn: fetchBuyers,
+  });
+
+  const buyerChainsQuery = useQuery({
+    queryKey: ["buyer-chains"],
+    queryFn: () => fetchBuyerChains(),
   });
 
   const sheetsQuery = useQuery({
@@ -602,10 +609,15 @@ export function BuyerListingPage() {
 
   const saveSheetMutation = useMutation({
     mutationFn: () => {
+      const selectedChain = (buyerChainsQuery.data?.chains || []).find(
+        (ch) => ch.id === sheetChainId
+      );
       const payload = {
         name: sheetName.trim(),
         buyer_id: sheetBuyerIds[0] || null,
         buyer_ids: sheetBuyerIds,
+        chain_id: selectedChain?.id || "",
+        chain_name: selectedChain?.chain_name || "",
         description: sheetDesc.trim(),
       };
       if (sheetModal.editing) {
@@ -621,6 +633,28 @@ export function BuyerListingPage() {
     },
     onError: (err: Error) => {
       notifications.show({ color: "red", title: "Save Failed", message: err.message });
+    },
+  });
+
+  const delistToggleMutation = useMutation({
+    mutationFn: ({ id, nextStatus }: { id: string; nextStatus: "active" | "delisted" }) =>
+      updateBuyerListingItem(id, {
+        status: nextStatus,
+        action_by: actorName,
+      }),
+    onSuccess: (_res, vars) => {
+      invalidateAll();
+      notifications.show({
+        color: vars.nextStatus === "delisted" ? "orange" : "green",
+        title: vars.nextStatus === "delisted" ? "SKU Delisted" : "SKU Re-Listed",
+        message:
+          vars.nextStatus === "delisted"
+            ? "This SKU is now delisted and cannot be ordered."
+            : "This SKU is active again.",
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({ color: "red", title: "Update Failed", message: err.message });
     },
   });
 
@@ -757,6 +791,7 @@ export function BuyerListingPage() {
   const openNewSheet = () => {
     setSheetName("");
     setSheetBuyerIds([]);
+    setSheetChainId(null);
     setSheetDesc("");
     setSheetModal({ open: true, editing: null });
   };
@@ -764,6 +799,7 @@ export function BuyerListingPage() {
   const openEditSheet = (sheet: BuyerPriceSheetRecord) => {
     setSheetName(sheet.name);
     setSheetBuyerIds(getSheetBuyerIds(sheet));
+    setSheetChainId(sheet.chain_id || null);
     setSheetDesc(sheet.description || "");
     setSheetModal({ open: true, editing: sheet });
   };
@@ -927,6 +963,7 @@ export function BuyerListingPage() {
                               >
                                 <Text size="xs" fw={isSelected ? 600 : 400} truncate flex={1}>
                                   {sheet.name}
+                                  {sheet.chain_name ? ` · ${sheet.chain_name}` : ""}
                                 </Text>
                                 <ActionIcon
                                   size="xs"
@@ -980,6 +1017,7 @@ export function BuyerListingPage() {
                           <Box miw={0} flex={1}>
                             <Text size="xs" fw={600} truncate>
                               {sheet.name}
+                              {sheet.chain_name ? ` · ${sheet.chain_name}` : ""}
                             </Text>
                             <Text size="xs" c="dimmed" truncate>
                               {buyerNameLabel || "Unassigned Buyer"}
@@ -1231,7 +1269,7 @@ export function BuyerListingPage() {
                                   <Table.Td>
                                     {!isExpanded && (
                                       <Text size="xs" c="dimmed" fw={300}>
-                                        {bg.items.length} {bg.items.length === 1 ? "Item" : "Items"}
+                                        {bg.items.length} {bg.items.length === 1 ? "ITEM" : "ITEMS"}
                                       </Text>
                                     )}
                                   </Table.Td>
@@ -1291,7 +1329,14 @@ export function BuyerListingPage() {
                                     const rowEdit = editMap[item.id];
                                     const isLastItem = itemIdx === bg.items.length - 1;
                                     return (
-                                      <Table.Tr key={item.id}>
+                                      <Table.Tr
+                                        key={item.id}
+                                        style={
+                                          String(item.status || "active").toLowerCase() === "delisted"
+                                            ? { opacity: 0.55 }
+                                            : undefined
+                                        }
+                                      >
                                         {isEditMode && (
                                           <Table.Td>
                                             {rowEdit ? (
@@ -1344,16 +1389,21 @@ export function BuyerListingPage() {
                                         </Table.Td>
                                         <Table.Td style={{ minWidth: 0 }}>
                                           <Text size="xs" ff="monospace" fw={600} truncate>
-                                            {item.product_sku}
+                                            {(item.product_sku || "").toUpperCase()}
                                           </Text>
                                           <Text
                                             size="xs"
                                             c="dimmed"
                                             truncate
-                                            title={item.product_name || ""}
+                                            title={(item.product_name || "").toUpperCase()}
                                           >
-                                            {item.product_name}
+                                            {(item.product_name || "").toUpperCase()}
                                           </Text>
+                                          {String(item.status || "active").toLowerCase() === "delisted" && (
+                                            <Text fz={10} fw={700} c="red" lh={1.2}>
+                                              Delisted
+                                            </Text>
+                                          )}
                                         </Table.Td>
                                         <Table.Td>
                                           <Text size="xs">
@@ -1484,6 +1534,29 @@ export function BuyerListingPage() {
                                                 </Menu.Item>
                                                 <Menu.Item onClick={() => openEditItem(item)}>
                                                   Edit
+                                                </Menu.Item>
+                                                <Menu.Item
+                                                  color={
+                                                    String(item.status || "active").toLowerCase() ===
+                                                    "delisted"
+                                                      ? "green"
+                                                      : "orange"
+                                                  }
+                                                  onClick={() =>
+                                                    delistToggleMutation.mutate({
+                                                      id: item.id,
+                                                      nextStatus:
+                                                        String(item.status || "active").toLowerCase() ===
+                                                        "delisted"
+                                                          ? "active"
+                                                          : "delisted",
+                                                    })
+                                                  }
+                                                >
+                                                  {String(item.status || "active").toLowerCase() ===
+                                                  "delisted"
+                                                    ? "Re-List"
+                                                    : "Delist"}
                                                 </Menu.Item>
                                                 <Menu.Item
                                                   color="red"
@@ -2045,8 +2118,31 @@ export function BuyerListingPage() {
             clearable
             data={buyerOptions}
             value={sheetBuyerIds}
-            onChange={setSheetBuyerIds}
+            onChange={(vals) => {
+              setSheetBuyerIds(vals);
+              setSheetChainId(null);
+            }}
           />
+          {(() => {
+            const availableChains = (buyerChainsQuery.data?.chains || []).filter((ch) =>
+              sheetBuyerIds.includes(ch.buyer_id)
+            );
+            if (availableChains.length === 0) return null;
+            return (
+              <Select
+                label="Chain"
+                placeholder="Assign to chain (optional)"
+                clearable
+                searchable
+                data={availableChains.map((ch) => ({
+                  value: ch.id,
+                  label: ch.chain_name,
+                }))}
+                value={sheetChainId}
+                onChange={setSheetChainId}
+              />
+            );
+          })()}
           <TextInput
             label="Description"
             placeholder="Optional notes"

@@ -19,7 +19,6 @@ import { tiktokRoutes, syncTiktokFromIb } from "./routes/tiktok";
 import { warehouseRoutes } from "./routes/warehouse";
 import { consignmentRoutes } from "./routes/consignment";
 import { publicApiRoutes, publicKeyAdminRoutes } from "./routes/public-api";
-import { accountingDocsRoutes } from "./routes/accounting-docs";
 import { retailRoutes } from "./routes/orders-retail";
 import { creditNotesRoutes, invoicesRoutes } from "./routes/invoices";
 import {
@@ -265,7 +264,6 @@ app.route("/api/documents", documentsRoutes);
 app.route("/api/warehouse", warehouseRoutes);
 app.route("/api/public-keys", publicKeyAdminRoutes);
 app.route("/api/public", publicApiRoutes);
-app.route("/api/accounting-docs", accountingDocsRoutes);
 
 // GET /api/sync/versions — Reads ONLY ver:* keys from CACHE_KV (0 Supabase queries)
 app.get("/api/sync/versions", async (c) => {

@@ -1449,6 +1449,8 @@ export interface BuyerPriceSheetRecord {
   created_at: number;
   updated_at: number;
   buyer_id: string | null;
+  chain_id?: string;
+  chain_name?: string;
 }
 
 export interface PriceLogEntry {
@@ -1499,6 +1501,8 @@ export function createBuyerPriceSheet(payload: {
   name: string;
   buyer_id?: string | null;
   buyer_ids?: string[];
+  chain_id?: string;
+  chain_name?: string;
   description?: string;
 }) {
   return apiFetch<{ sheet: BuyerPriceSheetRecord }>("/api/buyer-listing/sheets", {
@@ -1513,6 +1517,8 @@ export function updateBuyerPriceSheet(
     name: string;
     buyer_id?: string | null;
     buyer_ids?: string[];
+    chain_id?: string;
+    chain_name?: string;
     description?: string;
   }
 ) {
@@ -2522,10 +2528,12 @@ export interface DocumentRecord {
   updated_at: number;
 }
 
-export function fetchDocuments(category: DocumentCategory) {
-  return apiFetch<{ documents: DocumentRecord[] }>(
-    `/api/documents?category=${encodeURIComponent(category)}`
-  );
+export function fetchDocuments(category?: DocumentCategory | "all") {
+  const qs =
+    category && category !== "all"
+      ? `?category=${encodeURIComponent(category)}`
+      : "";
+  return apiFetch<{ documents: DocumentRecord[] }>(`/api/documents${qs}`);
 }
 
 export function fetchNextLetterheadNumber() {
@@ -2614,6 +2622,84 @@ export async function uploadDocument(formData: FormData): Promise<{
   return { document: data.document };
 }
 
+export async function uploadDocumentMultipart(params: {
+  file: File;
+  category: string;
+  file_name: string;
+  description?: string;
+  physical_location?: string;
+  buyer_id?: string | null;
+  supplier_id?: string | null;
+  staff_name?: string | null;
+  allowed_roles?: string[];
+  allowed_user_ids?: string[];
+}): Promise<{ document: DocumentRecord }> {
+  const token = getAuthToken();
+  const sessionId = getOrCreateSessionId();
+  const startRes = await apiFetch<{ id: string; key: string; upload_id: string }>(
+    "/api/documents/multipart/start",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        category: params.category,
+        file_name: params.file.name,
+        file_size: params.file.size,
+        content_type: params.file.type,
+      }),
+    }
+  );
+
+  const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MB chunks
+  const parts: Array<{ partNumber: number; etag: string }> = [];
+  let partNumber = 1;
+  for (let offset = 0; offset < params.file.size; offset += CHUNK_SIZE) {
+    const chunk = params.file.slice(offset, offset + CHUNK_SIZE);
+    const qs = new URLSearchParams({
+      key: startRes.key,
+      upload_id: startRes.upload_id,
+      part_number: String(partNumber),
+    });
+    const partRes = await fetch(`${API_BASE}/api/documents/multipart/part?${qs.toString()}`, {
+      method: "PUT",
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        "X-Session-ID": sessionId,
+      },
+      body: chunk,
+    });
+    const partData = (await partRes.json().catch(() => ({}))) as {
+      partNumber?: number;
+      etag?: string;
+      error?: string;
+    };
+    if (!partRes.ok || !partData.etag) {
+      throw new Error(partData.error || `Part ${partNumber} failed (HTTP ${partRes.status})`);
+    }
+    parts.push({ partNumber: partData.partNumber || partNumber, etag: partData.etag });
+    partNumber += 1;
+  }
+
+  return apiFetch<{ document: DocumentRecord }>("/api/documents/multipart/complete", {
+    method: "POST",
+    body: JSON.stringify({
+      id: startRes.id,
+      key: startRes.key,
+      upload_id: startRes.upload_id,
+      parts,
+      category: params.category,
+      file_name: params.file_name,
+      file_size: params.file.size,
+      description: params.description || "",
+      physical_location: params.physical_location || "",
+      buyer_id: params.buyer_id || null,
+      supplier_id: params.supplier_id || null,
+      staff_name: params.staff_name || null,
+      allowed_roles: params.allowed_roles || [],
+      allowed_user_ids: params.allowed_user_ids || [],
+    }),
+  });
+}
+
 export function updateDocument(
   id: string,
   payload: {
@@ -2643,6 +2729,99 @@ export function deleteDocument(id: string) {
       method: "DELETE",
     }
   );
+}
+
+export interface OpenDropItem {
+  id: string;
+  kind: "file" | "text";
+  file_name: string | null;
+  mime_type: string;
+  file_size: number;
+  r2_key: string | null;
+  text_content: string | null;
+  uploaded_by: string;
+  created_at: number;
+  expires_at: number;
+}
+
+export function fetchOpenDropItems() {
+  return apiFetch<{ items: OpenDropItem[] }>("/api/documents/open-drop");
+}
+
+export async function uploadOpenDropFile(file: File): Promise<{ item: OpenDropItem }> {
+  const token = getAuthToken();
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("file_name", file.name || `pasted-${Date.now()}.png`);
+  const res = await fetch(`${API_BASE}/api/documents/open-drop`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: formData,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(
+      (data as { error?: string })?.error || `Upload failed (${res.status})`
+    );
+  }
+  return data as { item: OpenDropItem };
+}
+
+export function uploadOpenDropText(textContent: string) {
+  return apiFetch<{ item: OpenDropItem }>("/api/documents/open-drop", {
+    method: "POST",
+    body: JSON.stringify({ text_content: textContent }),
+  });
+}
+
+export function assignOpenDropItem(
+  id: string,
+  payload: {
+    category: DocumentCategory;
+    file_name?: string;
+    description?: string;
+    physical_location?: string;
+    buyer_id?: string | null;
+    supplier_id?: string | null;
+    staff_name?: string | null;
+    allowed_roles?: string[];
+    allowed_user_ids?: string[];
+  }
+) {
+  return apiFetch<{ document: DocumentRecord }>(
+    `/api/documents/open-drop/${encodeURIComponent(id)}/assign`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteOpenDropItem(id: string) {
+  return apiFetch<{ ok: boolean }>(
+    `/api/documents/open-drop/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+    }
+  );
+}
+
+export async function fetchOpenDropFileBlobUrl(id: string): Promise<string> {
+  const token = getAuthToken();
+  const res = await fetch(
+    `${API_BASE}/api/documents/open-drop/${encodeURIComponent(id)}/file`,
+    {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      (err as { error?: string })?.error || `Failed to load file (${res.status})`
+    );
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
 }
 
 export async function fetchDocumentPdfBlobUrl(id: string): Promise<string> {
@@ -3665,5 +3844,85 @@ export function deleteTiktokSkuMapping(id: string) {
   return apiFetch<{ ok: boolean }>(
     `/api/orders/retail-tiktok/sku-mappings/${encodeURIComponent(id)}`,
     { method: "DELETE" }
+  );
+}
+
+// ─── Unified Tax Invoices ───────────────────────────────────────────────────
+
+export interface TaxInvoiceRefDoc {
+  kind: string;
+  label: string;
+  doc_number?: string;
+  ref_id: string;
+  doc_type?: string;
+  file_url?: string;
+}
+
+export interface TaxInvoiceRecord {
+  id: string;
+  million_inv_number: string;
+  source: string;
+  company_code: string;
+  status: string;
+  inv_date: number;
+  due_date: number;
+  buyer_id: string;
+  bill_to: string;
+  billing_address: string;
+  payment_terms_days: number;
+  items: Array<{
+    sku: string;
+    product_name: string;
+    qty: number;
+    uom?: string;
+    packing?: number;
+    unit_price: number;
+    tax_type?: string;
+  }>;
+  subtotal: number;
+  gst_amount: number;
+  grand_total: number;
+  created_by: string;
+  logs: Array<{
+    action: string;
+    actionBy?: string;
+    remark?: string;
+    timestamp: number;
+  }>;
+  created_at: number;
+  updated_at: number;
+  display_number?: string;
+  ref_docs?: TaxInvoiceRefDoc[];
+}
+
+export function fetchTaxInvoicesList(params?: { source?: string; million_status?: string }) {
+  const qs = new URLSearchParams();
+  if (params?.source && params.source !== "All") qs.set("source", params.source);
+  if (params?.million_status) qs.set("million_status", params.million_status);
+  const q = qs.toString();
+  return apiFetch<{ invoices: TaxInvoiceRecord[] }>(`/api/invoices${q ? `?${q}` : ""}`);
+}
+
+export function updateTaxInvoiceNumber(id: string, million_inv_number: string) {
+  return apiFetch<{ invoice: TaxInvoiceRecord }>(`/api/invoices/${encodeURIComponent(id)}/million`, {
+    method: "PATCH",
+    body: JSON.stringify({ million_inv_number }),
+  });
+}
+
+export function markTaxInvoicePaid(id: string, status = "Paid") {
+  return apiFetch<{ invoice: TaxInvoiceRecord }>(`/api/invoices/${encodeURIComponent(id)}/status`, {
+    method: "PATCH",
+    body: JSON.stringify({ status }),
+  });
+}
+
+export function fetchOrderByDocNumber(docNumber: string) {
+  return apiFetch<{ order: OrderRecord }>(`/api/invoices/ref-order/${encodeURIComponent(docNumber)}`);
+}
+
+export function fetchTiktokOutputById(id: string) {
+  return apiFetch<{ record: Record<string, unknown> }>(
+    `/api/invoices/ref-tiktok-output/${encodeURIComponent(id)}`
   );
 }
