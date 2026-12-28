@@ -2,10 +2,11 @@ import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 import { sharedOrbitLogos } from '../shared/lib/vite-shared-logos.js'
+import { orbitBuildVersionPlugin } from '../shared/lib/vite-version-plugin.js'
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), sharedOrbitLogos()],
+  plugins: [react(), sharedOrbitLogos(), orbitBuildVersionPlugin()],
   resolve: {
     alias: [
       {

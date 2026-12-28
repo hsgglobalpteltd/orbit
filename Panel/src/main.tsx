@@ -12,6 +12,7 @@ import { theme } from "./theme";
 import { router } from "./router";
 import { startOrbitPwaAndFavicon } from "../../shared/lib/favicon-switcher";
 import { enforceDesktopOrForwardToOA } from "../../shared/lib/viewportRedirect";
+import { UpdateAvailableModal } from "../../shared/components/UpdateAvailableModal";
 import { getIdbVersions } from "../../shared/lib/offlineSync";
 import { isAuthenticated } from "./lib/session";
 import {
@@ -108,6 +109,7 @@ if (!enforceDesktopOrForwardToOA()) {
     <StrictMode>
       <MantineProvider theme={theme} defaultColorScheme="light">
         <Notifications position="top-right" />
+        <UpdateAvailableModal />
         <QueryClientProvider client={queryClient}>
           <RouterProvider router={router} />
         </QueryClientProvider>

@@ -124,7 +124,7 @@ export interface UnifiedOrderFormModalProps {
   catalogProducts?: UnifiedProductOption[];
   vendorGoods?: UnifiedVendorGoodOption[];
   getCatalogPrice?: (buyerId: string, sku: string) => number | undefined;
-  onBuyerChange?: (buyerId: string) => void;
+  onBuyerChange?: (buyerId: string, chainId?: string) => void;
   onBeforeAddLine?: (value: UnifiedOrderFormValue) => boolean;
   onSubmit: (value: UnifiedOrderFormValue) => void;
 }
@@ -287,7 +287,7 @@ export function UnifiedOrderFormModal({
   const handleAccountChange = (val: string | null) => {
     const key = val || CUSTOM_ACCOUNT;
     if (key === CUSTOM_ACCOUNT) {
-      onBuyerChange?.("");
+      onBuyerChange?.("", "");
       setForm((prev) => ({
         ...prev,
         account_key: CUSTOM_ACCOUNT,
@@ -312,7 +312,7 @@ export function UnifiedOrderFormModal({
     const chainId = parts[2] === "chain" ? parts[3] || "" : "";
     const buyer = buyers.find((b) => b.id === buyerId);
     if (!buyer) return;
-    onBuyerChange?.(buyer.id);
+    onBuyerChange?.(buyer.id, chainId);
 
     const chain = chainId ? (buyer.chains || []).find((c) => c.id === chainId) : null;
     const displayName = chain?.chain_name?.trim() || buyer.buyer_name.trim();

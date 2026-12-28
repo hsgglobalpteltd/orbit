@@ -311,6 +311,7 @@ export function TradeOrdersPage() {
   const [unifiedPoOpen, setUnifiedPoOpen] = useState(false);
   const [unifiedPoMode, setUnifiedPoMode] = useState<"custom" | "edit" | "upload">("custom");
   const [unifiedActiveBuyerId, setUnifiedActiveBuyerId] = useState<string>("");
+  const [unifiedActiveChainId, setUnifiedActiveChainId] = useState<string>("");
   const [unifiedPoInitialValue, setUnifiedPoInitialValue] = useState<
     Partial<UnifiedOrderFormValue> | undefined
   >(undefined);
@@ -571,29 +572,42 @@ export function TradeOrdersPage() {
       }));
   }, [buyers, allBuyerLocationsQuery.data]);
 
-  const unifiedBuyerSheetId = useMemo(() => {
-    if (!unifiedActiveBuyerId) return null;
+  const unifiedBuyerSheetIds = useMemo(() => {
+    if (!unifiedActiveBuyerId) return [];
     const sheets = buyerSheetsQuery.data?.sheets || [];
-    return (
-      sheets.find(
-        (s) =>
-          s.buyer_id === unifiedActiveBuyerId ||
-          (Array.isArray(s.buyer_ids) && s.buyer_ids.includes(unifiedActiveBuyerId))
-      )?.id || null
+    const buyerSheets = sheets.filter(
+      (s) =>
+        s.buyer_id === unifiedActiveBuyerId ||
+        (Array.isArray(s.buyer_ids) && s.buyer_ids.includes(unifiedActiveBuyerId))
     );
-  }, [unifiedActiveBuyerId, buyerSheetsQuery.data]);
+    if (!unifiedActiveChainId) {
+      return buyerSheets.map((s) => s.id);
+    }
+    return buyerSheets
+      .filter((s) => {
+        const cids =
+          Array.isArray(s.chain_ids) && s.chain_ids.length > 0
+            ? s.chain_ids
+            : s.chain_id
+              ? [s.chain_id]
+              : [];
+        return cids.length === 0 || cids.includes(unifiedActiveChainId);
+      })
+      .map((s) => s.id);
+  }, [unifiedActiveBuyerId, unifiedActiveChainId, buyerSheetsQuery.data]);
 
   const unifiedBuyerPriceItemsQuery = useQuery({
-    queryKey: ["buyer-listing-items", "unified-b2b", unifiedBuyerSheetId],
+    queryKey: ["buyer-listing-items", "unified-b2b", unifiedBuyerSheetIds],
     queryFn: () =>
       fetchPagedBuyerListingItems({
-        sheetId: unifiedBuyerSheetId!,
+        sheetIds: unifiedBuyerSheetIds,
         status: "Active",
         page: 1,
         limit: 500,
       }),
     enabled: Boolean(
-      (unifiedPoOpen || Boolean(doModalOrder) || Boolean(invModalOrder)) && unifiedBuyerSheetId
+      (unifiedPoOpen || Boolean(doModalOrder) || Boolean(invModalOrder)) &&
+        unifiedBuyerSheetIds.length > 0
     ),
     staleTime: 5 * 60_000,
   });
@@ -615,7 +629,7 @@ export function TradeOrdersPage() {
       return list.map(mapCatalog);
     }
 
-    if (!unifiedBuyerSheetId) {
+    if (unifiedBuyerSheetIds.length === 0) {
       return [];
     }
 
@@ -645,7 +659,7 @@ export function TradeOrdersPage() {
       });
     }
     return filtered;
-  }, [catalogProductsQuery.data, unifiedActiveBuyerId, unifiedBuyerSheetId, unifiedBuyerPriceItemsQuery.data]);
+  }, [catalogProductsQuery.data, unifiedActiveBuyerId, unifiedBuyerSheetIds, unifiedBuyerPriceItemsQuery.data]);
 
   const getUnifiedCatalogPrice = useMemo(() => {
     const priceMap = new Map<string, number>();
@@ -4425,7 +4439,10 @@ export function TradeOrdersPage() {
         buyers={unifiedBuyers}
         catalogProducts={unifiedCatalogProducts}
         getCatalogPrice={getUnifiedCatalogPrice}
-        onBuyerChange={(buyerId) => setUnifiedActiveBuyerId(buyerId)}
+        onBuyerChange={(buyerId, chainId) => {
+          setUnifiedActiveBuyerId(buyerId);
+          setUnifiedActiveChainId(chainId || "");
+        }}
         onSubmit={(val) => {
           if (!doModalOrder) return;
           const activeBuyer = val.buyer_id ? buyers.find((b) => b.id === val.buyer_id) : undefined;
@@ -4495,7 +4512,10 @@ export function TradeOrdersPage() {
         buyers={unifiedBuyers}
         catalogProducts={unifiedCatalogProducts}
         getCatalogPrice={getUnifiedCatalogPrice}
-        onBuyerChange={(buyerId) => setUnifiedActiveBuyerId(buyerId)}
+        onBuyerChange={(buyerId, chainId) => {
+          setUnifiedActiveBuyerId(buyerId);
+          setUnifiedActiveChainId(chainId || "");
+        }}
         onSubmit={(val) => {
           if (!invModalOrder) return;
           const nextItems: OrderLineItem[] = val.items.map((it) => ({
@@ -5310,7 +5330,10 @@ export function TradeOrdersPage() {
         buyers={unifiedBuyers}
         catalogProducts={unifiedCatalogProducts}
         getCatalogPrice={getUnifiedCatalogPrice}
-        onBuyerChange={(buyerId) => setUnifiedActiveBuyerId(buyerId)}
+        onBuyerChange={(buyerId, chainId) => {
+          setUnifiedActiveBuyerId(buyerId);
+          setUnifiedActiveChainId(chainId || "");
+        }}
         onSubmit={(val) =>
           saveUnifiedPoMutation.mutate({
             val,

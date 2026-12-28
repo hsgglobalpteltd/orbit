@@ -8,6 +8,7 @@ import "@mantine/notifications/styles.css";
 import { theme } from "./theme";
 import { App } from "./App";
 import { startOrbitPwaAndFavicon } from "../../shared/lib/favicon-switcher";
+import { UpdateAvailableModal } from "../../shared/components/UpdateAvailableModal";
 
 startOrbitPwaAndFavicon();
 
@@ -26,6 +27,7 @@ createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <MantineProvider theme={theme} defaultColorScheme="light">
         <Notifications position="top-right" />
+        <UpdateAvailableModal />
         <App />
       </MantineProvider>
     </QueryClientProvider>

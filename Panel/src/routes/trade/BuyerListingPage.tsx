@@ -50,6 +50,7 @@ import {
   fetchBuyers,
   fetchCatalogProducts,
   fetchPagedBuyerListingItems,
+  moveBuyerListingItems,
   updateBuyerListingItem,
   updateBuyerPriceSheet,
   type BuyerPriceSheetItemRecord,
@@ -257,8 +258,12 @@ export function BuyerListingPage() {
   }>({ open: false, editing: null });
   const [sheetName, setSheetName] = useState("");
   const [sheetBuyerIds, setSheetBuyerIds] = useState<string[]>([]);
-  const [sheetChainId, setSheetChainId] = useState<string | null>(null);
+  const [sheetChainIds, setSheetChainIds] = useState<string[]>([]);
   const [sheetDesc, setSheetDesc] = useState("");
+  const [moveModal, setMoveModal] = useState<{
+    item: BuyerPriceSheetItemRecord;
+    targetSheetId: string | null;
+  } | null>(null);
 
   // Delete Confirm Modal
   const [deleteConfirm, setDeleteConfirm] = useState<{
@@ -609,15 +614,18 @@ export function BuyerListingPage() {
 
   const saveSheetMutation = useMutation({
     mutationFn: () => {
-      const selectedChain = (buyerChainsQuery.data?.chains || []).find(
-        (ch) => ch.id === sheetChainId
-      );
+      const allChains = buyerChainsQuery.data?.chains || [];
+      const selectedChains = allChains.filter((ch) => sheetChainIds.includes(ch.id));
+      const chainIds = selectedChains.map((ch) => ch.id);
+      const chainNames = selectedChains.map((ch) => ch.chain_name);
       const payload = {
         name: sheetName.trim(),
         buyer_id: sheetBuyerIds[0] || null,
         buyer_ids: sheetBuyerIds,
-        chain_id: selectedChain?.id || "",
-        chain_name: selectedChain?.chain_name || "",
+        chain_id: chainIds[0] || "",
+        chain_name: chainNames[0] || "",
+        chain_ids: chainIds,
+        chain_names: chainNames,
         description: sheetDesc.trim(),
       };
       if (sheetModal.editing) {
@@ -633,6 +641,27 @@ export function BuyerListingPage() {
     },
     onError: (err: Error) => {
       notifications.show({ color: "red", title: "Save Failed", message: err.message });
+    },
+  });
+
+  const moveItemMutation = useMutation({
+    mutationFn: ({ itemId, targetSheetId }: { itemId: string; targetSheetId: string }) =>
+      moveBuyerListingItems({
+        item_ids: [itemId],
+        target_sheet_id: targetSheetId,
+        action_by: actorName,
+      }),
+    onSuccess: () => {
+      invalidateAll();
+      setMoveModal(null);
+      notifications.show({
+        color: "green",
+        title: "Moved",
+        message: "Item moved to target sheet.",
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({ color: "red", title: "Move Failed", message: err.message });
     },
   });
 
@@ -791,7 +820,7 @@ export function BuyerListingPage() {
   const openNewSheet = () => {
     setSheetName("");
     setSheetBuyerIds([]);
-    setSheetChainId(null);
+    setSheetChainIds([]);
     setSheetDesc("");
     setSheetModal({ open: true, editing: null });
   };
@@ -799,10 +828,42 @@ export function BuyerListingPage() {
   const openEditSheet = (sheet: BuyerPriceSheetRecord) => {
     setSheetName(sheet.name);
     setSheetBuyerIds(getSheetBuyerIds(sheet));
-    setSheetChainId(sheet.chain_id || null);
+    const initialChains =
+      Array.isArray(sheet.chain_ids) && sheet.chain_ids.length > 0
+        ? sheet.chain_ids
+        : sheet.chain_id
+          ? [sheet.chain_id]
+          : [];
+    setSheetChainIds(initialChains);
     setSheetDesc(sheet.description || "");
     setSheetModal({ open: true, editing: sheet });
   };
+
+  const getSheetChainLabel = (sheet: BuyerPriceSheetRecord): string | null => {
+    const buyerIds = getSheetBuyerIds(sheet);
+    const hasChains = (buyerChainsQuery.data?.chains || []).some((ch) =>
+      buyerIds.includes(ch.buyer_id)
+    );
+    if (!hasChains) return null;
+    const names =
+      Array.isArray(sheet.chain_names) && sheet.chain_names.length > 0
+        ? sheet.chain_names
+        : sheet.chain_name
+          ? [sheet.chain_name]
+          : [];
+    return names.length > 0 ? names.join(", ") : "All Chains";
+  };
+
+  const siblingMoveTargets = useMemo(() => {
+    if (!activeSheet) return [];
+    const currentBuyers = new Set(getSheetBuyerIds(activeSheet));
+    return sheets.filter((s) => {
+      if (s.id === activeSheet.id) return false;
+      const sBuyers = getSheetBuyerIds(s);
+      if (currentBuyers.size === 0) return sBuyers.length === 0;
+      return sBuyers.some((bid) => currentBuyers.has(bid));
+    });
+  }, [activeSheet, sheets]);
 
   return (
     <Paper withBorder h="100%" style={{ display: "flex", flexDirection: "column", overflow: "hidden" }}>
@@ -963,7 +1024,10 @@ export function BuyerListingPage() {
                               >
                                 <Text size="xs" fw={isSelected ? 600 : 400} truncate flex={1}>
                                   {sheet.name}
-                                  {sheet.chain_name ? ` · ${sheet.chain_name}` : ""}
+                                  {(() => {
+                                    const cl = getSheetChainLabel(sheet);
+                                    return cl ? ` · ${cl}` : "";
+                                  })()}
                                 </Text>
                                 <ActionIcon
                                   size="xs"
@@ -1017,7 +1081,10 @@ export function BuyerListingPage() {
                           <Box miw={0} flex={1}>
                             <Text size="xs" fw={600} truncate>
                               {sheet.name}
-                              {sheet.chain_name ? ` · ${sheet.chain_name}` : ""}
+                              {(() => {
+                                const cl = getSheetChainLabel(sheet);
+                                return cl ? ` · ${cl}` : "";
+                              })()}
                             </Text>
                             <Text size="xs" c="dimmed" truncate>
                               {buyerNameLabel || "Unassigned Buyer"}
@@ -1535,6 +1602,18 @@ export function BuyerListingPage() {
                                                 <Menu.Item onClick={() => openEditItem(item)}>
                                                   Edit
                                                 </Menu.Item>
+                                                {siblingMoveTargets.length > 0 && (
+                                                  <Menu.Item
+                                                    onClick={() =>
+                                                      setMoveModal({
+                                                        item,
+                                                        targetSheetId: siblingMoveTargets[0]?.id || null,
+                                                      })
+                                                    }
+                                                  >
+                                                    Move to Sheet
+                                                  </Menu.Item>
+                                                )}
                                                 <Menu.Item
                                                   color={
                                                     String(item.status || "active").toLowerCase() ===
@@ -2120,7 +2199,12 @@ export function BuyerListingPage() {
             value={sheetBuyerIds}
             onChange={(vals) => {
               setSheetBuyerIds(vals);
-              setSheetChainId(null);
+              const validChainIds = new Set(
+                (buyerChainsQuery.data?.chains || [])
+                  .filter((ch) => vals.includes(ch.buyer_id))
+                  .map((ch) => ch.id)
+              );
+              setSheetChainIds((prev) => prev.filter((id) => validChainIds.has(id)));
             }}
           />
           {(() => {
@@ -2129,17 +2213,17 @@ export function BuyerListingPage() {
             );
             if (availableChains.length === 0) return null;
             return (
-              <Select
-                label="Chain"
-                placeholder="Assign to chain (optional)"
+              <MultiSelect
+                label="Chains"
+                placeholder="All Chains (leave empty for all)"
                 clearable
                 searchable
                 data={availableChains.map((ch) => ({
                   value: ch.id,
                   label: ch.chain_name,
                 }))}
-                value={sheetChainId}
-                onChange={setSheetChainId}
+                value={sheetChainIds}
+                onChange={setSheetChainIds}
               />
             );
           })()}
@@ -2184,6 +2268,54 @@ export function BuyerListingPage() {
                 Save Sheet
               </Button>
             </Group>
+          </Group>
+        </Stack>
+      </Modal>
+
+      {/* Move to Sheet Modal */}
+      <Modal
+        opened={Boolean(moveModal)}
+        onClose={() => setMoveModal(null)}
+        title="Move to Sheet"
+        centered
+      >
+        <Stack gap="md">
+          <Text size="sm">
+            Move <strong>{moveModal?.item.product_sku}</strong> ({moveModal?.item.product_name}) to:
+          </Text>
+          <Select
+            label="Target Sheet"
+            placeholder="Select sheet..."
+            data={siblingMoveTargets.map((s) => {
+              const cl = getSheetChainLabel(s);
+              return {
+                value: s.id,
+                label: cl ? `${s.name} (${cl})` : s.name,
+              };
+            })}
+            value={moveModal?.targetSheetId || null}
+            onChange={(val) =>
+              setMoveModal((prev) => (prev ? { ...prev, targetSheetId: val } : null))
+            }
+          />
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => setMoveModal(null)}>
+              Cancel
+            </Button>
+            <Button
+              loading={moveItemMutation.isPending}
+              disabled={!moveModal?.targetSheetId}
+              onClick={() => {
+                if (moveModal?.item.id && moveModal.targetSheetId) {
+                  moveItemMutation.mutate({
+                    itemId: moveModal.item.id,
+                    targetSheetId: moveModal.targetSheetId,
+                  });
+                }
+              }}
+            >
+              Move Item
+            </Button>
           </Group>
         </Stack>
       </Modal>

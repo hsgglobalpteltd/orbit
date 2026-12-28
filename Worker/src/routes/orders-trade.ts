@@ -2264,14 +2264,25 @@ Rules:
     return null;
   };
 
-  const buyerSheetIds = (allSheets || [])
-    .filter((s) => {
-      const single = String(s.buyer_id || "").trim();
-      const multi = Array.isArray(s.buyer_ids) ? s.buyer_ids.map((x) => String(x || "").trim()) : [];
-      return single === buyerId || multi.includes(buyerId);
-    })
+  const buyerSheets = (allSheets || []).filter((s) => {
+    const single = String(s.buyer_id || "").trim();
+    const multi = Array.isArray(s.buyer_ids) ? s.buyer_ids.map((x) => String(x || "").trim()) : [];
+    return single === buyerId || multi.includes(buyerId);
+  });
+  const buyerSheetIds = buyerSheets
     .map((s) => String(s.id || "").trim())
     .filter(Boolean);
+
+  const sheetChainIdsBySheetId = new Map<string, string[]>();
+  for (const s of buyerSheets) {
+    const sid = String(s.id || "").trim();
+    if (!sid) continue;
+    const multi = Array.isArray(s.chain_ids)
+      ? s.chain_ids.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    const single = String(s.chain_id || "").trim();
+    sheetChainIdsBySheetId.set(sid, multi.length > 0 ? multi : single ? [single] : []);
+  }
 
   let buyerListingItems: Array<Record<string, unknown>> = [];
   if (buyerSheetIds.length > 0) {
@@ -2325,32 +2336,63 @@ Rules:
   }
   catalogProducts.sort((a, b) => a.product_name.localeCompare(b.product_name));
 
-  // Build buyer listing lookup maps (buyer_sku + product_sku)
-  const listingByBuyerSku = new Map<string, Record<string, unknown>>();
-  const listingByOurSku = new Map<string, Record<string, unknown>>();
-  const activeBuyerSkusByOurSku = new Map<string, string[]>();
-  for (const item of buyerListingItems) {
-    const bSku = String(item.buyer_sku || "").trim();
-    const ourSku = String(item.product_sku || "").trim();
-    const isItemActive = String(item.status || "active").trim().toLowerCase() !== "delisted";
-    if (bSku) {
-      listingByBuyerSku.set(normalizeSkuKey(bSku), item);
-      listingByBuyerSku.set(stripLeadingZerosIfNumeric(bSku), item);
-    }
-    if (ourSku) {
-      const k = normalizeSkuKey(ourSku);
-      if (isItemActive || !listingByOurSku.has(k)) {
-        listingByOurSku.set(k, item);
-      }
-      if (isItemActive && bSku) {
-        const list = activeBuyerSkusByOurSku.get(k) || [];
-        if (!list.includes(bSku)) {
-          list.push(bSku);
-          activeBuyerSkusByOurSku.set(k, list);
+  // Build buyer listing lookup maps scoped by chain (specific chain + All-Chains sheets, or all sheets if no chain)
+  type ChainListingMaps = {
+    listingByBuyerSku: Map<string, Record<string, unknown>>;
+    listingByOurSku: Map<string, Record<string, unknown>>;
+    activeBuyerSkusByOurSku: Map<string, string[]>;
+  };
+  const chainMapsCache = new Map<string, ChainListingMaps>();
+  const getListingMapsForChain = (chainId: string): ChainListingMaps => {
+    const cacheKey = chainId || "__ALL__";
+    const cached = chainMapsCache.get(cacheKey);
+    if (cached) return cached;
+
+    const allowedSheetIds = new Set<string>();
+    for (const sid of buyerSheetIds) {
+      if (!chainId) {
+        allowedSheetIds.add(sid);
+      } else {
+        const cids = sheetChainIdsBySheetId.get(sid) || [];
+        if (cids.length === 0 || cids.includes(chainId)) {
+          allowedSheetIds.add(sid);
         }
       }
     }
-  }
+
+    const listingByBuyerSku = new Map<string, Record<string, unknown>>();
+    const listingByOurSku = new Map<string, Record<string, unknown>>();
+    const activeBuyerSkusByOurSku = new Map<string, string[]>();
+
+    for (const item of buyerListingItems) {
+      const sid = String(item.sheet_id || "").trim();
+      if (!allowedSheetIds.has(sid)) continue;
+      const bSku = String(item.buyer_sku || "").trim();
+      const ourSku = String(item.product_sku || "").trim();
+      const isItemActive = String(item.status || "active").trim().toLowerCase() !== "delisted";
+      if (bSku) {
+        listingByBuyerSku.set(normalizeSkuKey(bSku), item);
+        listingByBuyerSku.set(stripLeadingZerosIfNumeric(bSku), item);
+      }
+      if (ourSku) {
+        const k = normalizeSkuKey(ourSku);
+        if (isItemActive || !listingByOurSku.has(k)) {
+          listingByOurSku.set(k, item);
+        }
+        if (isItemActive && bSku) {
+          const list = activeBuyerSkusByOurSku.get(k) || [];
+          if (!list.includes(bSku)) {
+            list.push(bSku);
+            activeBuyerSkusByOurSku.set(k, list);
+          }
+        }
+      }
+    }
+
+    const built = { listingByBuyerSku, listingByOurSku, activeBuyerSkusByOurSku };
+    chainMapsCache.set(cacheKey, built);
+    return built;
+  };
 
   // Merge split POs with identical purchase_order_number
   const mergedMap = new Map<
@@ -2367,6 +2409,7 @@ Rules:
       postal_code: string;
       delivery_date: string;
       matched_address_id: string | null;
+      matched_chain_id: string | null;
       matched_chain_name: string | null;
       location_name: string;
       items: Array<Record<string, unknown>>;
@@ -2452,6 +2495,7 @@ Rules:
           : postalCode,
         delivery_date: deliveryDate,
         matched_address_id: matchedAddr ? String(matchedAddr.id || "") : null,
+        matched_chain_id: matchedChainId || null,
         matched_chain_name: matchedChainId ? chainNameById.get(matchedChainId) || null : null,
         location_name: matchedAddr
           ? String(matchedAddr.location_name || deliveryTo).trim()
@@ -2460,6 +2504,9 @@ Rules:
       });
     }
     const targetPo = mergedMap.get(poKey)!;
+    const { listingByBuyerSku, listingByOurSku, activeBuyerSkusByOurSku } = getListingMapsForChain(
+      targetPo.matched_chain_id || ""
+    );
     for (const pg of pages) {
       if (!targetPo.page_numbers.includes(pg)) targetPo.page_numbers.push(pg);
     }

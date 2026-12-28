@@ -9,6 +9,7 @@ import { App } from './App';
 import { AuthProvider } from './core/context/AuthContext';
 import { ToastProvider } from './core/ui/Toast';
 import { startOrbitPwaAndFavicon } from '../../shared/lib/favicon-switcher';
+import { UpdateAvailableModal } from '../../shared/components/UpdateAvailableModal';
 
 startOrbitPwaAndFavicon();
 
@@ -43,6 +44,7 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <MantineProvider theme={theme}>
       <Notifications position="top-center" zIndex={12000} />
+      <UpdateAvailableModal />
       <AuthProvider>
         <ToastProvider>
           <App />

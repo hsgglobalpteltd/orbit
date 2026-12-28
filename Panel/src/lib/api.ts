@@ -1451,6 +1451,8 @@ export interface BuyerPriceSheetRecord {
   buyer_id: string | null;
   chain_id?: string;
   chain_name?: string;
+  chain_ids?: string[];
+  chain_names?: string[];
 }
 
 export interface PriceLogEntry {
@@ -1503,6 +1505,8 @@ export function createBuyerPriceSheet(payload: {
   buyer_ids?: string[];
   chain_id?: string;
   chain_name?: string;
+  chain_ids?: string[];
+  chain_names?: string[];
   description?: string;
 }) {
   return apiFetch<{ sheet: BuyerPriceSheetRecord }>("/api/buyer-listing/sheets", {
@@ -1519,6 +1523,8 @@ export function updateBuyerPriceSheet(
     buyer_ids?: string[];
     chain_id?: string;
     chain_name?: string;
+    chain_ids?: string[];
+    chain_names?: string[];
     description?: string;
   }
 ) {
@@ -1540,13 +1546,18 @@ export function deleteBuyerPriceSheet(id: string) {
 
 export function fetchPagedBuyerListingItems(params: {
   sheetId?: string | null;
+  sheetIds?: string[];
   status?: string;
   search?: string;
   page?: number;
   limit?: number;
 } = {}) {
   const qs = new URLSearchParams();
-  if (params.sheetId) qs.set("sheet_id", params.sheetId);
+  if (params.sheetIds && params.sheetIds.length > 0) {
+    qs.set("sheet_ids", params.sheetIds.join(","));
+  } else if (params.sheetId) {
+    qs.set("sheet_id", params.sheetId);
+  }
   if (params.status && params.status !== "All") qs.set("status", params.status);
   if (params.search?.trim()) qs.set("search", params.search.trim());
   qs.set("page", String(params.page || 1));
@@ -1618,9 +1629,24 @@ export function fetchCatalogProducts() {
   );
 }
 
+export function moveBuyerListingItems(payload: {
+  item_ids: string[];
+  target_sheet_id: string;
+  action_by?: string;
+}) {
+  return apiFetch<{ success: boolean; moved_count: number; target_sheet_id: string }>(
+    "/api/buyer-listing/items/move",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
 export function quickRegisterBuyerListingItem(payload: {
   buyer_id: string;
   buyer_name?: string;
+  chain_id?: string;
   product_sku: string;
   product_name?: string;
   buyer_sku: string;

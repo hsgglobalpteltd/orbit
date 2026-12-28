@@ -17,6 +17,8 @@ export interface BuyerPriceSheetRecord {
   buyer_id: string | null;
   chain_id?: string;
   chain_name?: string;
+  chain_ids?: string[];
+  chain_names?: string[];
 }
 
 export interface PriceLogEntry {
@@ -166,16 +168,103 @@ buyerListingRoutes.get("/sheets", async (c) => {
   return c.json({ sheets });
 });
 
-function parseBuyerIds(body: Record<string, unknown>): string[] {
-  if (Array.isArray(body.buyer_ids)) {
+function parseStringArray(val: unknown): string[] {
+  if (Array.isArray(val)) {
     return Array.from(
-      new Set(body.buyer_ids.map((v) => String(v || "").trim()).filter(Boolean)),
+      new Set(val.map((v) => String(v || "").trim()).filter(Boolean))
     );
   }
+  return [];
+}
+
+function parseBuyerIds(body: Record<string, unknown>): string[] {
+  const arr = parseStringArray(body.buyer_ids);
+  if (arr.length > 0) return arr;
   if (typeof body.buyer_id === "string" && body.buyer_id.trim()) {
     return [body.buyer_id.trim()];
   }
   return [];
+}
+
+function parseChainSelection(body: Record<string, unknown>): {
+  chainIds: string[];
+  chainNames: string[];
+} {
+  let chainIds = parseStringArray(body.chain_ids);
+  let chainNames = parseStringArray(body.chain_names);
+  if (chainIds.length === 0 && typeof body.chain_id === "string" && body.chain_id.trim()) {
+    chainIds = [body.chain_id.trim()];
+  }
+  if (chainNames.length === 0 && typeof body.chain_name === "string" && body.chain_name.trim()) {
+    chainNames = [body.chain_name.trim()];
+  }
+  return { chainIds, chainNames };
+}
+
+function getSheetBuyerIds(sheet: BuyerPriceSheetRecord): string[] {
+  const set = new Set<string>();
+  if (sheet.buyer_id && String(sheet.buyer_id).trim()) {
+    set.add(String(sheet.buyer_id).trim());
+  }
+  if (Array.isArray(sheet.buyer_ids)) {
+    for (const id of sheet.buyer_ids) {
+      const s = String(id || "").trim();
+      if (s) set.add(s);
+    }
+  }
+  return Array.from(set);
+}
+
+async function getBuyerSiblingSheets(
+  env: AppEnv["Bindings"],
+  sheetId: string
+): Promise<{ targetSheet: BuyerPriceSheetRecord | null; siblingSheets: BuyerPriceSheetRecord[] }> {
+  const sheets =
+    (await supabaseQuery<BuyerPriceSheetRecord[]>(env, "buyer_price_sheets")) || [];
+  const targetSheet = sheets.find((s) => s.id === sheetId) || null;
+  if (!targetSheet) return { targetSheet: null, siblingSheets: [] };
+  const buyerIds = new Set(getSheetBuyerIds(targetSheet));
+  if (buyerIds.size === 0) {
+    return { targetSheet, siblingSheets: [targetSheet] };
+  }
+  const siblingSheets = sheets.filter((s) =>
+    getSheetBuyerIds(s).some((bid) => buyerIds.has(bid))
+  );
+  return { targetSheet, siblingSheets };
+}
+
+async function findDuplicateBuyerSkuInBuyer(
+  env: AppEnv["Bindings"],
+  sheetId: string,
+  candidateSkus: string[],
+  excludeItemId?: string
+): Promise<{ buyer_sku: string; sheet_name: string } | null> {
+  const normalizedTargets = new Set(
+    candidateSkus.map((s) => s.trim().toUpperCase()).filter(Boolean)
+  );
+  if (normalizedTargets.size === 0) return null;
+
+  const { siblingSheets } = await getBuyerSiblingSheets(env, sheetId);
+  if (siblingSheets.length === 0) return null;
+
+  const sheetNameById = new Map(siblingSheets.map((s) => [s.id, s.name]));
+  const items =
+    (await supabaseQuery<BuyerPriceSheetItemRecord[]>(env, "buyer_price_sheet_items", {
+      filters: { sheet_id: `in.(${siblingSheets.map((s) => s.id).join(",")})` },
+      select: "id,sheet_id,buyer_sku",
+    })) || [];
+
+  for (const it of items) {
+    if (excludeItemId && it.id === excludeItemId) continue;
+    const sku = String(it.buyer_sku || "").trim().toUpperCase();
+    if (sku && normalizedTargets.has(sku)) {
+      return {
+        buyer_sku: sku,
+        sheet_name: sheetNameById.get(it.sheet_id) || it.sheet_id,
+      };
+    }
+  }
+  return null;
 }
 
 // POST /api/buyer-listing/sheets
@@ -184,8 +273,7 @@ buyerListingRoutes.post("/sheets", async (c) => {
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const buyerIds = parseBuyerIds(body);
   const buyerId = buyerIds[0] || null;
-  const chainId = typeof body.chain_id === "string" ? body.chain_id.trim() : "";
-  const chainName = typeof body.chain_name === "string" ? body.chain_name.trim() : "";
+  const { chainIds, chainNames } = parseChainSelection(body);
   const description = typeof body.description === "string" ? body.description.trim() : "";
 
   if (!name) {
@@ -201,8 +289,10 @@ buyerListingRoutes.post("/sheets", async (c) => {
       name,
       buyer_id: buyerId,
       buyer_ids: buyerIds,
-      chain_id: chainId,
-      chain_name: chainName,
+      chain_id: chainIds[0] || "",
+      chain_name: chainNames[0] || "",
+      chain_ids: chainIds,
+      chain_names: chainNames,
       description,
       created_at: now,
       updated_at: now,
@@ -221,8 +311,7 @@ buyerListingRoutes.patch("/sheets/:id", async (c) => {
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const buyerIds = parseBuyerIds(body);
   const buyerId = buyerIds[0] || null;
-  const chainId = typeof body.chain_id === "string" ? body.chain_id.trim() : "";
-  const chainName = typeof body.chain_name === "string" ? body.chain_name.trim() : "";
+  const { chainIds, chainNames } = parseChainSelection(body);
   const description = typeof body.description === "string" ? body.description.trim() : "";
 
   if (!name) {
@@ -236,8 +325,10 @@ buyerListingRoutes.patch("/sheets/:id", async (c) => {
       name,
       buyer_id: buyerId,
       buyer_ids: buyerIds,
-      chain_id: chainId,
-      chain_name: chainName,
+      chain_id: chainIds[0] || "",
+      chain_name: chainNames[0] || "",
+      chain_ids: chainIds,
+      chain_names: chainNames,
       description,
       updated_at: Date.now(),
     },
@@ -267,9 +358,10 @@ buyerListingRoutes.delete("/sheets/:id", async (c) => {
   return c.json({ success: true });
 });
 
-// GET /api/buyer-listing/items?sheet_id=...&status=...&search=...&page=1&limit=10
+// GET /api/buyer-listing/items?sheet_id=...&sheet_ids=...&status=...&search=...&page=1&limit=10
 buyerListingRoutes.get("/items", async (c) => {
   const sheetId = c.req.query("sheet_id");
+  const sheetIdsRaw = c.req.query("sheet_ids");
   const status = c.req.query("status");
   const search = (c.req.query("search") || "").trim();
   const page = Math.max(1, parseInt(c.req.query("page") || "1", 10) || 1);
@@ -277,7 +369,18 @@ buyerListingRoutes.get("/items", async (c) => {
   const offset = (page - 1) * limit;
 
   const filters: Record<string, string> = {};
-  if (sheetId) filters.sheet_id = sheetId;
+  if (sheetIdsRaw) {
+    const ids = sheetIdsRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (ids.length === 0) {
+      return c.json({ items: [], total: 0, page, limit, total_pages: 1 });
+    }
+    filters.sheet_id = `in.(${ids.join(",")})`;
+  } else if (sheetId) {
+    filters.sheet_id = sheetId;
+  }
   if (status && status !== "All") filters.status = status.toLowerCase();
 
   const rawParams: string[] = [];
@@ -326,6 +429,19 @@ buyerListingRoutes.post("/items/batch", async (c) => {
 
   if (!sheetId || itemsInput.length === 0) {
     return c.json({ error: "Price Sheet and at least one item are required." }, 400);
+  }
+
+  const candidateBuyerSkus = itemsInput.map((item) =>
+    String(item.buyer_sku || item.product_sku || "").trim().toUpperCase()
+  );
+  const dupBatch = await findDuplicateBuyerSkuInBuyer(c.env, sheetId, candidateBuyerSkus);
+  if (dupBatch) {
+    return c.json(
+      {
+        error: `Buyer SKU "${dupBatch.buyer_sku}" already exists in sheet "${dupBatch.sheet_name}" for this buyer.`,
+      },
+      409
+    );
   }
 
   const now = Date.now();
@@ -490,6 +606,18 @@ buyerListingRoutes.post("/items", async (c) => {
     return c.json({ error: "Price Sheet, Product SKU, and Product Name are required." }, 400);
   }
 
+  if (buyerSku) {
+    const dup = await findDuplicateBuyerSkuInBuyer(c.env, sheetId, [buyerSku]);
+    if (dup) {
+      return c.json(
+        {
+          error: `Buyer SKU "${dup.buyer_sku}" already exists in sheet "${dup.sheet_name}" for this buyer.`,
+        },
+        409
+      );
+    }
+  }
+
   const now = Date.now();
   const productId = await resolveCatalogProductId(c.env, body.product_id, productSku);
   const id = `BPSI_${sheetId}_${productSku}_${listingType.toLowerCase()}_${now.toString(36)}`;
@@ -539,6 +667,7 @@ buyerListingRoutes.post("/quick-register", async (c) => {
   const body = await readJsonBody(c);
   const buyerId = typeof body.buyer_id === "string" ? body.buyer_id.trim() : "";
   const buyerName = typeof body.buyer_name === "string" ? body.buyer_name.trim() : "";
+  const chainId = typeof body.chain_id === "string" ? body.chain_id.trim() : "";
   const productSku = typeof body.product_sku === "string" ? body.product_sku.trim().toUpperCase() : "";
   const productName = typeof body.product_name === "string" ? body.product_name.trim().toUpperCase() : "";
   const buyerSku = typeof body.buyer_sku === "string" ? body.buyer_sku.trim().toUpperCase() : "";
@@ -562,9 +691,53 @@ buyerListingRoutes.post("/quick-register", async (c) => {
   const sheets =
     (await supabaseQuery<BuyerPriceSheetRecord[]>(c.env, "buyer_price_sheets")) || [];
 
-  let targetSheet = sheets.find(
+  const buyerSheets = sheets.filter(
     (s) => s.buyer_id === buyerId || (Array.isArray(s.buyer_ids) && s.buyer_ids.includes(buyerId))
   );
+
+  // Enforce Buyer SKU uniqueness across ALL sheets of this buyer
+  if (buyerSheets.length > 0) {
+    const allBuyerItems =
+      (await supabaseQuery<BuyerPriceSheetItemRecord[]>(c.env, "buyer_price_sheet_items", {
+        filters: { sheet_id: `in.(${buyerSheets.map((s) => s.id).join(",")})` },
+      })) || [];
+    const existingMatch = allBuyerItems.find((it) => {
+      const itBuyerSku = String(it.buyer_sku || "").trim().toUpperCase();
+      const itProdSku = String(it.product_sku || "").trim().toUpperCase();
+      if (buyerSku) {
+        return itBuyerSku === buyerSku.toUpperCase();
+      }
+      return !itBuyerSku && itProdSku === productSku.toUpperCase();
+    });
+    if (existingMatch) {
+      const matchedSheet = buyerSheets.find((s) => s.id === existingMatch.sheet_id);
+      return c.json({
+        sheet_id: existingMatch.sheet_id,
+        sheet_name: matchedSheet?.name || "",
+        created_sheet: false,
+        already_registered: true,
+        item: existingMatch,
+      });
+    }
+  }
+
+  const sheetHasChain = (s: BuyerPriceSheetRecord, cid: string) => {
+    const ids = Array.isArray(s.chain_ids) && s.chain_ids.length > 0
+      ? s.chain_ids
+      : s.chain_id
+        ? [s.chain_id]
+        : [];
+    return ids.includes(cid);
+  };
+  const sheetIsAllChains = (s: BuyerPriceSheetRecord) => {
+    const ids = Array.isArray(s.chain_ids) ? s.chain_ids : [];
+    return ids.length === 0 && !String(s.chain_id || "").trim();
+  };
+
+  let targetSheet =
+    (chainId ? buyerSheets.find((s) => sheetHasChain(s, chainId)) : undefined) ||
+    buyerSheets.find((s) => sheetIsAllChains(s)) ||
+    buyerSheets[0];
   let createdSheet = false;
 
   if (!targetSheet) {
@@ -594,30 +767,6 @@ buyerListingRoutes.post("/quick-register", async (c) => {
     };
     createdSheet = true;
     await invalidateTableCache(c.env, "buyer_price_sheets");
-  }
-
-  const existingItems =
-    (await supabaseQuery<BuyerPriceSheetItemRecord[]>(c.env, "buyer_price_sheet_items", {
-      filters: { sheet_id: targetSheet.id },
-    })) || [];
-
-  const existingMatch = existingItems.find((it) => {
-    const itBuyerSku = String(it.buyer_sku || "").trim().toUpperCase();
-    const itProdSku = String(it.product_sku || "").trim().toUpperCase();
-    if (buyerSku) {
-      return itBuyerSku === buyerSku.toUpperCase();
-    }
-    return !itBuyerSku && itProdSku === productSku.toUpperCase();
-  });
-
-  if (existingMatch) {
-    return c.json({
-      sheet_id: targetSheet.id,
-      sheet_name: targetSheet.name,
-      created_sheet: createdSheet,
-      already_registered: true,
-      item: existingMatch,
-    });
   }
 
   const resolvedName = productName || productSku;
@@ -709,6 +858,17 @@ buyerListingRoutes.patch("/items/:id", async (c) => {
       : String(existing.product_name || "").toUpperCase();
   const buyerSku =
     typeof body.buyer_sku === "string" ? body.buyer_sku.trim().toUpperCase() : String(existing.buyer_sku || "").toUpperCase();
+  if (buyerSku && buyerSku !== String(existing.buyer_sku || "").trim().toUpperCase()) {
+    const dup = await findDuplicateBuyerSkuInBuyer(c.env, existing.sheet_id, [buyerSku], id);
+    if (dup) {
+      return c.json(
+        {
+          error: `Buyer SKU "${dup.buyer_sku}" already exists in sheet "${dup.sheet_name}" for this buyer.`,
+        },
+        409
+      );
+    }
+  }
   const uom =
     typeof body.uom === "string" && body.uom.trim() ? body.uom.trim() : existing.uom;
   const packSize =
@@ -780,6 +940,84 @@ buyerListingRoutes.patch("/items/:id", async (c) => {
   );
 
   return c.json({ item: updated });
+});
+
+// POST /api/buyer-listing/items/move (Move items to another sheet of the same buyer)
+buyerListingRoutes.post("/items/move", async (c) => {
+  const body = await readJsonBody(c);
+  const itemIds = parseStringArray(body.item_ids);
+  const targetSheetId = typeof body.target_sheet_id === "string" ? body.target_sheet_id.trim() : "";
+  const actionBy =
+    typeof body.action_by === "string" && body.action_by ? body.action_by : "Operator";
+
+  if (itemIds.length === 0 || !targetSheetId) {
+    return c.json({ error: "item_ids and target_sheet_id are required." }, 400);
+  }
+
+  const sheets =
+    (await supabaseQuery<BuyerPriceSheetRecord[]>(c.env, "buyer_price_sheets")) || [];
+  const sheetById = new Map(sheets.map((s) => [s.id, s]));
+  const targetSheet = sheetById.get(targetSheetId);
+  if (!targetSheet) {
+    return c.json({ error: "Target sheet not found." }, 404);
+  }
+  const targetBuyers = new Set(getSheetBuyerIds(targetSheet));
+
+  const items =
+    (await supabaseQuery<BuyerPriceSheetItemRecord[]>(c.env, "buyer_price_sheet_items", {
+      filters: { id: `in.(${itemIds.join(",")})` },
+    })) || [];
+  if (items.length === 0) {
+    return c.json({ error: "No matching listing items found." }, 404);
+  }
+
+  for (const it of items) {
+    const srcSheet = sheetById.get(it.sheet_id);
+    if (!srcSheet) {
+      return c.json({ error: "Source sheet not found." }, 404);
+    }
+    const srcBuyers = getSheetBuyerIds(srcSheet);
+    if (
+      targetBuyers.size > 0 &&
+      srcBuyers.length > 0 &&
+      !srcBuyers.some((b) => targetBuyers.has(b))
+    ) {
+      return c.json(
+        { error: "Items can only be moved between sheets belonging to the same buyer." },
+        400
+      );
+    }
+  }
+
+  const now = Date.now();
+  let movedCount = 0;
+  for (const it of items) {
+    if (it.sheet_id === targetSheetId) continue;
+    const srcName = sheetById.get(it.sheet_id)?.name || it.sheet_id;
+    const nextLogs: PriceLogEntry[] = [
+      ...parsePriceLogs(it.price_logs),
+      {
+        action: `Moved from "${srcName}" to "${targetSheet.name}"`,
+        cost_price: it.cost_price,
+        buyer_price: it.buyer_price,
+        market_price: it.market_price,
+        action_by: actionBy,
+        timestamp: now,
+      },
+    ];
+    await supabaseQuery(c.env, "buyer_price_sheet_items", {
+      method: "PATCH",
+      filters: { id: it.id },
+      body: {
+        sheet_id: targetSheetId,
+        price_logs: nextLogs,
+        updated_at: now,
+      },
+    });
+    movedCount++;
+  }
+
+  return c.json({ success: true, moved_count: movedCount, target_sheet_id: targetSheetId });
 });
 
 // DELETE /api/buyer-listing/items/:id

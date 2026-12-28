@@ -7,6 +7,7 @@ import { Notifications } from "@mantine/notifications";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { retailTheme } from "./theme";
 import { App } from "./App";
+import { UpdateAvailableModal } from "../../shared/components/UpdateAvailableModal";
 import {
   checkAndSyncVersions,
   hydrateQueryClientFromIdb,
@@ -60,6 +61,7 @@ createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <MantineProvider theme={retailTheme}>
         <Notifications position="top-right" />
+        <UpdateAvailableModal />
         <App />
       </MantineProvider>
     </QueryClientProvider>

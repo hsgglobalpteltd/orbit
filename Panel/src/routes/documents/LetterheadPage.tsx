@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Popover } from "@mantine/core";
 import { RichTextEditor } from "@mantine/tiptap";
@@ -9,6 +9,7 @@ import TextAlign from "@tiptap/extension-text-align";
 import { TableKit } from "@tiptap/extension-table";
 import {
   IconCheck,
+  IconChevronDown,
   IconDeviceFloppy,
   IconEye,
   IconTrash,
@@ -18,8 +19,9 @@ import {
   Box,
   Button,
   Divider,
-  FileButton,
   Group,
+  Loader,
+  Menu,
   Modal,
   Paper,
   ScrollArea,
@@ -95,7 +97,7 @@ function createEmptyDraft(): LetterheadDraft {
     recipientAddress: "",
     subject: "",
     confidential: false,
-    signatureMode: "letter",
+    signatureMode: "none",
     includeFirstPageInitial: false,
     signatoryName: "",
     signatoryRole: "",
@@ -125,8 +127,10 @@ export function LetterheadPage() {
   const user = getStoredUser();
   const canEdit = getPagePermission(user, "/document/generate-letter") === "edit";
 
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState<LetterheadDraft>(() => loadDraftFromStorage());
   const [importing, setImporting] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [pdfPreview, setPdfPreview] = useState<{
     title: string;
@@ -373,50 +377,40 @@ export function LetterheadPage() {
             </Text>
           </Box>
 
-          <Group gap="xs" wrap="nowrap">
-            <FileButton
-              accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-              onChange={(f) => void handleFileUpload(f)}
-            >
-              {(props) => (
-                <Button
-                  {...props}
-                  size="xs"
-                  variant="default"
-                  loading={importing}
-                  leftSection={<IconUpload size={14} />}
-                >
-                  Upload DOCX / PDF
-                </Button>
-              )}
-            </FileButton>
+          <Button.Group>
             <Button
-              size="xs"
-              variant="default"
-              leftSection={<IconTrash size={14} />}
-              onClick={handleClear}
-            >
-              Clear
-            </Button>
-            {canEdit && (
-              <Button
-                size="xs"
-                variant="default"
-                leftSection={<IconDeviceFloppy size={14} />}
-                onClick={openSaveModal}
-              >
-                Publish Document
-              </Button>
-            )}
-            <Button
-              size="xs"
+              size="sm"
               loading={generating}
               leftSection={<IconEye size={14} />}
               onClick={() => void handlePreviewPdf()}
             >
-              Preview Draft PDF
+              Preview Draft
             </Button>
-          </Group>
+            <Menu position="bottom-end" withinPortal>
+              <Menu.Target>
+                <Button size="sm" px={8} aria-label="Preview actions">
+                  <IconChevronDown size={14} stroke={1.6} />
+                </Button>
+              </Menu.Target>
+              <Menu.Dropdown>
+                {canEdit && (
+                  <Menu.Item
+                    leftSection={<IconDeviceFloppy size={14} />}
+                    onClick={openSaveModal}
+                  >
+                    Publish Document
+                  </Menu.Item>
+                )}
+                <Menu.Item
+                  color="red"
+                  leftSection={<IconTrash size={14} />}
+                  onClick={handleClear}
+                >
+                  Clear
+                </Menu.Item>
+              </Menu.Dropdown>
+            </Menu>
+          </Button.Group>
         </Group>
 
         <Group
@@ -671,13 +665,95 @@ export function LetterheadPage() {
                 Preview uses DRAFT watermark. Running number ({displayDocNo}) is assigned only when you Publish Document.
               </Text>
 
+              <input
+                ref={fileInputRef}
+                type="file"
+                hidden
+                accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                onChange={(e) => {
+                  const file = e.currentTarget.files?.[0] || null;
+                  e.currentTarget.value = "";
+                  void handleFileUpload(file);
+                }}
+              />
+              <Box
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  if (!importing) fileInputRef.current?.click();
+                }}
+                onKeyDown={(e) => {
+                  if ((e.key === "Enter" || e.key === " ") && !importing) {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!dragActive) setDragActive(true);
+                }}
+                onDragLeave={(e) => {
+                  if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                  setDragActive(false);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragActive(false);
+                  if (importing) return;
+                  const file = e.dataTransfer.files?.[0] || null;
+                  if (!file) return;
+                  if (!/\.(docx|pdf)$/i.test(file.name)) {
+                    notifications.show({
+                      color: "red",
+                      title: "Unsupported File",
+                      message: "Please drop a .docx or .pdf file.",
+                    });
+                    return;
+                  }
+                  void handleFileUpload(file);
+                }}
+                style={{
+                  border: `1px dashed ${
+                    dragActive
+                      ? "var(--mantine-color-green-6)"
+                      : "var(--mantine-color-default-border)"
+                  }`,
+                  borderRadius: "var(--mantine-radius-sm)",
+                  padding: "12px",
+                  textAlign: "center",
+                  cursor: importing ? "wait" : "pointer",
+                  backgroundColor: dragActive
+                    ? "var(--mantine-color-green-light)"
+                    : "transparent",
+                  transition: "border-color 150ms ease, background-color 150ms ease",
+                }}
+              >
+                <Stack gap={4} align="center">
+                  {importing ? (
+                    <Loader size="xs" />
+                  ) : (
+                    <IconUpload size={16} stroke={1.6} />
+                  )}
+                  <Text size="xs" fw={500}>
+                    {importing
+                      ? "Importing document..."
+                      : "Drop DOCX or PDF here, or click to upload"}
+                  </Text>
+                  {draft.sourceFileName && (
+                    <Text size="xs" c="dimmed" truncate maw="100%">
+                      Loaded: {draft.sourceFileName}
+                    </Text>
+                  )}
+                </Stack>
+              </Box>
+
               <Divider my={4} />
 
               <Text size="xs" fw={700} tt="uppercase" c="dimmed">
                 Header Box
               </Text>
               <TextInput
-                label="Header Box Title (ALL CAPS)"
+                label="Header Box Title"
                 size="xs"
                 placeholder="OFFICIAL LETTER"
                 value={draft.headerBoxTitle}
@@ -700,7 +776,7 @@ export function LetterheadPage() {
               <Divider my={4} />
 
               <Text size="xs" fw={700} tt="uppercase" c="dimmed">
-                Sub Header (2 Columns)
+                Sub Header
               </Text>
               <TextInput
                 label="To (Received Name)"
@@ -767,7 +843,7 @@ export function LetterheadPage() {
               <Divider my={4} />
 
               <Text size="xs" fw={700} tt="uppercase" c="dimmed">
-                Signature Box (Bottom)
+                Signature Box
               </Text>
               <Select
                 label="Signature Mode"
@@ -781,7 +857,7 @@ export function LetterheadPage() {
                 onChange={(val) =>
                   setDraft((p) => ({
                     ...p,
-                    signatureMode: (val as LetterheadSignatureMode) || "letter",
+                    signatureMode: (val as LetterheadSignatureMode) || "none",
                   }))
                 }
               />

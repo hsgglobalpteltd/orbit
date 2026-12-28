@@ -10,6 +10,7 @@ import "./nav.css";
 import { theme } from "./theme";
 import { router } from "./router";
 import { startOrbitPwaAndFavicon } from "../../shared/lib/favicon-switcher";
+import { UpdateAvailableModal } from "../../shared/components/UpdateAvailableModal";
 import {
   checkAndSyncVersions,
   hydrateQueryClientFromIdb,
@@ -71,6 +72,7 @@ createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <MantineProvider theme={theme} defaultColorScheme="light">
         <Notifications position="top-right" />
+        <UpdateAvailableModal />
         <RouterProvider router={router} />
       </MantineProvider>
     </QueryClientProvider>
