@@ -45,6 +45,7 @@ export interface ReturnOrderRecord {
     cn_number?: string;
     cn_date?: number;
     rtv_file_url?: string;
+    rtv_snapshot_urls?: string[];
     grtn_file_url?: string;
     cn_file_url?: string;
   };
@@ -233,6 +234,8 @@ returnOrdersRoutes.get("/", async (c) => {
   const status = c.req.query("status");
   const fulfillmentTab = c.req.query("fulfillment_tab");
   const search = (c.req.query("search") || "").trim();
+  const markSearchMatch = search.match(/^([a-zA-Z]+)\.$/);
+  const targetMark = markSearchMatch ? markSearchMatch[1].toUpperCase() : "";
   const page = Math.max(1, parseInt(c.req.query("page") || "1", 10) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(c.req.query("limit") || "10", 10) || 10));
   const offset = (page - 1) * limit;
@@ -248,7 +251,7 @@ returnOrdersRoutes.get("/", async (c) => {
       rawParams.push("fulfillment_status=neq.Collected");
     }
   }
-  if (search) {
+  if (search && !(targetMark && fulfillmentTab === "Pending")) {
     const safe = search.replace(/[,()*]/g, " ").trim();
     if (safe) {
       const pattern = `*${safe}*`;
@@ -270,6 +273,43 @@ returnOrdersRoutes.get("/", async (c) => {
       : fulfillmentTab === "Collected"
       ? "updated_at.desc"
       : "create_date.desc";
+
+  if (targetMark && fulfillmentTab === "Pending") {
+    const RETURN_ALPHA = "ABCDEFGHIJKLMNOPQSTUVWXYZ";
+    const indexToReturnMark = (idx: number) => {
+      const safe = Math.max(0, idx);
+      const repeat = Math.floor(safe / RETURN_ALPHA.length) + 1;
+      return RETURN_ALPHA[safe % RETURN_ALPHA.length].repeat(repeat);
+    };
+    const { data: allPending } = await supabasePagedQuery<ReturnOrderRecord>(
+      c.env,
+      "orders_return",
+      {
+        filters: Object.keys(filters).length > 0 ? filters : undefined,
+        rawParams: rawParams.length > 0 ? rawParams : undefined,
+        order: orderBy,
+        limit: 500,
+        offset: 0,
+      }
+    );
+    const matched = (allPending || [])
+      .map((ro, idx) => {
+        const existingMark = String((ro as { mark_group?: string }).mark_group || "")
+          .trim()
+          .toUpperCase();
+        const resolvedMark = existingMark || indexToReturnMark(idx);
+        return { ...ro, mark_group: resolvedMark };
+      })
+      .filter((ro) => String((ro as { mark_group?: string }).mark_group || "").toUpperCase() === targetMark);
+    const sliced = matched.slice(offset, offset + limit);
+    return c.json({
+      return_orders: sliced,
+      total: matched.length,
+      page,
+      limit,
+      total_pages: Math.max(1, Math.ceil(matched.length / limit)),
+    });
+  }
 
   const { data, total } = await supabasePagedQuery<ReturnOrderRecord>(
     c.env,
@@ -348,7 +388,7 @@ Rules:
   const rawText = await callGeminiRtvOcr(apiKey, prompt, cleanBase64, mimeType);
   const rawRtvs = cleanAndParseJsonArray(rawText);
 
-  const [allSheets, allProducts, buyerAddresses, buyerChains] = await Promise.all([
+  const [allSheets, allProducts, buyerAddresses, buyerChains, existingReturns] = await Promise.all([
     supabaseQuery<Array<Record<string, unknown>>>(c.env, "buyer_price_sheets"),
     supabaseQuery<Array<Record<string, unknown>>>(c.env, "catalog_products", { limit: 2000 }),
     supabaseQuery<Array<Record<string, unknown>>>(c.env, "buyer_addresses", {
@@ -357,7 +397,15 @@ Rules:
     supabaseQuery<Array<Record<string, unknown>>>(c.env, "buyer_chains", {
       filters: { buyer_id: buyerId },
     }),
+    supabaseQuery<Array<{ rtv_number?: string }>>(c.env, "orders_return", {
+      select: "rtv_number",
+    }),
   ]);
+  const existingRtvSet = new Set(
+    (existingReturns || [])
+      .map((r) => String(r.rtv_number || "").trim().toUpperCase())
+      .filter(Boolean)
+  );
 
   const chainNameById = new Map<string, string>();
   for (const ch of buyerChains || []) {
@@ -402,10 +450,25 @@ Rules:
     return null;
   };
 
-  const buyerSheetIds = (allSheets || [])
-    .filter((s) => String(s.buyer_id || "") === buyerId)
-    .map((s) => String(s.id || ""))
+  const buyerSheets = (allSheets || []).filter((s) => {
+    const single = String(s.buyer_id || "").trim();
+    const multi = Array.isArray(s.buyer_ids) ? s.buyer_ids.map((x) => String(x || "").trim()) : [];
+    return single === buyerId || multi.includes(buyerId);
+  });
+  const buyerSheetIds = buyerSheets
+    .map((s) => String(s.id || "").trim())
     .filter(Boolean);
+
+  const sheetChainIdsBySheetId = new Map<string, string[]>();
+  for (const s of buyerSheets) {
+    const sid = String(s.id || "").trim();
+    if (!sid) continue;
+    const multi = Array.isArray(s.chain_ids)
+      ? s.chain_ids.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    const single = String(s.chain_id || "").trim();
+    sheetChainIdsBySheetId.set(sid, multi.length > 0 ? multi : single ? [single] : []);
+  }
 
   const sheetItemsArrays = await Promise.all(
     buyerSheetIds.map((sid) =>
@@ -418,19 +481,50 @@ Rules:
     .flat()
     .filter((x): x is Record<string, unknown> => Boolean(x));
 
-  const byBuyerSku = new Map<string, Record<string, unknown>>();
-  const byBuyerSkuStripped = new Map<string, Record<string, unknown>>();
-  const byListingEan = new Map<string, Record<string, unknown>>();
-  for (const li of buyerListingItems) {
-    const bSku = normalizeSkuKey(li.buyer_sku);
-    if (bSku) {
-      if (!byBuyerSku.has(bSku)) byBuyerSku.set(bSku, li);
-      const stripped = stripLeadingZerosIfNumeric(bSku);
-      if (stripped && !byBuyerSkuStripped.has(stripped)) byBuyerSkuStripped.set(stripped, li);
+  const chainMapsCache = new Map<
+    string,
+    {
+      byBuyerSku: Map<string, Record<string, unknown>>;
+      byBuyerSkuStripped: Map<string, Record<string, unknown>>;
+      byListingEan: Map<string, Record<string, unknown>>;
     }
-    const ean = normalizeSkuKey(li.ean13 || li.barcode);
-    if (ean && !byListingEan.has(ean)) byListingEan.set(ean, li);
-  }
+  >();
+  const getListingMapsForChain = (chainId: string) => {
+    const cacheKey = chainId || "__ALL__";
+    const cached = chainMapsCache.get(cacheKey);
+    if (cached) return cached;
+
+    const allowedSheetIds = new Set<string>();
+    for (const sid of buyerSheetIds) {
+      if (!chainId) {
+        allowedSheetIds.add(sid);
+      } else {
+        const cids = sheetChainIdsBySheetId.get(sid) || [];
+        if (cids.length === 0 || cids.includes(chainId)) {
+          allowedSheetIds.add(sid);
+        }
+      }
+    }
+
+    const byBuyerSku = new Map<string, Record<string, unknown>>();
+    const byBuyerSkuStripped = new Map<string, Record<string, unknown>>();
+    const byListingEan = new Map<string, Record<string, unknown>>();
+    for (const li of buyerListingItems) {
+      const sid = String(li.sheet_id || "").trim();
+      if (!allowedSheetIds.has(sid)) continue;
+      const bSku = normalizeSkuKey(li.buyer_sku);
+      if (bSku) {
+        if (!byBuyerSku.has(bSku)) byBuyerSku.set(bSku, li);
+        const stripped = stripLeadingZerosIfNumeric(bSku);
+        if (stripped && !byBuyerSkuStripped.has(stripped)) byBuyerSkuStripped.set(stripped, li);
+      }
+      const ean = normalizeSkuKey(li.ean13 || li.barcode);
+      if (ean && !byListingEan.has(ean)) byListingEan.set(ean, li);
+    }
+    const built = { byBuyerSku, byBuyerSkuStripped, byListingEan };
+    chainMapsCache.set(cacheKey, built);
+    return built;
+  };
 
   const productBySku = new Map<string, Record<string, unknown>>();
   const productByEan = new Map<string, Record<string, unknown>>();
@@ -447,6 +541,16 @@ Rules:
       rec.rtv_number || rec.return_number || `RTV-${idx + 1}`
     ).trim();
     const rawItems = Array.isArray(rec.items) ? rec.items : [];
+
+    const pickupFrom = String(rec.pickup_from || "").trim();
+    const pickupAddress = String(rec.pickup_address || "").trim();
+    const postalCode = String(rec.postal_code || "").trim();
+    const matchedAddr = findMatchedAddress(postalCode, pickupFrom, pickupAddress);
+    const matchedChainId = matchedAddr?.chain_id ? String(matchedAddr.chain_id).trim() : "";
+    const matchedChainName = matchedChainId
+      ? chainNameById.get(matchedChainId) || ""
+      : "";
+    const { byBuyerSku, byBuyerSkuStripped, byListingEan } = getListingMapsForChain(matchedChainId);
 
     const items = rawItems.map((it) => {
       const row = (it && typeof it === "object" ? it : {}) as Record<string, unknown>;
@@ -497,20 +601,14 @@ Rules:
       };
     });
 
-    const pickupFrom = String(rec.pickup_from || "").trim();
-    const pickupAddress = String(rec.pickup_address || "").trim();
-    const postalCode = String(rec.postal_code || "").trim();
-    const matchedAddr = findMatchedAddress(postalCode, pickupFrom, pickupAddress);
-    const matchedChainName = matchedAddr?.chain_id
-      ? chainNameById.get(String(matchedAddr.chain_id)) || ""
-      : "";
-
     return {
       rtv_number: rtvNumber,
+      already_exists: existingRtvSet.has(rtvNumber.toUpperCase()),
       page_numbers: Array.isArray(rec.page_numbers) ? rec.page_numbers : [],
       rtv_buyer_name: String(rec.rtv_buyer_name || "").trim(),
       pickup_date: String(rec.pickup_date || "").trim(),
       matched_address_id: matchedAddr ? String(matchedAddr.id || "") : "",
+      matched_chain_id: matchedChainId || null,
       chain_name: matchedChainName,
       location_name: matchedAddr ? String(matchedAddr.location_name || pickupFrom) : pickupFrom,
       delivery_address: matchedAddr ? String(matchedAddr.address || pickupAddress) : pickupAddress,
@@ -520,6 +618,260 @@ Rules:
   });
 
   return c.json({ return_orders: parsedRtvs });
+});
+
+// POST /api/return-orders/stage-rtv-snapshots (Pre-stage RTV page images before Register RTV)
+returnOrdersRoutes.post("/stage-rtv-snapshots", async (c) => {
+  if (!c.env.R2_BUCKET) {
+    return c.json({ error: "Storage bucket is not configured." }, 500);
+  }
+  const body = await readJsonBody(c);
+  const pages = Array.isArray(body.pages)
+    ? body.pages.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    : [];
+  if (pages.length === 0) {
+    return c.json({ error: "At least one page image is required." }, 400);
+  }
+
+  const token = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  const versionTs = Date.now();
+  const urls: string[] = [];
+  const keys: string[] = [];
+
+  for (let i = 0; i < pages.length; i++) {
+    const dataUrl = pages[i].trim();
+    const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!match) continue;
+    const mime = match[1];
+    const ext = mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : "png";
+    const binStr = atob(match[2]);
+    const bytes = new Uint8Array(binStr.length);
+    for (let j = 0; j < binStr.length; j++) bytes[j] = binStr.charCodeAt(j);
+
+    const filename = `staging_${token}_p${i + 1}.${ext}`;
+    const key = `orders/rtv-img/${filename}`;
+    await c.env.R2_BUCKET.put(key, bytes, {
+      httpMetadata: { contentType: mime },
+    });
+    keys.push(key);
+    urls.push(
+      `https://orbit.hsgglobalpteltd.workers.dev/api/return-orders/rtv-image/${filename}?v=${versionTs}`
+    );
+  }
+
+  if (urls.length === 0) {
+    return c.json({ error: "No valid image pages provided." }, 400);
+  }
+
+  return c.json({ urls, keys });
+});
+
+// DELETE /api/return-orders/stage-rtv-snapshots (Clean up unused staged RTV snapshots)
+returnOrdersRoutes.delete("/stage-rtv-snapshots", async (c) => {
+  if (!c.env.R2_BUCKET) return c.json({ ok: true, deleted: 0 });
+  const body = await readJsonBody(c);
+  const keys = Array.isArray(body.keys)
+    ? body.keys.filter(
+        (k): k is string =>
+          typeof k === "string" && k.startsWith("orders/rtv-img/staging_")
+      )
+    : [];
+  if (keys.length > 0) {
+    await Promise.all(keys.map((k) => c.env.R2_BUCKET!.delete(k)));
+  }
+  return c.json({ ok: true, deleted: keys.length });
+});
+
+// POST /api/return-orders/:docNumber/rtv-snapshots (Attach Original RTV page snapshots)
+returnOrdersRoutes.post("/:docNumber/rtv-snapshots", async (c) => {
+  if (!c.env.R2_BUCKET) {
+    return c.json({ error: "Storage bucket is not configured." }, 500);
+  }
+  const docNumber = c.req.param("docNumber");
+  const existing = await supabaseQuery<ReturnOrderRecord>(c.env, "orders_return", {
+    filters: { doc_number: docNumber },
+    single: true,
+  });
+  if (!existing) {
+    return c.json({ error: "Return order not found." }, 404);
+  }
+  const body = await readJsonBody(c);
+  const pages = Array.isArray(body.pages)
+    ? body.pages.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    : [];
+  if (pages.length === 0) {
+    return c.json({ error: "At least one page image is required." }, 400);
+  }
+
+  const safeDoc = docNumber.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const versionTs = Date.now();
+  const urls: string[] = [];
+
+  for (let i = 0; i < pages.length; i++) {
+    const dataUrl = pages[i].trim();
+    const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!match) continue;
+    const mime = match[1];
+    const ext = mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : "png";
+    const binStr = atob(match[2]);
+    const bytes = new Uint8Array(binStr.length);
+    for (let j = 0; j < binStr.length; j++) bytes[j] = binStr.charCodeAt(j);
+
+    const filename = `${safeDoc}_p${i + 1}.${ext}`;
+    await c.env.R2_BUCKET.put(`orders/rtv-img/${filename}`, bytes, {
+      httpMetadata: { contentType: mime },
+    });
+    urls.push(
+      `https://orbit.hsgglobalpteltd.workers.dev/api/return-orders/rtv-image/${filename}?v=${versionTs}`
+    );
+  }
+
+  if (urls.length === 0) {
+    return c.json({ error: "No valid image pages provided." }, 400);
+  }
+
+  const nextRef = { ...(existing.ref_document || {}), rtv_snapshot_urls: urls };
+  const updated = await supabaseQuery<ReturnOrderRecord>(c.env, "orders_return", {
+    method: "PATCH",
+    filters: { doc_number: docNumber },
+    body: { ref_document: nextRef, updated_at: versionTs },
+    single: true,
+  });
+
+  await invalidateTableCache(c.env, "orders_return");
+  return c.json({ rtv_snapshot_urls: urls, return_order: updated });
+});
+
+// GET /api/return-orders/rtv-image/:filename (Serve Original RTV snapshot from R2)
+returnOrdersRoutes.get("/rtv-image/:filename", async (c) => {
+  if (!c.env.R2_BUCKET) return c.notFound();
+  const filename = c.req.param("filename").replace(/[^a-zA-Z0-9._-]/g, "");
+  const obj = await c.env.R2_BUCKET.get(`orders/rtv-img/${filename}`);
+  if (!obj) return c.notFound();
+  const headers = new Headers();
+  obj.writeHttpMetadata(headers);
+  headers.set("Cache-Control", "public, max-age=31536000");
+  headers.set("Access-Control-Allow-Origin", "*");
+  return new Response(obj.body, { headers });
+});
+
+// POST /api/return-orders/bulk (Bulk Register Uploaded RTVs -> status Pending, Direct to Fulfillment)
+returnOrdersRoutes.post("/bulk", async (c) => {
+  const body = await readJsonBody(c);
+  const rawOrders = Array.isArray(body.orders)
+    ? (body.orders as Array<Record<string, unknown>>)
+    : [];
+  const createdBy =
+    typeof body.created_by === "string" && body.created_by ? body.created_by : "Operator";
+
+  if (rawOrders.length === 0) {
+    return c.json({ error: "At least one Return Order is required." }, 400);
+  }
+
+  const now = Date.now();
+  const prefix = getSgReturnPrefix(now);
+  const [existingByDoc, existingByRtv] = await Promise.all([
+    supabaseQuery<Array<{ doc_number: string }>>(c.env, "orders_return", {
+      filters: { doc_number: `like.${prefix}*` },
+      order: "doc_number.desc",
+    }),
+    supabaseQuery<Array<{ rtv_number?: string }>>(c.env, "orders_return", {
+      select: "rtv_number",
+    }),
+  ]);
+
+  let maxSeq = 0;
+  for (const row of existingByDoc || []) {
+    if (row.doc_number && row.doc_number.startsWith(prefix)) {
+      const suffix = parseInt(row.doc_number.slice(prefix.length), 10);
+      if (!Number.isNaN(suffix) && suffix > maxSeq) maxSeq = suffix;
+    }
+  }
+  const existingRtvSet = new Set(
+    (existingByRtv || [])
+      .map((r) => String(r.rtv_number || "").trim().toUpperCase())
+      .filter(Boolean)
+  );
+
+  const created: ReturnOrderRecord[] = [];
+  const skipped: string[] = [];
+
+  for (const item of rawOrders) {
+    const rawRtv = typeof item.rtv_number === "string" ? item.rtv_number.trim() : "";
+    if (rawRtv && existingRtvSet.has(rawRtv.toUpperCase())) {
+      skipped.push(rawRtv);
+      continue;
+    }
+
+    maxSeq += 1;
+    const docNumber = `${prefix}${String(maxSeq).padStart(3, "0")}`;
+    const rtvNumber = rawRtv || docNumber;
+    existingRtvSet.add(rtvNumber.toUpperCase());
+
+    const buyerDetails =
+      item.buyer_details && typeof item.buyer_details === "object"
+        ? (item.buyer_details as ReturnOrderRecord["buyer_details"])
+        : {};
+    const rtvItems = Array.isArray(item.rtv_items) ? (item.rtv_items as OrderLineItem[]) : [];
+    const rtvSnapshotUrls = Array.isArray(item.rtv_snapshot_urls)
+      ? item.rtv_snapshot_urls.filter(
+          (u): u is string => typeof u === "string" && u.trim().length > 0
+        )
+      : [];
+    const refDoc =
+      item.ref_document && typeof item.ref_document === "object"
+        ? { ...(item.ref_document as ReturnOrderRecord["ref_document"]) }
+        : {};
+    if (rtvSnapshotUrls.length > 0) {
+      refDoc.rtv_snapshot_urls = rtvSnapshotUrls;
+    }
+
+    const resolvedLatLng =
+      typeof item.lat_lng === "string" && item.lat_lng.trim()
+        ? item.lat_lng.trim()
+        : await resolveBuyerAddressLatLng(c.env, buyerDetails);
+
+    const record: ReturnOrderRecord = {
+      doc_number: docNumber,
+      rtv_number: rtvNumber,
+      channel: typeof item.channel === "string" && item.channel ? item.channel : "B2B",
+      source: typeof item.source === "string" && item.source ? item.source : "upload_rtv",
+      status: "Pending",
+      create_date: typeof item.create_date === "number" ? item.create_date : now,
+      pickup_date: typeof item.pickup_date === "number" ? item.pickup_date : now,
+      buyer_details: buyerDetails,
+      return_items: {
+        rtv_items: rtvItems,
+        grtn_items: [],
+      },
+      ref_document: refDoc,
+      final_cn: {},
+      issue_remark: "",
+      lat_lng: resolvedLatLng,
+      fulfillment_status: "Ready to Collect",
+      fulfillment_type: "Normal",
+      logs: [
+        {
+          action: "RTV Uploaded",
+          actionBy: createdBy,
+          remark: `Bulk registered RTV ${rtvNumber} (${docNumber})`,
+          timestamp: now,
+        },
+      ],
+      created_by: createdBy,
+      updated_at: now,
+    };
+
+    const inserted = await supabaseQuery<ReturnOrderRecord>(c.env, "orders_return", {
+      method: "POST",
+      body: record,
+      single: true,
+    });
+    created.push(inserted || record);
+  }
+
+  await invalidateTableCache(c.env, "orders_return");
+  return c.json({ return_orders: created, skipped }, 201);
 });
 
 // POST /api/return-orders (Register Uploaded RTV -> status Pending)

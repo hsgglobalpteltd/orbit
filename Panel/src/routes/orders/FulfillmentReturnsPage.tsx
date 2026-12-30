@@ -143,30 +143,13 @@ export function CollectFulfillmentPanel() {
 
   const collectQuery = useQuery({
     queryKey: ["collect-fulfillment", activeTab, debouncedSearch, page, pageSize],
-    queryFn: async () => {
-      if (markMatch) {
-        if (markTargetIndex === null || markTargetIndex < 0) {
-          return { return_orders: [], total: 0, page: 1, limit: 1, total_pages: 1 };
-        }
-        const res = await fetchReturnOrders({
-          fulfillment_tab: "Pending",
-          page: markTargetIndex + 1,
-          limit: 1,
-        });
-        return {
-          ...res,
-          total: res.return_orders.length,
-          page: 1,
-          total_pages: 1,
-        };
-      }
-      return fetchReturnOrders({
+    queryFn: () =>
+      fetchReturnOrders({
         fulfillment_tab: activeTab,
         search: debouncedSearch || undefined,
         page,
         limit: pageSize,
-      });
-    },
+      }),
     placeholderData: keepPreviousData,
   });
 

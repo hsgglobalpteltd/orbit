@@ -10,6 +10,7 @@ import {
 import {
   ActionIcon,
   AppShell,
+  Box,
   Burger,
   Group,
   Menu,
@@ -18,6 +19,7 @@ import {
   UnstyledButton,
 } from "@mantine/core";
 import type { OrbitNavLinkItem, OrbitNavSection } from "./Navigation";
+import { SyncProgressBar } from "../SyncProgressBar";
 
 export interface ShellHeaderProps {
   collapsed: boolean;
@@ -121,6 +123,10 @@ export function Header({
             </Group>
           )}
         </Group>
+
+        <Box flex={1} miw={0} px="sm">
+          <SyncProgressBar />
+        </Box>
 
         <Group gap="sm" wrap="nowrap">
           {headerRightSlot}

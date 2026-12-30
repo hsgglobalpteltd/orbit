@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { PdfModule } from "../../../../shared/components/PdfModule";
 import { TablePaginationFooter } from "../../../../shared/components/DataTable";
 import { ExpandableSearchInput } from "../../../../shared/components/ExpandableSearchInput";
@@ -43,6 +43,7 @@ import {
   notifications,
 } from "@/ui";
 import {
+  bulkCreateReturnOrders,
   createReturnOrder,
   deleteReturnOrder,
   fetchAllBuyerLocations,
@@ -56,11 +57,24 @@ import {
   parseRtvPdf,
   quickRegisterBuyerListingItem,
   recordReturnGrtn,
+  stageRtvSnapshots,
+  uploadReturnOrderRtvSnapshots,
   type OrderLineItem,
+  type ParsedRtvEntry,
   type ReturnOrderRecord,
 } from "@/lib/api";
 import { getStoredUser } from "@/lib/session";
-import { generateReturnPdfBlobUrl, type ReturnDocType } from "../../../../shared/lib/pdfGenerator";
+import {
+  generateOriginalPoPdfBlobUrl,
+  generateReturnPdfBlobUrl,
+  renderPdfFilePagesToDataUrls,
+  type ReturnDocType,
+} from "../../../../shared/lib/pdfGenerator";
+
+type ReturnViewerDocType = ReturnDocType | "ORIGINAL_RTV";
+type DraftRtvState = ParsedRtvEntry & {
+  staged_rtv_snapshot_urls?: string[];
+};
 
 type ReturnTabFilter = "Pending" | "Processing" | "Completed";
 const RETURN_STATUS_TABS: ReturnTabFilter[] = ["Pending", "Processing", "Completed"];
@@ -124,27 +138,60 @@ export function ReturnOrdersPanel() {
   const [unifiedRtvOpen, setUnifiedRtvOpen] = useState(false);
   const [unifiedRtvMode, setUnifiedRtvMode] = useState<"upload" | "custom">("custom");
   const [unifiedActiveBuyerId, setUnifiedActiveBuyerId] = useState<string>("");
+  const [unifiedActiveChainId, setUnifiedActiveChainId] = useState<string>("");
   const [unifiedRtvInitialValue, setUnifiedRtvInitialValue] = useState<
     Partial<UnifiedOrderFormValue> | undefined
   >(undefined);
+  const [draftRtvs, setDraftRtvs] = useState<DraftRtvState[]>([]);
+  const [activeDraftIdx, setActiveDraftIdx] = useState(0);
+  const [uploadPdfBlobUrl, setUploadPdfBlobUrl] = useState<string | null>(null);
+  const attachRtvInputRef = useRef<HTMLInputElement>(null);
+  const attachRtvDocRef = useRef<string | null>(null);
 
   // PDF Blob Viewer state (matching Purchase Orders)
   const [viewer, setViewer] = useState<{
     order: ReturnOrderRecord;
-    docType: ReturnDocType;
+    docType: ReturnViewerDocType;
     blobUrl: string | null;
+    loading?: boolean;
   } | null>(null);
 
   const closeViewer = () => {
-    if (viewer?.blobUrl) {
+    if (viewer?.blobUrl && viewer.blobUrl.startsWith("blob:")) {
       URL.revokeObjectURL(viewer.blobUrl);
     }
     setViewer(null);
   };
 
-  const openReturnDocument = async (order: ReturnOrderRecord, docType: ReturnDocType) => {
-    if (viewer?.blobUrl) {
+  const openReturnDocument = async (order: ReturnOrderRecord, docType: ReturnViewerDocType) => {
+    if (viewer?.blobUrl && viewer.blobUrl.startsWith("blob:")) {
       URL.revokeObjectURL(viewer.blobUrl);
+    }
+    if (docType === "ORIGINAL_RTV") {
+      if (order.ref_document?.rtv_file_url) {
+        setViewer({ order, docType, blobUrl: order.ref_document.rtv_file_url, loading: false });
+        return;
+      }
+      const snapUrls = Array.isArray(order.ref_document?.rtv_snapshot_urls)
+        ? order.ref_document.rtv_snapshot_urls
+        : [];
+      if (snapUrls.length === 0) {
+        setViewer({ order, docType, blobUrl: null, loading: false });
+        return;
+      }
+      setViewer({ order, docType, blobUrl: null, loading: true });
+      try {
+        const origUrl = await generateOriginalPoPdfBlobUrl(snapUrls);
+        setViewer({ order, docType, blobUrl: origUrl, loading: false });
+      } catch (err) {
+        setViewer(null);
+        notifications.show({
+          color: "red",
+          title: "PDF Load Failed",
+          message: err instanceof Error ? err.message : "Could not load Original RTV",
+        });
+      }
+      return;
     }
     const isGenerated =
       docType === "RTV"
@@ -154,14 +201,16 @@ export function ReturnOrdersPanel() {
           : Boolean(order.ref_document?.cn_number);
 
     if (!isGenerated) {
-      setViewer({ order, docType, blobUrl: null });
+      setViewer({ order, docType, blobUrl: null, loading: false });
       return;
     }
 
+    setViewer({ order, docType, blobUrl: null, loading: true });
     try {
       const blobUrl = await generateReturnPdfBlobUrl(order, docType);
-      setViewer({ order, docType, blobUrl });
+      setViewer({ order, docType, blobUrl, loading: false });
     } catch (err) {
+      setViewer(null);
       notifications.show({
         color: "red",
         title: "PDF Generation Failed",
@@ -238,22 +287,40 @@ export function ReturnOrdersPanel() {
     staleTime: 30 * 60_000,
   });
 
-  const unifiedBuyerSheetId = useMemo(() => {
-    if (!unifiedActiveBuyerId) return null;
+  const unifiedBuyerSheetIds = useMemo(() => {
+    if (!unifiedActiveBuyerId) return [];
     const sheets = buyerSheetsQuery.data?.sheets || [];
-    return sheets.find((s) => s.buyer_id === unifiedActiveBuyerId)?.id || null;
-  }, [unifiedActiveBuyerId, buyerSheetsQuery.data]);
+    const buyerSheets = sheets.filter(
+      (s) =>
+        s.buyer_id === unifiedActiveBuyerId ||
+        (Array.isArray(s.buyer_ids) && s.buyer_ids.includes(unifiedActiveBuyerId))
+    );
+    if (!unifiedActiveChainId) {
+      return buyerSheets.map((s) => s.id);
+    }
+    return buyerSheets
+      .filter((s) => {
+        const cids =
+          Array.isArray(s.chain_ids) && s.chain_ids.length > 0
+            ? s.chain_ids
+            : s.chain_id
+              ? [s.chain_id]
+              : [];
+        return cids.length === 0 || cids.includes(unifiedActiveChainId);
+      })
+      .map((s) => s.id);
+  }, [unifiedActiveBuyerId, unifiedActiveChainId, buyerSheetsQuery.data]);
 
   const unifiedBuyerPriceItemsQuery = useQuery({
-    queryKey: ["buyer-listing-items", "unified-rtv", unifiedBuyerSheetId],
+    queryKey: ["buyer-listing-items", "unified-rtv", unifiedBuyerSheetIds],
     queryFn: () =>
       fetchPagedBuyerListingItems({
-        sheetId: unifiedBuyerSheetId!,
+        sheetIds: unifiedBuyerSheetIds,
         status: "Active",
         page: 1,
         limit: 500,
       }),
-    enabled: Boolean(unifiedRtvOpen && unifiedBuyerSheetId),
+    enabled: Boolean(unifiedRtvOpen && unifiedBuyerSheetIds.length > 0),
     staleTime: 5 * 60_000,
   });
 
@@ -328,6 +395,8 @@ export function ReturnOrdersPanel() {
   const openCustomReturnModal = () => {
     setUnifiedRtvMode("custom");
     setUnifiedActiveBuyerId("");
+    setUnifiedActiveChainId("");
+    setDraftRtvs([]);
     setUnifiedRtvInitialValue({
       po_number: "",
       order_date: toDateInputValue(),
@@ -366,6 +435,77 @@ export function ReturnOrdersPanel() {
     setRtvNumber("");
     setRtvDateStr(toDateInputValue());
     setRtvItems([]);
+    setDraftRtvs([]);
+    setActiveDraftIdx(0);
+    if (uploadPdfBlobUrl) {
+      URL.revokeObjectURL(uploadPdfBlobUrl);
+      setUploadPdfBlobUrl(null);
+    }
+  };
+
+  const buildDraftRtvInitialValue = (
+    draft: DraftRtvState,
+    targetBuyerId: string
+  ): Partial<UnifiedOrderFormValue> => {
+    const buyerObj = activeBuyers.find((b) => b.id === targetBuyerId);
+    const allChains = allBuyerLocationsQuery.data?.chains || [];
+    const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
+    const buyerChains = allChains.filter((c) => c.buyer_id === targetBuyerId);
+    const buyerAddrs = allAddresses.filter((a) => a.buyer_id === targetBuyerId);
+    const matchedAddr = draft.matched_address_id
+      ? buyerAddrs.find((a) => a.id === draft.matched_address_id)
+      : undefined;
+    const matchedChain = matchedAddr?.chain_id
+      ? buyerChains.find((c) => c.id === matchedAddr.chain_id)
+      : buyerChains.length === 1
+        ? buyerChains[0]
+        : undefined;
+    const billingAddr =
+      buyerAddrs.find(
+        (a) =>
+          String(a.address_type || "").toLowerCase() === "billing" &&
+          buyerObj?.default_billing_address_id === a.id
+      ) || buyerAddrs.find((a) => String(a.address_type || "").toLowerCase() === "billing");
+    const termsDays = Number(buyerObj?.payment_terms_days || 0);
+    const accountKey = buyerObj
+      ? matchedChain
+        ? `buyer:${buyerObj.id}:chain:${matchedChain.id}`
+        : `buyer:${buyerObj.id}`
+      : "__CUSTOM__";
+
+    return {
+      po_number: draft.rtv_number || "",
+      order_date: draft.pickup_date || toDateInputValue(),
+      delivery_date: draft.pickup_date || toDateInputValue(),
+      account_key: accountKey,
+      buyer_id: buyerObj?.id || "",
+      chain_id: matchedChain?.id || "",
+      chain_name: matchedChain?.chain_name || "",
+      recipient_name: matchedChain?.chain_name || buyerObj?.buyer_name || "",
+      address_id: matchedAddr?.id || "",
+      location_name: matchedAddr?.location_name || draft.location_name || "",
+      delivery_address: matchedAddr?.address || draft.delivery_address || "",
+      postal_code: matchedAddr?.postal_code || draft.postal_code || "",
+      chargeable: "C",
+      bill_to: buyerObj?.buyer_name || "",
+      billing_address: billingAddr?.address || "",
+      payment_terms: termsDays > 0 ? `${termsDays} Days` : "Cash Sales",
+      items: (draft.items || []).map((it) => {
+        const sku = String(it.sku || "").trim();
+        return {
+          sku,
+          sku_mode: sku ? "catalog" : "custom",
+          product_name: String(it.product_name || ""),
+          qty: Math.max(1, Math.floor(Number(it.qty || 1))),
+          packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
+          unit_price: Number(it.unit_price || 0),
+          tax_type:
+            it.tax_type === "ZR" ? "ZR" : it.tax_type === "SR9i" ? "SR9i" : "SR9",
+          remarks: [],
+          remark: String(it.remark || ""),
+        };
+      }),
+    };
   };
 
   const handleReadRtv = async (overrideFile?: File | null, overrideBuyerId?: string | null) => {
@@ -391,8 +531,8 @@ export function ReturnOrdersPanel() {
         buyer_id: targetBuyerId,
         buyer_name: targetBuyerName,
       });
-      const first = res.return_orders?.[0];
-      if (!first) {
+      const rawList = res.return_orders || [];
+      if (rawList.length === 0) {
         notifications.show({
           color: "yellow",
           title: "No RTV Found",
@@ -400,80 +540,58 @@ export function ReturnOrdersPanel() {
         });
         return;
       }
+
+      const mapped: DraftRtvState[] = rawList.map((r) => ({ ...r }));
+      const isMultiRtv = mapped.length > 1;
+      const isPdf =
+        targetFile.type.includes("pdf") || targetFile.name.toLowerCase().endsWith(".pdf");
+      const isImg = targetFile.type.startsWith("image/");
+
+      await Promise.all(
+        mapped.map(async (rtv) => {
+          try {
+            const pageNums = rtv.page_numbers;
+            if (isMultiRtv && (!Array.isArray(pageNums) || pageNums.length === 0)) {
+              return;
+            }
+            let pages: string[] = [];
+            if (isPdf) {
+              pages = await renderPdfFilePagesToDataUrls(targetFile, pageNums);
+            } else if (isImg) {
+              pages = [base64];
+            }
+            if (pages.length > 0) {
+              const staged = await stageRtvSnapshots(pages);
+              rtv.staged_rtv_snapshot_urls = staged.urls;
+            }
+          } catch (err) {
+            console.warn("RTV snapshot staging failed for", rtv.rtv_number || "RTV", err);
+          }
+        })
+      );
+
+      if (uploadPdfBlobUrl) URL.revokeObjectURL(uploadPdfBlobUrl);
+      setUploadPdfBlobUrl(URL.createObjectURL(targetFile));
+
+      const first = mapped[0];
+      setDraftRtvs(mapped);
+      setActiveDraftIdx(0);
       setRtvNumber(first.rtv_number || "");
       if (first.pickup_date) setRtvDateStr(first.pickup_date);
       if (first.matched_address_id) setRtvAddressId(first.matched_address_id);
       setRtvItems(first.items || []);
 
-      const buyerObj = activeBuyers.find((b) => b.id === targetBuyerId);
-      const allChains = allBuyerLocationsQuery.data?.chains || [];
-      const allAddresses = allBuyerLocationsQuery.data?.addresses || [];
-      const buyerChains = allChains.filter((c) => c.buyer_id === targetBuyerId);
-      const buyerAddrs = allAddresses.filter((a) => a.buyer_id === targetBuyerId);
-      const matchedAddr = first.matched_address_id
-        ? buyerAddrs.find((a) => a.id === first.matched_address_id)
-        : undefined;
-      const matchedChain = matchedAddr?.chain_id
-        ? buyerChains.find((c) => c.id === matchedAddr.chain_id)
-        : buyerChains.length === 1
-          ? buyerChains[0]
-          : undefined;
-      const billingAddr =
-        buyerAddrs.find(
-          (a) =>
-            String(a.address_type || "").toLowerCase() === "billing" &&
-            buyerObj?.default_billing_address_id === a.id
-        ) ||
-        buyerAddrs.find((a) => String(a.address_type || "").toLowerCase() === "billing");
-      const termsDays = Number(buyerObj?.payment_terms_days || 0);
-      const accountKey = buyerObj
-        ? matchedChain
-          ? `buyer:${buyerObj.id}:chain:${matchedChain.id}`
-          : `buyer:${buyerObj.id}`
-        : "__CUSTOM__";
-
       setUploadOpen(false);
       setUnifiedRtvMode("upload");
       setUnifiedActiveBuyerId(targetBuyerId);
-      setUnifiedRtvInitialValue({
-        po_number: first.rtv_number || "",
-        order_date: first.pickup_date || toDateInputValue(),
-        delivery_date: first.pickup_date || toDateInputValue(),
-        account_key: accountKey,
-        buyer_id: buyerObj?.id || "",
-        chain_id: matchedChain?.id || "",
-        chain_name: matchedChain?.chain_name || "",
-        recipient_name: matchedChain?.chain_name || buyerObj?.buyer_name || "",
-        address_id: matchedAddr?.id || "",
-        location_name: matchedAddr?.location_name || "",
-        delivery_address: matchedAddr?.address || "",
-        postal_code: matchedAddr?.postal_code || "",
-        chargeable: "C",
-        bill_to: buyerObj?.buyer_name || "",
-        billing_address: billingAddr?.address || "",
-        payment_terms: termsDays > 0 ? `${termsDays} Days` : "Cash Sales",
-        items: (first.items || []).map((it) => {
-          const sku = String(it.sku || "").trim();
-          return {
-            sku,
-            sku_mode: sku ? "catalog" : "custom",
-            product_name: String(it.product_name || ""),
-            qty: Math.max(1, Math.floor(Number(it.qty || 1))),
-            packing: sku ? Math.max(1, Math.floor(Number(it.packing || 1))) : null,
-            unit_price: Number(it.unit_price || 0),
-            tax_type:
-              it.tax_type === "ZR" ? "ZR" : it.tax_type === "SR9i" ? "SR9i" : "SR9",
-            remarks: [],
-            remark: String(it.remark || ""),
-          };
-        }),
-      });
+      setUnifiedActiveChainId(first.matched_chain_id || "");
+      setUnifiedRtvInitialValue(buildDraftRtvInitialValue(first, targetBuyerId));
       setUnifiedRtvOpen(true);
 
       notifications.show({
         color: "green",
         title: "RTV Extracted",
-        message: `Loaded ${first.rtv_number} (${first.items?.length || 0} item(s)).`,
+        message: `Extracted ${mapped.length} RTV${mapped.length === 1 ? "" : "s"} (${first.items?.length || 0} item(s) in first).`,
       });
     } catch (err) {
       notifications.show({
@@ -493,8 +611,20 @@ export function ReturnOrdersPanel() {
       notifications.show({
         color: "green",
         title: "RTV Created",
-        message: `Return Order ${res.return_order.rtv_number} is now Pending.`,
+        message: `Return Order ${res.return_order.rtv_number} is now Pending (Direct to Fulfillment).`,
       });
+      if (unifiedRtvMode === "upload" && draftRtvs.length > 1) {
+        const remaining = draftRtvs.filter((_, i) => i !== activeDraftIdx);
+        const nextIdx = Math.min(activeDraftIdx, remaining.length - 1);
+        const nextDraft = remaining[nextIdx];
+        setDraftRtvs(remaining);
+        setActiveDraftIdx(nextIdx);
+        if (nextDraft && rtvBuyerId) {
+          setUnifiedActiveChainId(nextDraft.matched_chain_id || "");
+          setUnifiedRtvInitialValue(buildDraftRtvInitialValue(nextDraft, rtvBuyerId));
+        }
+        return;
+      }
       setUnifiedRtvOpen(false);
       resetUploadModal();
     },
@@ -503,6 +633,52 @@ export function ReturnOrdersPanel() {
         color: "red",
         title: "Create RTV Failed",
         message: err instanceof Error ? err.message : "Failed to create Return Order",
+      });
+    },
+  });
+
+  const bulkCreateMutation = useMutation({
+    mutationFn: bulkCreateReturnOrders,
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["return-orders"] });
+      const createdCount = res.return_orders?.length || 0;
+      const skippedCount = res.skipped?.length || 0;
+      notifications.show({
+        color: createdCount > 0 ? "green" : "yellow",
+        title: "Bulk RTV Registered",
+        message:
+          skippedCount > 0
+            ? `Created ${createdCount} RTV(s) to Fulfillment; skipped ${skippedCount} duplicate(s).`
+            : `Created ${createdCount} RTV(s) directly to Fulfillment.`,
+      });
+      setUnifiedRtvOpen(false);
+      resetUploadModal();
+    },
+    onError: (err) => {
+      notifications.show({
+        color: "red",
+        title: "Bulk RTV Failed",
+        message: err instanceof Error ? err.message : "Failed to register RTVs",
+      });
+    },
+  });
+
+  const attachRtvMutation = useMutation({
+    mutationFn: ({ docNumber, pages }: { docNumber: string; pages: string[] }) =>
+      uploadReturnOrderRtvSnapshots(docNumber, pages),
+    onSuccess: (res, vars) => {
+      queryClient.invalidateQueries({ queryKey: ["return-orders"] });
+      notifications.show({
+        color: "green",
+        title: "Original RTV Attached",
+        message: `Attached ${res.rtv_snapshot_urls.length} page(s) to ${vars.docNumber}.`,
+      });
+    },
+    onError: (err) => {
+      notifications.show({
+        color: "red",
+        title: "Attach RTV Failed",
+        message: err instanceof Error ? err.message : "Could not attach Original RTV.",
       });
     },
   });
@@ -961,6 +1137,17 @@ export function ReturnOrdersPanel() {
                               </Menu.Target>
                               <Menu.Dropdown>
                                 <Menu.Item
+                                  leftSection={<IconUpload size={14} stroke={1.6} />}
+                                  onClick={() => {
+                                    attachRtvDocRef.current = ro.doc_number;
+                                    attachRtvInputRef.current?.click();
+                                  }}
+                                >
+                                  {ro.ref_document?.rtv_snapshot_urls?.length
+                                    ? "Re-Attach RTV"
+                                    : "Attach RTV"}
+                                </Menu.Item>
+                                <Menu.Item
                                   leftSection={<IconFileText size={14} stroke={1.6} />}
                                   onClick={() => openGrtnModal(ro)}
                                 >
@@ -1064,27 +1251,238 @@ export function ReturnOrdersPanel() {
         </Stack>
       </Modal>
 
+      {/* Hidden Attach RTV file input */}
+      <input
+        ref={attachRtvInputRef}
+        type="file"
+        hidden
+        accept="application/pdf,image/*"
+        onChange={async (e) => {
+          const file = e.currentTarget.files?.[0] || null;
+          e.currentTarget.value = "";
+          const docNumber = attachRtvDocRef.current;
+          attachRtvDocRef.current = null;
+          if (!file || !docNumber) return;
+          try {
+            let pages: string[] = [];
+            if (file.type.includes("pdf") || file.name.toLowerCase().endsWith(".pdf")) {
+              pages = await renderPdfFilePagesToDataUrls(file);
+            } else if (file.type.startsWith("image/")) {
+              const dataUrl = await fileToBase64(file);
+              if (dataUrl.startsWith("data:image/")) pages = [dataUrl];
+            }
+            if (pages.length === 0) {
+              notifications.show({
+                color: "red",
+                title: "Attach RTV Failed",
+                message: "Could not render any pages from the selected file.",
+              });
+              return;
+            }
+            attachRtvMutation.mutate({ docNumber, pages });
+          } catch (err) {
+            notifications.show({
+              color: "red",
+              title: "Attach RTV Failed",
+              message: err instanceof Error ? err.message : "Could not read file.",
+            });
+          }
+        }}
+      />
+
       {/* Unified Return Order Modal (Upload RTV Pre-filled & Create Custom Return) */}
       <UnifiedOrderFormModal
         opened={unifiedRtvOpen}
         onClose={() => {
-          if (createMutation.isPending) return;
+          if (createMutation.isPending || bulkCreateMutation.isPending) return;
           setUnifiedRtvOpen(false);
           if (unifiedRtvMode === "upload") {
             resetUploadModal();
           }
         }}
-        title={unifiedRtvMode === "upload" ? "Upload RTV" : "Create Custom Return"}
-        submitLabel="Create Return Order"
-        submitLoading={createMutation.isPending}
+        title={
+          unifiedRtvMode === "upload"
+            ? `Upload RTV${draftRtvs.length > 1 ? ` (${activeDraftIdx + 1} of ${draftRtvs.length})` : ""}`
+            : "Create Custom Return"
+        }
+        submitLabel={
+          unifiedRtvMode === "upload"
+            ? draftRtvs.length > 1
+              ? "Register RTV & Next"
+              : "Register RTV"
+            : "Create Return Order"
+        }
+        submitLoading={createMutation.isPending || bulkCreateMutation.isPending}
         showPoFields
         poNumberLabel="RTV Number"
         orderDateLabel="RTV Date"
+        headerNotice={
+          unifiedRtvMode === "upload" &&
+          (uploadPdfBlobUrl || draftRtvs.length > 1 || draftRtvs[activeDraftIdx]?.already_exists) ? (
+            <Stack gap={6} mb={4}>
+              <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+                <Group gap="xs">
+                  {draftRtvs.length > 1 && (
+                    <Text size="xs" fw={600}>
+                      RTV {activeDraftIdx + 1} of {draftRtvs.length}
+                    </Text>
+                  )}
+                  {draftRtvs[activeDraftIdx]?.already_exists && (
+                    <Text size="xs" c="red" fw={600}>
+                      RTV &ldquo;{draftRtvs[activeDraftIdx].rtv_number}&rdquo; already exists.
+                    </Text>
+                  )}
+                </Group>
+                <Group gap={6}>
+                  {uploadPdfBlobUrl && (
+                    <Button
+                      size="xs"
+                      variant="default"
+                      onClick={() => {
+                        const firstPage = draftRtvs[activeDraftIdx]?.page_numbers?.[0];
+                        const targetUrl =
+                          firstPage && firstPage > 0
+                            ? `${uploadPdfBlobUrl}#page=${firstPage}`
+                            : uploadPdfBlobUrl;
+                        window.open(targetUrl, "_blank", "noopener,noreferrer");
+                      }}
+                    >
+                      View RTV PDF
+                      {draftRtvs[activeDraftIdx]?.page_numbers?.[0]
+                        ? ` (Page ${draftRtvs[activeDraftIdx].page_numbers[0]})`
+                        : ""}
+                    </Button>
+                  )}
+                  {draftRtvs.length > 1 && (
+                    <>
+                      <Button
+                        size="xs"
+                        variant="default"
+                        disabled={activeDraftIdx <= 0}
+                        onClick={() => {
+                          const prevIdx = Math.max(0, activeDraftIdx - 1);
+                          setActiveDraftIdx(prevIdx);
+                          if (rtvBuyerId && draftRtvs[prevIdx]) {
+                            setUnifiedActiveChainId(draftRtvs[prevIdx].matched_chain_id || "");
+                            setUnifiedRtvInitialValue(
+                              buildDraftRtvInitialValue(draftRtvs[prevIdx], rtvBuyerId)
+                            );
+                          }
+                        }}
+                      >
+                        Prev
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="default"
+                        disabled={activeDraftIdx >= draftRtvs.length - 1}
+                        onClick={() => {
+                          const nextIdx = Math.min(draftRtvs.length - 1, activeDraftIdx + 1);
+                          setActiveDraftIdx(nextIdx);
+                          if (rtvBuyerId && draftRtvs[nextIdx]) {
+                            setUnifiedActiveChainId(draftRtvs[nextIdx].matched_chain_id || "");
+                            setUnifiedRtvInitialValue(
+                              buildDraftRtvInitialValue(draftRtvs[nextIdx], rtvBuyerId)
+                            );
+                          }
+                        }}
+                      >
+                        Next
+                      </Button>
+                      <Button
+                        size="xs"
+                        loading={bulkCreateMutation.isPending}
+                        onClick={() => {
+                          if (!rtvBuyerId) return;
+                          const buyerObj = activeBuyers.find((b) => b.id === rtvBuyerId);
+                          const allChains = allBuyerLocationsQuery.data?.chains || [];
+                          const allAddrs = allBuyerLocationsQuery.data?.addresses || [];
+                          const buyerChains = allChains.filter((c) => c.buyer_id === rtvBuyerId);
+                          const buyerAddrs = allAddrs.filter((a) => a.buyer_id === rtvBuyerId);
+
+                          const payloads = draftRtvs
+                            .filter((d) => !d.already_exists)
+                            .map((d) => {
+                              const matchedAddr = d.matched_address_id
+                                ? buyerAddrs.find((a) => a.id === d.matched_address_id)
+                                : undefined;
+                              const matchedChain = matchedAddr?.chain_id
+                                ? buyerChains.find((c) => c.id === matchedAddr.chain_id)
+                                : buyerChains.length === 1
+                                  ? buyerChains[0]
+                                  : undefined;
+                              const pickupMs = fromDateInputValue(
+                                d.pickup_date || toDateInputValue()
+                              );
+                              return {
+                                rtv_number: d.rtv_number || `RTV-${Date.now()}`,
+                                create_date: pickupMs,
+                                pickup_date: pickupMs,
+                                buyer_details: {
+                                  buyer_id: buyerObj?.id,
+                                  address_id: matchedAddr?.id || undefined,
+                                  buyer_code: buyerObj?.company_code || "",
+                                  buyer_name: String(
+                                    buyerObj?.company_details?.company_name ||
+                                      buyerObj?.buyer_name ||
+                                      ""
+                                  ).trim(),
+                                  chain_name: matchedChain?.chain_name || d.chain_name || "",
+                                  location_name:
+                                    matchedAddr?.location_name || d.location_name || "",
+                                  delivery_address:
+                                    matchedAddr?.address || d.delivery_address || "",
+                                  postal_code: matchedAddr?.postal_code || d.postal_code || "",
+                                },
+                                rtv_items: (d.items || []).map((it) => ({
+                                  sku: it.sku || "",
+                                  product_name: it.product_name || "",
+                                  uom: "EA",
+                                  packing: it.packing ?? undefined,
+                                  qty: Number(it.qty) || 1,
+                                  unit_price: Number(it.unit_price) || 0,
+                                  tax_type:
+                                    it.tax_type === "ZR"
+                                      ? ("ZR" as const)
+                                      : it.tax_type === "SR9i"
+                                        ? ("SR9i" as const)
+                                        : ("SR9" as const),
+                                  remark: it.remark || undefined,
+                                })),
+                                rtv_snapshot_urls: d.staged_rtv_snapshot_urls,
+                              };
+                            });
+                          if (payloads.length === 0) {
+                            notifications.show({
+                              color: "yellow",
+                              title: "Nothing to Register",
+                              message: "All extracted RTVs already exist in the system.",
+                            });
+                            return;
+                          }
+                          bulkCreateMutation.mutate({
+                            orders: payloads,
+                            created_by: actionBy,
+                          });
+                        }}
+                      >
+                        Register All ({draftRtvs.filter((d) => !d.already_exists).length})
+                      </Button>
+                    </>
+                  )}
+                </Group>
+              </Group>
+            </Stack>
+          ) : undefined
+        }
         initialValue={unifiedRtvInitialValue}
         buyers={unifiedBuyers}
         catalogProducts={unifiedCatalogProducts}
         getCatalogPrice={getUnifiedCatalogPrice}
-        onBuyerChange={(buyerId) => setUnifiedActiveBuyerId(buyerId)}
+        onBuyerChange={(buyerId, chainId) => {
+          setUnifiedActiveBuyerId(buyerId);
+          setUnifiedActiveChainId(chainId || "");
+        }}
         onSubmit={(val) => {
           const activeBuyer = val.buyer_id
             ? activeBuyers.find((b) => b.id === val.buyer_id)
@@ -1093,6 +1491,8 @@ export function ReturnOrdersPanel() {
           const createMs = fromDateInputValue(val.order_date);
           const pickupMs = fromDateInputValue(val.delivery_date || val.order_date);
           const rtvNum = val.po_number.trim() || `RTV-${Date.now()}`;
+          const activeDraft = unifiedRtvMode === "upload" ? draftRtvs[activeDraftIdx] : undefined;
+          const snapUrls = activeDraft?.staged_rtv_snapshot_urls;
 
           createMutation.mutate({
             rtv_number: rtvNum,
@@ -1123,6 +1523,9 @@ export function ReturnOrdersPanel() {
               remark: it.remark || undefined,
               remarks: it.remarks.length > 0 ? it.remarks : undefined,
             })),
+            ...(snapUrls && snapUrls.length > 0
+              ? { ref_document: { rtv_snapshot_urls: snapUrls } }
+              : {}),
             created_by: actionBy,
           });
         }}
@@ -1431,25 +1834,34 @@ export function ReturnOrdersPanel() {
         opened={Boolean(viewer)}
         onClose={closeViewer}
         blobUrl={viewer?.blobUrl}
+        loading={Boolean(viewer?.loading)}
         iframeTitle={viewer ? `${viewer.order.rtv_number} ${viewer.docType}` : "Document Preview"}
         tabs={[
+          ...(viewer?.order.ref_document?.rtv_file_url ||
+          viewer?.order.ref_document?.rtv_snapshot_urls?.length
+            ? [{ value: "ORIGINAL_RTV", label: "Original RTV" }]
+            : []),
           { value: "RTV", label: "Return Order" },
           { value: "GRTN", label: "Goods Return Note" },
           { value: "CN", label: "Credit Note" },
         ]}
         activeTab={viewer?.docType}
         onTabChange={(val) => {
-          if (viewer) void openReturnDocument(viewer.order, val as ReturnDocType);
+          if (viewer) void openReturnDocument(viewer.order, val as ReturnViewerDocType);
         }}
         emptyTitle={
-          viewer?.docType === "GRTN"
-            ? "Goods Return Note Not Generated Yet"
-            : "Credit Note Not Generated Yet"
+          viewer?.docType === "ORIGINAL_RTV"
+            ? "Original RTV Unavailable"
+            : viewer?.docType === "GRTN"
+              ? "Goods Return Note Not Generated Yet"
+              : "Credit Note Not Generated Yet"
         }
         emptyDescription={
-          viewer?.docType === "GRTN"
-            ? "Generate the GRTN first to preview this document."
-            : "Generate the Credit Note first to preview this document."
+          viewer?.docType === "ORIGINAL_RTV"
+            ? "Could not load the uploaded original RTV file or snapshot."
+            : viewer?.docType === "GRTN"
+              ? "Generate the GRTN first to preview this document."
+              : "Generate the Credit Note first to preview this document."
         }
         emptyAction={
           viewer?.docType === "GRTN" ? (

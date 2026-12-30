@@ -4,7 +4,7 @@ import { IconRefresh } from "@tabler/icons-react";
 
 declare const __ORBIT_BUILD_VERSION__: string | undefined;
 
-const CHECK_INTERVAL_MS = 2 * 60 * 1000;
+const CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
 export function UpdateAvailableModal() {
   const [updateAvailable, setUpdateAvailable] = useState(false);

@@ -2861,7 +2861,11 @@ ordersRoutes.get("/", async (c) => {
   const channel = c.req.query("channel");
   const status = c.req.query("status");
   const fulfillmentTab = c.req.query("fulfillment_tab");
+  const deliveryFilter = (c.req.query("delivery_filter") || "all").trim().toLowerCase();
+  const stageFilter = (c.req.query("stage_filter") || "all").trim().toLowerCase();
   const search = (c.req.query("search") || "").trim();
+  const markSearchMatch = search.match(/^([a-zA-Z]+)\.$/);
+  const targetMark = markSearchMatch ? markSearchMatch[1].toUpperCase() : "";
   const page = Math.max(1, parseInt(c.req.query("page") || "1", 10) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(c.req.query("limit") || "10", 10) || 10));
   const offset = (page - 1) * limit;
@@ -2894,7 +2898,7 @@ ordersRoutes.get("/", async (c) => {
       rawParams.push("status=neq.Cancelled");
     }
   }
-  if (search) {
+  if (search && !(targetMark && (fulfillmentTab === "Pending" || fulfillmentTab === "Delivered"))) {
     const safe = search.replace(/[,()*]/g, " ").trim();
     if (safe) {
       const pattern = `*${safe}*`;
@@ -3229,17 +3233,66 @@ ordersRoutes.get("/", async (c) => {
       };
     });
 
-    const combined = [...enrichedB2b, ...mappedNs, ...enrichedCons]
+    const combinedAll = [...enrichedB2b, ...mappedNs, ...enrichedCons]
       .filter((o) => {
         if (fulfillmentTab !== "Pending") return true;
         const fs = String(o.fulfillment_status || "").trim();
         return fs !== "Delivered" && fs !== "Collected" && fs !== "Cancelled";
       })
-      .sort((a, b) =>
-      fulfillmentTab === "Pending"
-        ? (a.create_date || 0) - (b.create_date || 0)
-        : (b.updated_at || b.create_date || 0) - (a.updated_at || a.create_date || 0)
-    );
+      .sort((a, b) => {
+        if (fulfillmentTab === "Pending") {
+          const da = a.delivery_date || a.create_date || 0;
+          const db = b.delivery_date || b.create_date || 0;
+          if (da !== db) return da - db;
+          return (a.create_date || 0) - (b.create_date || 0);
+        }
+        return (b.updated_at || b.create_date || 0) - (a.updated_at || a.create_date || 0);
+      });
+
+    const DISPATCH_ALPHA = "ABCDEFGHIJKLMNOPQSTUVWXYZ";
+    const indexToAlphaMark = (idx: number) => {
+      const safe = Math.max(0, idx);
+      const repeat = Math.floor(safe / DISPATCH_ALPHA.length) + 1;
+      return DISPATCH_ALPHA[safe % DISPATCH_ALPHA.length].repeat(repeat);
+    };
+
+    const sgNow = new Date(Date.now() + 8 * 3600 * 1000);
+    const sgTodayStartMs =
+      Date.UTC(sgNow.getUTCFullYear(), sgNow.getUTCMonth(), sgNow.getUTCDate()) - 8 * 3600 * 1000;
+    const sgTodayEndMs = sgTodayStartMs + 24 * 3600 * 1000 - 1;
+
+    let combined = targetMark
+      ? combinedAll
+          .map((o, idx) => {
+            const resolvedMark =
+              String(o.mark_group || "").trim().toUpperCase() || indexToAlphaMark(idx);
+            return { ...o, mark_group: resolvedMark };
+          })
+          .filter((o) => String(o.mark_group || "").toUpperCase() === targetMark)
+      : combinedAll;
+
+    if (fulfillmentTab === "Pending" && (deliveryFilter === "due_today" || deliveryFilter === "upcoming")) {
+      combined = combined.filter((o) => {
+        const d = o.delivery_date || o.create_date || 0;
+        return deliveryFilter === "due_today" ? d <= sgTodayEndMs : d > sgTodayEndMs;
+      });
+    }
+
+    if (fulfillmentTab === "Pending" && stageFilter !== "all") {
+      combined = combined.filter((o) => {
+        const st = String(o.fulfillment_status || "Ready to Pick").trim();
+        if (stageFilter === "picking") {
+          return st === "Ready to Pick" || st === "Picking";
+        }
+        if (stageFilter === "ready_to_delivery") {
+          return st === "Ready to Delivery";
+        }
+        if (stageFilter === "out_for_delivery") {
+          return st === "Loaded" || st === "Out for Delivery";
+        }
+        return true;
+      });
+    }
 
     const totalCombined = combined.length;
     const totalPagesCombined = Math.max(1, Math.ceil(totalCombined / limit));

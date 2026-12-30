@@ -13,6 +13,8 @@ import { router } from "./router";
 import { startOrbitPwaAndFavicon } from "../../shared/lib/favicon-switcher";
 import { enforceDesktopOrForwardToOA } from "../../shared/lib/viewportRedirect";
 import { UpdateAvailableModal } from "../../shared/components/UpdateAvailableModal";
+import { IdleScreenOverlay, isPanelIdle } from "./components/IdleScreenOverlay";
+import { fetchPanelSyncSettings } from "./lib/api";
 import { getIdbVersions } from "../../shared/lib/offlineSync";
 import { isAuthenticated } from "./lib/session";
 import {
@@ -32,12 +34,7 @@ const queryClient = new QueryClient({
       retry: (failureCount) =>
         typeof navigator !== "undefined" && !navigator.onLine ? false : failureCount < 1,
       refetchOnWindowFocus: true,
-      refetchInterval: () =>
-        typeof document !== "undefined" &&
-        document.visibilityState === "visible" &&
-        (typeof navigator === "undefined" || navigator.onLine)
-          ? 45_000
-          : false,
+      refetchInterval: false,
     },
   },
 });
@@ -71,15 +68,34 @@ if (typeof window !== "undefined") {
     void queryClient.invalidateQueries();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && navigator.onLine) {
+    if (document.visibilityState === "visible" && navigator.onLine && !isPanelIdle()) {
       void syncPanelVersions(queryClient, false);
     }
   });
-  window.setInterval(() => {
-    if (document.visibilityState === "visible" && navigator.onLine) {
-      void syncPanelVersions(queryClient, false);
-    }
-  }, 60_000);
+  let syncTimerId: number | null = null;
+  const startSyncTimer = (minutes: number) => {
+    if (syncTimerId !== null) window.clearInterval(syncTimerId);
+    const ms = Math.max(1, minutes) * 60_000;
+    syncTimerId = window.setInterval(() => {
+      if (document.visibilityState === "visible" && navigator.onLine && !isPanelIdle()) {
+        void syncPanelVersions(queryClient, false);
+      }
+    }, ms);
+  };
+  startSyncTimer(5);
+  if (isAuthenticated()) {
+    void fetchPanelSyncSettings()
+      .then((res) => {
+        const mins = Number(res?.sync_interval_minutes);
+        if (Number.isFinite(mins) && mins >= 1) startSyncTimer(mins);
+      })
+      .catch(() => undefined);
+  }
+  window.addEventListener("orbit-sync-settings-updated", (e: Event) => {
+    const detail = (e as CustomEvent<{ sync_interval_minutes?: number }>).detail;
+    const mins = Number(detail?.sync_interval_minutes);
+    if (Number.isFinite(mins) && mins >= 1) startSyncTimer(mins);
+  });
   router.subscribe("onResolved", (event) => {
     if (!navigator.onLine || !isAuthenticated()) return;
     const pathname = event.toLocation?.pathname || window.location.pathname || "/";
@@ -110,6 +126,7 @@ if (!enforceDesktopOrForwardToOA()) {
       <MantineProvider theme={theme} defaultColorScheme="light">
         <Notifications position="top-right" />
         <UpdateAvailableModal />
+        <IdleScreenOverlay />
         <QueryClientProvider client={queryClient}>
           <RouterProvider router={router} />
         </QueryClientProvider>

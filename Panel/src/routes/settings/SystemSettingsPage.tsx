@@ -21,12 +21,14 @@ import {
   fetchBuyers,
   fetchCompanyDetails,
   fetchOrdersSetting,
+  fetchPanelSyncSettings,
   fetchTiktokSettings,
   updateAppVersions,
   updateB2bPortalSettings,
   updateB2bPrintSettings,
   updateCompanyDetails,
   updateOrdersSetting,
+  updatePanelSyncSettings,
   updateTiktokSettings,
   updateTiktokShopBuyer,
   verifyOwnPassword,
@@ -117,6 +119,9 @@ export function SystemSettingsPage() {
   const [openWorkflowCard, setOpenWorkflowCard] = useState(false);
   const [openPortalEmailsCard, setOpenPortalEmailsCard] = useState(false);
   const [openTiktokCard, setOpenTiktokCard] = useState(false);
+  const [openSyncCard, setOpenSyncCard] = useState(false);
+  const [syncEveryMinutes, setSyncEveryMinutes] = useState<number>(5);
+  const [idleSleepMinutes, setIdleSleepMinutes] = useState<number>(10);
   const [editingShopBuyer, setEditingShopBuyer] = useState<{
     id: string;
     name: string;
@@ -357,6 +362,44 @@ export function SystemSettingsPage() {
       notifications.show({
         color: "red",
         title: "Failed to Update Versions",
+        message: err.message,
+      });
+    },
+  });
+
+  const panelSyncQuery = useQuery({
+    queryKey: ["panel-sync-settings"],
+    queryFn: fetchPanelSyncSettings,
+  });
+
+  useEffect(() => {
+    const s = panelSyncQuery.data;
+    if (!s) return;
+    setSyncEveryMinutes(Math.max(1, Number(s.sync_interval_minutes) || 5));
+    setIdleSleepMinutes(Math.max(1, Number(s.idle_sleep_minutes) || 10));
+  }, [panelSyncQuery.data]);
+
+  const saveSyncSettingsMutation = useMutation({
+    mutationFn: () =>
+      updatePanelSyncSettings({
+        sync_interval_minutes: syncEveryMinutes,
+        idle_sleep_minutes: idleSleepMinutes,
+      }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["panel-sync-settings"] });
+      window.dispatchEvent(
+        new CustomEvent("orbit-sync-settings-updated", { detail: res })
+      );
+      notifications.show({
+        color: "teal",
+        title: "Sync Settings Saved",
+        message: `Sync every ${res.sync_interval_minutes}m · Screen sleep after ${res.idle_sleep_minutes}m.`,
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({
+        color: "red",
+        title: "Failed to Save Sync Settings",
         message: err.message,
       });
     },
@@ -1279,6 +1322,72 @@ export function SystemSettingsPage() {
                     onClick={() => saveVersionsMutation.mutate()}
                   >
                     Save Version Labels
+                  </Button>
+                </Group>
+              </Stack>
+            </Collapse>
+          </Stack>
+        </Card>
+
+        <Card withBorder radius="md" p="md" style={{ alignSelf: "start" }}>
+          <Stack gap="sm">
+            <Group
+              justify="space-between"
+              align="flex-start"
+              wrap="nowrap"
+              style={{ cursor: "pointer" }}
+              onClick={() => setOpenSyncCard((o) => !o)}
+            >
+              <Box>
+                <Group gap={6} wrap="nowrap">
+                  {openSyncCard ? (
+                    <IconChevronDown size={15} />
+                  ) : (
+                    <IconChevronRight size={15} />
+                  )}
+                  <Text fw={600} size="sm">
+                    Sync &amp; Idle Screen
+                  </Text>
+                </Group>
+                <Text size="xs" c="dimmed" mt={2} ml={21}>
+                  Configure background data sync interval and idle privacy screen timer.
+                </Text>
+              </Box>
+            </Group>
+
+            <Collapse expanded={openSyncCard}>
+              <Stack gap="sm" pt="xs">
+                <NumberInput
+                  label="Sync Data Every"
+                  size="xs"
+                  suffix=" m"
+                  min={1}
+                  max={120}
+                  allowDecimal={false}
+                  value={syncEveryMinutes}
+                  onChange={(val) =>
+                    setSyncEveryMinutes(Math.max(1, Math.min(120, Number(val) || 5)))
+                  }
+                />
+                <NumberInput
+                  label="Screen Sleep After"
+                  size="xs"
+                  suffix=" m"
+                  min={1}
+                  max={240}
+                  allowDecimal={false}
+                  value={idleSleepMinutes}
+                  onChange={(val) =>
+                    setIdleSleepMinutes(Math.max(1, Math.min(240, Number(val) || 10)))
+                  }
+                />
+                <Group justify="flex-end">
+                  <Button
+                    size="xs"
+                    loading={saveSyncSettingsMutation.isPending}
+                    onClick={() => saveSyncSettingsMutation.mutate()}
+                  >
+                    Save Sync Settings
                   </Button>
                 </Group>
               </Stack>

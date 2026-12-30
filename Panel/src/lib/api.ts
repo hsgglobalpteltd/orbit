@@ -473,6 +473,8 @@ export function fetchOrders(params: {
   channel?: "B2B" | "B2C";
   status?: string;
   fulfillment_tab?: "Pending" | "Delivered";
+  delivery_filter?: "all" | "due_today" | "upcoming";
+  stage_filter?: "all" | "picking" | "ready_to_delivery" | "out_for_delivery";
   search?: string;
   page?: number;
   limit?: number;
@@ -481,6 +483,12 @@ export function fetchOrders(params: {
   qs.set("channel", params.channel || "B2B");
   if (params.status && params.status !== "All") qs.set("status", params.status);
   if (params.fulfillment_tab) qs.set("fulfillment_tab", params.fulfillment_tab);
+  if (params.delivery_filter && params.delivery_filter !== "all") {
+    qs.set("delivery_filter", params.delivery_filter);
+  }
+  if (params.stage_filter && params.stage_filter !== "all") {
+    qs.set("stage_filter", params.stage_filter);
+  }
   if (params.search?.trim()) qs.set("search", params.search.trim());
   if (params.page) qs.set("page", String(params.page));
   if (params.limit) qs.set("limit", String(params.limit));
@@ -701,6 +709,7 @@ export interface ReturnOrderRecord {
     cn_number?: string;
     cn_date?: number;
     rtv_file_url?: string;
+    rtv_snapshot_urls?: string[];
     grtn_file_url?: string;
     cn_file_url?: string;
   };
@@ -732,10 +741,12 @@ export interface ReturnOrderRecord {
 
 export interface ParsedRtvEntry {
   rtv_number: string;
+  already_exists?: boolean;
   page_numbers: number[];
   rtv_buyer_name?: string;
   pickup_date?: string;
   matched_address_id?: string;
+  matched_chain_id?: string | null;
   chain_name?: string;
   location_name?: string;
   delivery_address?: string;
@@ -798,6 +809,47 @@ export function parseRtvPdf(payload: {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function stageRtvSnapshots(pages: string[]) {
+  return apiFetch<{ urls: string[]; keys: string[] }>(
+    "/api/return-orders/stage-rtv-snapshots",
+    {
+      method: "POST",
+      body: JSON.stringify({ pages }),
+    }
+  );
+}
+
+export function uploadReturnOrderRtvSnapshots(docNumber: string, pages: string[]) {
+  return apiFetch<{ rtv_snapshot_urls: string[]; return_order: ReturnOrderRecord }>(
+    `/api/return-orders/${encodeURIComponent(docNumber)}/rtv-snapshots`,
+    {
+      method: "POST",
+      body: JSON.stringify({ pages }),
+    }
+  );
+}
+
+export function bulkCreateReturnOrders(payload: {
+  orders: Array<{
+    rtv_number: string;
+    create_date?: number;
+    pickup_date?: number;
+    buyer_details: ReturnOrderRecord["buyer_details"];
+    rtv_items: OrderLineItem[];
+    rtv_snapshot_urls?: string[];
+    ref_document?: ReturnOrderRecord["ref_document"];
+  }>;
+  created_by?: string;
+}) {
+  return apiFetch<{ return_orders: ReturnOrderRecord[]; skipped: string[] }>(
+    "/api/return-orders/bulk",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export function createReturnOrder(payload: {
@@ -3190,6 +3242,26 @@ export function fetchAppVersions() {
 
 export function updateAppVersions(payload: Partial<AppVersionsRecord>) {
   return apiFetch<{ ok: boolean } & AppVersionsRecord>("/api/app-versions", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface PanelSyncSettingsRecord {
+  sync_interval_minutes: number;
+  idle_sleep_minutes: number;
+  updated_at?: number | null;
+}
+
+export function fetchPanelSyncSettings() {
+  return apiFetch<PanelSyncSettingsRecord>("/api/panel-sync-settings");
+}
+
+export function updatePanelSyncSettings(payload: {
+  sync_interval_minutes: number;
+  idle_sleep_minutes: number;
+}) {
+  return apiFetch<{ ok: boolean } & PanelSyncSettingsRecord>("/api/panel-sync-settings", {
     method: "PATCH",
     body: JSON.stringify(payload),
   });

@@ -146,6 +146,61 @@ app.patch("/api/app-versions", async (c) => {
   });
 });
 
+app.get("/api/panel-sync-settings", async (c) => {
+  const rows = await cachedTableMirror<Array<Record<string, unknown>>>(
+    c.env,
+    "orders_setting_sync",
+    async () =>
+      (await supabaseQuery<Array<Record<string, unknown>>>(c.env, "orders_setting", {
+        select: "id,sync_interval_minutes,idle_sleep_minutes,updated_at",
+        filters: { id: "default" },
+        limit: 1,
+      })) || []
+  );
+  const row = rows[0] || {};
+  const syncMins = Math.max(1, Math.min(120, Number(row.sync_interval_minutes) || 5));
+  const idleMins = Math.max(1, Math.min(240, Number(row.idle_sleep_minutes) || 10));
+  return c.json({
+    sync_interval_minutes: syncMins,
+    idle_sleep_minutes: idleMins,
+    updated_at: row.updated_at ? Number(row.updated_at) : null,
+  });
+});
+
+app.patch("/api/panel-sync-settings", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const now = Date.now();
+  const patch: Record<string, unknown> = { updated_at: now };
+  if (body.sync_interval_minutes !== undefined) {
+    const n = Math.round(Number(body.sync_interval_minutes));
+    if (Number.isFinite(n)) patch.sync_interval_minutes = Math.max(1, Math.min(120, n));
+  }
+  if (body.idle_sleep_minutes !== undefined) {
+    const n = Math.round(Number(body.idle_sleep_minutes));
+    if (Number.isFinite(n)) patch.idle_sleep_minutes = Math.max(1, Math.min(240, n));
+  }
+
+  const updated = await supabaseQuery<Record<string, unknown>>(c.env, "orders_setting", {
+    method: "PATCH",
+    filters: { id: "default" },
+    body: patch,
+    single: true,
+  });
+  await invalidateTableCache(c.env, "orders_setting_sync");
+
+  return c.json({
+    ok: true,
+    sync_interval_minutes: Math.max(
+      1,
+      Math.min(120, Number(updated?.sync_interval_minutes ?? patch.sync_interval_minutes ?? 5))
+    ),
+    idle_sleep_minutes: Math.max(
+      1,
+      Math.min(240, Number(updated?.idle_sleep_minutes ?? patch.idle_sleep_minutes ?? 10))
+    ),
+  });
+});
+
 app.get("/api/company-details", async (c) => {
   const rows = await cachedTableMirror<Array<Record<string, unknown>>>(
     c.env,

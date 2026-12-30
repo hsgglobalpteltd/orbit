@@ -361,14 +361,29 @@ export function BuyerListingPage() {
   };
 
   // Filtered Left Sidebar Sheets
+  const getSheetChainSearchText = (s: BuyerPriceSheetRecord): string => {
+    const names = [
+      ...(Array.isArray(s.chain_names) ? s.chain_names : []),
+      ...(s.chain_name ? [s.chain_name] : []),
+    ]
+      .map((n) => String(n || "").trim())
+      .filter(Boolean);
+    return names.join(" ");
+  };
+
   const filteredSheets = useMemo(() => {
     const q = sheetSearch.trim().toLowerCase();
     if (!q) return sheets;
     return sheets.filter((s) => {
       const bNames = getSheetBuyerNamesLabel(s) || "";
-      return s.name.toLowerCase().includes(q) || bNames.toLowerCase().includes(q);
+      const cNames = getSheetChainSearchText(s);
+      return (
+        s.name.toLowerCase().includes(q) ||
+        bNames.toLowerCase().includes(q) ||
+        cNames.toLowerCase().includes(q)
+      );
     });
-  }, [sheets, sheetSearch, buyerMap]);
+  }, [sheets, sheetSearch, buyerMap, buyerChainsQuery.data]);
 
   const buyersWithSheets = useMemo(() => {
     const q = sheetSearch.trim().toLowerCase();
@@ -382,10 +397,14 @@ export function BuyerListingPage() {
         if (!q) return true;
         return (
           entry.buyer.buyer_name.toLowerCase().includes(q) ||
-          entry.sheets.some((s) => s.name.toLowerCase().includes(q))
+          entry.sheets.some(
+            (s) =>
+              s.name.toLowerCase().includes(q) ||
+              getSheetChainSearchText(s).toLowerCase().includes(q)
+          )
         );
       });
-  }, [buyers, sheets, sheetSearch]);
+  }, [buyers, sheets, sheetSearch, buyerChainsQuery.data]);
 
   // Filtered Right Panel Items
   const filteredItems = useMemo(() => {
@@ -688,15 +707,13 @@ export function BuyerListingPage() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: () => {
-      if (!deleteConfirm) throw new Error("Nothing selected.");
-      if (deleteConfirm.type === "sheet") return deleteBuyerPriceSheet(deleteConfirm.id);
-      return deleteBuyerListingItem(deleteConfirm.id);
+    mutationFn: (target: { type: "item" | "sheet"; id: string; label: string }) => {
+      if (target.type === "sheet") return deleteBuyerPriceSheet(target.id);
+      return deleteBuyerListingItem(target.id);
     },
-    onMutate: async () => {
-      const target = deleteConfirm;
-      if (!target) return { prevQueries: [] as Array<[readonly unknown[], unknown]>, prevSelectedSheetId: selectedSheetId, target: null };
-      await queryClient.cancelQueries();
+    onMutate: async (target) => {
+      await queryClient.cancelQueries({ queryKey: ["buyer-listing-sheet-items"] });
+      await queryClient.cancelQueries({ queryKey: ["buyer-listing-sheets"] });
       const prevQueries = queryClient.getQueriesData({});
       const prevSelectedSheetId = selectedSheetId;
       queryClient.setQueriesData({}, (old: unknown) => {
@@ -728,8 +745,8 @@ export function BuyerListingPage() {
       setDeleteConfirm(null);
       return { prevQueries, prevSelectedSheetId, target };
     },
-    onSuccess: () => {
-      if (deleteConfirm?.type === "sheet" && selectedSheetId === deleteConfirm.id) {
+    onSuccess: (_res, target) => {
+      if (target.type === "sheet" && selectedSheetId === target.id) {
         setSelectedSheetId(null);
       }
       invalidateAll();
@@ -840,18 +857,13 @@ export function BuyerListingPage() {
   };
 
   const getSheetChainLabel = (sheet: BuyerPriceSheetRecord): string | null => {
-    const buyerIds = getSheetBuyerIds(sheet);
-    const hasChains = (buyerChainsQuery.data?.chains || []).some((ch) =>
-      buyerIds.includes(ch.buyer_id)
-    );
-    if (!hasChains) return null;
     const names =
       Array.isArray(sheet.chain_names) && sheet.chain_names.length > 0
         ? sheet.chain_names
         : sheet.chain_name
           ? [sheet.chain_name]
           : [];
-    return names.length > 0 ? names.join(", ") : "All Chains";
+    return names.length > 0 ? names.join(", ") : null;
   };
 
   const siblingMoveTargets = useMemo(() => {
@@ -2338,7 +2350,9 @@ export function BuyerListingPage() {
             <Button
               color="red"
               loading={deleteMutation.isPending}
-              onClick={() => deleteMutation.mutate()}
+              onClick={() => {
+                if (deleteConfirm) deleteMutation.mutate(deleteConfirm);
+              }}
             >
               Delete
             </Button>

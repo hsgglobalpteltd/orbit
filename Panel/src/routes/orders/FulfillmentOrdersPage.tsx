@@ -117,13 +117,11 @@ function indexToAlphaMark(index: number): string {
 function alphaMarkToIndex(mark: string): number {
   const upper = mark.trim().toUpperCase();
   if (!upper) return -1;
-  let idx = 0;
-  for (let i = 0; i < upper.length; i++) {
-    const pos = DISPATCH_ALPHA.indexOf(upper[i]);
-    if (pos === -1) return -1;
-    idx = idx * 25 + (pos + 1);
-  }
-  return idx - 1;
+  const ch = upper[0];
+  const pos = DISPATCH_ALPHA.indexOf(ch);
+  if (pos === -1) return -1;
+  if (!upper.split("").every((c) => c === ch)) return -1;
+  return (upper.length - 1) * DISPATCH_ALPHA.length + pos;
 }
 
 function formatDateTimeDMY(ms?: number): string {
@@ -146,6 +144,10 @@ export function ManageFulfillmentPage() {
 
   const [mfMode, setMfMode] = useState<"dispatch" | "collect" | "map">("dispatch");
   const [activeTab, setActiveTab] = useState<FulfillmentTab>("Pending");
+  const [deliveryFilter, setDeliveryFilter] = useState<"all" | "due_today" | "upcoming">("all");
+  const [stageFilter, setStageFilter] = useState<
+    "all" | "picking" | "ready_to_delivery" | "out_for_delivery"
+  >("all");
   const [search, setSearch] = useState("");
   const [debouncedSearch] = useDebouncedValue(search, 250);
   const [page, setPage] = useState(1);
@@ -223,40 +225,33 @@ export function ManageFulfillmentPage() {
 
   useEffect(() => {
     setPage(1);
-  }, [activeTab, debouncedSearch]);
+  }, [activeTab, deliveryFilter, stageFilter, debouncedSearch]);
 
   const markMatch =
     activeTab === "Pending" ? debouncedSearch.trim().match(/^([a-zA-Z]+)\.$/) : null;
   const markTargetIndex = markMatch ? alphaMarkToIndex(markMatch[1]) : null;
 
   const ordersQuery = useQuery({
-    queryKey: ["orders", "fulfillment", activeTab, debouncedSearch, page, pageSize],
-    queryFn: async () => {
-      if (markMatch) {
-        if (markTargetIndex === null || markTargetIndex < 0) {
-          return { orders: [], total: 0, page: 1, limit: 1, total_pages: 1 };
-        }
-        const res = await fetchOrders({
-          channel: "B2B,B2C" as "B2B",
-          fulfillment_tab: "Pending",
-          page: markTargetIndex + 1,
-          limit: 1,
-        });
-        return {
-          ...res,
-          total: res.orders.length,
-          page: 1,
-          total_pages: 1,
-        };
-      }
-      return fetchOrders({
+    queryKey: [
+      "orders",
+      "fulfillment",
+      activeTab,
+      activeTab === "Pending" ? deliveryFilter : "all",
+      activeTab === "Pending" ? stageFilter : "all",
+      debouncedSearch,
+      page,
+      pageSize,
+    ],
+    queryFn: () =>
+      fetchOrders({
         channel: "B2B,B2C" as "B2B",
         fulfillment_tab: activeTab,
+        delivery_filter: activeTab === "Pending" ? deliveryFilter : undefined,
+        stage_filter: activeTab === "Pending" ? stageFilter : undefined,
         search: debouncedSearch,
         page,
         limit: pageSize,
-      });
-    },
+      }),
     placeholderData: keepPreviousData,
     refetchOnMount: "always",
   });
@@ -1111,6 +1106,49 @@ export function ManageFulfillmentPage() {
                 Print Selected ({selectedDocNumbers.length})
               </Button>
             )}
+            {activeTab === "Pending" && (
+              <>
+                <Select
+                  size="xs"
+                  w={130}
+                  value={deliveryFilter}
+                  onChange={(val) => {
+                    setDeliveryFilter(
+                      val === "due_today" || val === "upcoming" ? val : "all"
+                    );
+                    setSelectedDocNumbers([]);
+                  }}
+                  data={[
+                    { value: "all", label: "All Dates" },
+                    { value: "due_today", label: "Due Today" },
+                    { value: "upcoming", label: "Upcoming" },
+                  ]}
+                  allowDeselect={false}
+                />
+                <Select
+                  size="xs"
+                  w={190}
+                  value={stageFilter}
+                  onChange={(val) => {
+                    setStageFilter(
+                      val === "picking" ||
+                        val === "ready_to_delivery" ||
+                        val === "out_for_delivery"
+                        ? val
+                        : "all"
+                    );
+                    setSelectedDocNumbers([]);
+                  }}
+                  data={[
+                    { value: "all", label: "All Status" },
+                    { value: "picking", label: "Ready to Pick & Picking" },
+                    { value: "ready_to_delivery", label: "Ready to Delivery" },
+                    { value: "out_for_delivery", label: "Load & Out for Delivery" },
+                  ]}
+                  allowDeselect={false}
+                />
+              </>
+            )}
             <ExpandableSearchInput
               value={search}
               onChange={(e) => setSearch(e.currentTarget.value)}
@@ -1167,10 +1205,12 @@ export function ManageFulfillmentPage() {
                     </>
                   ) : (
                     <>
-                      <Table.Th w={165} style={{ whiteSpace: "nowrap" }}>
-                        Delivery Order Number
+                      <Table.Th w={140} style={{ whiteSpace: "nowrap" }}>
+                        Delivery Order
                       </Table.Th>
-                      <Table.Th w={210}>Ref Document</Table.Th>
+                      <Table.Th w={165} style={{ whiteSpace: "nowrap" }}>
+                        Ref Document
+                      </Table.Th>
                       <Table.Th w={190}>Buyer</Table.Th>
                       <Table.Th>Deliver To</Table.Th>
                       <Table.Th w={225}>Action</Table.Th>
@@ -1385,9 +1425,34 @@ export function ManageFulfillmentPage() {
                                 <Text size="xs" fw={600} c="red">
                                   {formatDateDMY(Date.now())}
                                 </Text>
-                              ) : (
-                                <Text size="xs">{formatDateDMY(order.delivery_date)}</Text>
-                              )}
+                              ) : (() => {
+                                const sgNow = new Date(Date.now() + 8 * 3600 * 1000);
+                                const todayStartMs =
+                                  Date.UTC(
+                                    sgNow.getUTCFullYear(),
+                                    sgNow.getUTCMonth(),
+                                    sgNow.getUTCDate()
+                                  ) -
+                                  8 * 3600 * 1000;
+                                const isPastDue =
+                                  activeTab === "Pending" &&
+                                  Boolean(order.delivery_date) &&
+                                  Number(order.delivery_date) < todayStartMs;
+                                if (isPastDue) {
+                                  return (
+                                    <Stack gap={1}>
+                                      <Text size="xs">{formatDateDMY(Date.now())}</Text>
+                                      <Text
+                                        c="red"
+                                        style={{ fontSize: 6, lineHeight: 1.2 }}
+                                      >
+                                        Due : {formatDateDMY(order.delivery_date)}
+                                      </Text>
+                                    </Stack>
+                                  );
+                                }
+                                return <Text size="xs">{formatDateDMY(order.delivery_date)}</Text>;
+                              })()}
                             </Table.Td>
                             <Table.Td>
                               <Stack gap={2}>
@@ -1456,8 +1521,8 @@ export function ManageFulfillmentPage() {
                                 {order.ref_document?.do_number || "-"}
                               </Anchor>
                             </Table.Td>
-                            <Table.Td>
-                              <Group gap="sm">
+                            <Table.Td style={{ whiteSpace: "nowrap" }}>
+                              <Group gap="sm" wrap="nowrap">
                                 <Anchor
                                   component="button"
                                   type="button"
