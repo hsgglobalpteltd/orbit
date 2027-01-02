@@ -292,6 +292,8 @@ const TABLE_TO_MODULES: Record<string, SyncModule[]> = {
   supplier_contacts: ["suppliers"],
   supplier_listing_items: ["suppliers"],
   warehouse_stock_ledger: ["warehouse"],
+  warehouse_stock_batches: ["warehouse"],
+  warehouse_stock_takes: ["warehouse"],
   warehouse_transactions: ["warehouse"],
   warehouse_grn: ["warehouse"],
   warehouse_dispose_records: ["warehouse"],

@@ -27,6 +27,7 @@ import {
 } from "@/routes/dashboard/OverviewPage";
 import { RegistryBuyersPage, RegistrySuppliersPage } from "@/routes/trade/CompanyRegistryPage";
 import { BuyerListingPage } from "@/routes/trade/BuyerListingPage";
+import { TradeCampaignPage } from "@/routes/trade/TradeCampaignPage";
 import { CatalogProductsPage } from "@/routes/goods/CatalogProductsPage";
 import { RetailProductsPage } from "@/routes/goods/RetailProductsPage";
 import { TiktokProductsPage } from "@/routes/goods/TiktokProductsPage";
@@ -39,11 +40,14 @@ import {
   SupplierDocumentsPage,
 } from "@/routes/documents/DocumentsPage";
 import { LetterheadPage } from "@/routes/documents/LetterheadPage";
+import { SignStampPage } from "@/routes/documents/SignStampPage";
 import { TaxInvoicesPage } from "@/routes/documents/TaxInvoicesPage";
 import { CreditNotesPage } from "@/routes/documents/CreditNotesPage";
 import { DebitNotesPage } from "@/routes/documents/DebitNotesPage";
 import { WarehouseInventoryPage } from "@/routes/warehouse/InventoryPage";
 import { WarehouseManageStockPage } from "@/routes/warehouse/ManageStockPage";
+import { WarehouseStockTakePage } from "@/routes/warehouse/StockTakePage";
+import { WarehouseFifoPage } from "@/routes/warehouse/FifoPage";
 import { WarehouseStockCardPage } from "@/routes/warehouse/StockCardPage";
 import { WarehouseDisposeRecordPage } from "@/routes/warehouse/DisposeRecordPage";
 import { WarehouseTiktokOutputPage } from "@/routes/warehouse/TiktokOutputPage";
@@ -242,6 +246,12 @@ const buyerListingRoute = createRoute({
   component: BuyerListingPage,
 });
 
+const tradeCampaignsRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/trade/campaigns",
+  component: TradeCampaignPage,
+});
+
 const catalogProductsRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/trade/catalog-products",
@@ -264,6 +274,12 @@ const letterheadRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/document/generate-letter",
   component: LetterheadPage,
+});
+
+const signStampRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/document/sign-stamp",
+  component: SignStampPage,
 });
 
 const taxInvoicesRoute = createRoute({
@@ -320,6 +336,18 @@ const warehouseManageStockRoute = createRoute({
   component: WarehouseManageStockPage,
 });
 
+const warehouseStockTakeRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/warehouse/stock-take",
+  component: WarehouseStockTakePage,
+});
+
+const warehouseFifoRoute = createRoute({
+  getParentRoute: () => authLayoutRoute,
+  path: "/warehouse/fifo",
+  component: WarehouseFifoPage,
+});
+
 const warehouseStockCardRoute = createRoute({
   getParentRoute: () => authLayoutRoute,
   path: "/warehouse/stock-card",
@@ -370,17 +398,21 @@ const routeTree = rootRoute.addChildren([
     catalogProductsRoute,
     supplierListingRoute,
     buyerListingRoute,
+    tradeCampaignsRoute,
     documentsRoute,
     taxInvoicesRoute,
     creditNotesRoute,
     debitNotesRoute,
     letterheadRoute,
+    signStampRoute,
     companyDocumentsRoute,
     personalDocumentsRoute,
     buyerDocumentsRoute,
     supplierDocumentsRoute,
     warehouseInventoryRoute,
     warehouseManageStockRoute,
+    warehouseStockTakeRoute,
+    warehouseFifoRoute,
     warehouseStockCardRoute,
     warehouseDisposeRecordRoute,
     warehouseTiktokOutputRoute,

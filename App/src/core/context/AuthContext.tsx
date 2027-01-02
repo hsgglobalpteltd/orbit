@@ -126,14 +126,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       u.role === 'Administrator' ||
       u.role === 'Manager'
     ) {
-      derivedRoles.push('picker', 'driver', 'merchandiser', 'promoter', 'admin');
+      derivedRoles.push('picker', 'driver', 'merchandiser', 'promoter', 'warehouse', 'admin');
     } else {
       if (perms['/operations/picker'] && perms['/operations/picker'] !== 'none') derivedRoles.push('picker');
       if (perms['/operations/driver'] && perms['/operations/driver'] !== 'none') derivedRoles.push('driver');
       if (perms['/operations/merchandiser'] && perms['/operations/merchandiser'] !== 'none') derivedRoles.push('merchandiser');
       if (perms['/operations/promoter'] && perms['/operations/promoter'] !== 'none') derivedRoles.push('promoter');
+      if (
+        (perms['oa:warehouse'] && perms['oa:warehouse'] !== 'none') ||
+        (perms['/warehouse/manage-stock'] && perms['/warehouse/manage-stock'] !== 'none') ||
+        (perms['/warehouse/inventory'] && perms['/warehouse/inventory'] !== 'none')
+      ) {
+        derivedRoles.push('warehouse');
+      }
       if (derivedRoles.length === 0) {
-        derivedRoles.push('picker', 'driver', 'merchandiser', 'promoter');
+        derivedRoles.push('picker', 'driver', 'merchandiser', 'promoter', 'warehouse');
       }
     }
 

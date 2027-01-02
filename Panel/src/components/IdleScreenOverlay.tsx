@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Box, Button, Image, Stack, Text, useComputedColorScheme } from "@mantine/core";
+import { Box, Button, Stack, Text, useComputedColorScheme } from "@mantine/core";
 import { fetchPanelSyncSettings } from "@/lib/api";
 import { isAuthenticated } from "@/lib/session";
+import { AnimatedOrbitLogo } from "../../../shared/components/AnimatedOrbitLogo";
 
 const DEFAULT_IDLE_MINUTES = 10;
 
@@ -123,19 +124,12 @@ export function IdleScreenOverlay() {
       }}
     >
       <Stack align="center" gap="md" p="xl" maw={360} ta="center">
-        <Image
-          src="/orbit-footer-logo.png"
-          alt="Orbit"
-          h={38}
-          w="auto"
-          fit="contain"
-          style={isDark ? { filter: "invert(1) brightness(1.8)" } : undefined}
-        />
+        <AnimatedOrbitLogo height={42} />
         <Stack gap={4}>
-          <Text size="md" fw={700}>
+          <Text size="md" fw={700} c={isDark ? "#ffffff" : "#000000"}>
             Still there?
           </Text>
-          <Text size="xs" c="dimmed">
+          <Text size="xs" c={isDark ? "#ffffff" : "#000000"}>
             Your screen was hidden while you were away.
           </Text>
         </Stack>

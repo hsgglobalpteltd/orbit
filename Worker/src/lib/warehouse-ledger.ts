@@ -43,6 +43,29 @@ export interface StockSnapshotRow {
   last_updated_at: number;
 }
 
+export interface ExpiryBatchInput {
+  expiry_month?: string;
+  qty_ea: number;
+}
+
+export interface StockBatchRow {
+  id: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  sku: string;
+  product_id: string;
+  product_name: string;
+  expiry_month: string;
+  qty_in_ea: number;
+  qty_remaining_ea: number;
+  source_type: string;
+  source_doc_no: string;
+  source_tx_id: string;
+  received_at: number;
+  created_by: string;
+  updated_at: number;
+}
+
 export interface StockMovementInput {
   warehouse_id?: string;
   warehouse_name?: string;
@@ -60,10 +83,266 @@ export interface StockMovementInput {
   transacted_at?: number;
   created_by?: string;
   remark?: string;
+  expiry_month?: string;
+  expiry_batches?: ExpiryBatchInput[];
+  skip_batch_sync?: boolean;
+  bypass_cutoff?: boolean;
 }
+
+const ORDER_CUTOFF_DOC_TYPES = new Set<StockDocType>(["DO", "GDN", "GRTN", "TIKTOK_OUTPUT"]);
 
 export const WAREHOUSE_SNAPSHOT_KV_KEY = "warehouse_snapshot_v1";
 export const WAREHOUSE_LOCATIONS_KV_KEY = "warehouse_locations_v1";
+export const WAREHOUSE_BATCHES_KV_KEY = "warehouse_batches_v1";
+
+export function getSgDatePrefix(prefix: string, nowMs = Date.now()): string {
+  const d = new Date(nowMs + 8 * 3600 * 1000);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${prefix}${y}${m}${day}`;
+}
+
+export function normalizeExpiryMonth(raw: unknown): string {
+  const str = String(raw || "").trim();
+  if (!str) return "";
+  const m = str.match(/^(\d{4})-(\d{1,2})/);
+  if (!m) return "";
+  const yr = Number(m[1]);
+  const mo = Number(m[2]);
+  if (yr < 2000 || yr > 2100 || mo < 1 || mo > 12) return "";
+  return `${yr}-${String(mo).padStart(2, "0")}`;
+}
+
+export function sortBatchesFefo<T extends { expiry_month?: string; received_at?: number }>(
+  rows: T[]
+): T[] {
+  return [...rows].sort((a, b) => {
+    const ea = normalizeExpiryMonth(a.expiry_month);
+    const eb = normalizeExpiryMonth(b.expiry_month);
+    if (ea && eb) {
+      if (ea !== eb) return ea.localeCompare(eb);
+    } else if (ea && !eb) {
+      return -1;
+    } else if (!ea && eb) {
+      return 1;
+    }
+    return (Number(a.received_at) || 0) - (Number(b.received_at) || 0);
+  });
+}
+
+export async function getActiveStockBatches(
+  env: SupabaseEnv & { CACHE_KV?: KVNamespace },
+  warehouseId?: string
+): Promise<StockBatchRow[]> {
+  const loader = async () =>
+    (await supabaseQuery<StockBatchRow[]>(env, "warehouse_stock_batches", {
+      filters: { qty_remaining_ea: "gt.0" },
+      limit: 20000,
+    })) || [];
+
+  const all = env.CACHE_KV
+    ? await cachedTableMirror<StockBatchRow[]>(
+        env as Parameters<typeof cachedTableMirror>[0],
+        WAREHOUSE_BATCHES_KV_KEY,
+        loader
+      )
+    : await loader();
+
+  const filtered =
+    warehouseId && warehouseId !== "ALL"
+      ? all.filter((b) => (b.warehouse_id || "WH-MAIN") === warehouseId)
+      : all;
+  return sortBatchesFefo(filtered);
+}
+
+export async function addStockBatches(
+  env: SupabaseEnv & { CACHE_KV?: KVNamespace },
+  params: {
+    warehouse_id: string;
+    warehouse_name: string;
+    sku: string;
+    product_id?: string;
+    product_name?: string;
+    total_qty_ea: number;
+    expiry_month?: string;
+    expiry_batches?: ExpiryBatchInput[];
+    source_type: string;
+    source_doc_no?: string;
+    source_tx_id?: string;
+    received_at?: number;
+    created_by?: string;
+  }
+): Promise<StockBatchRow[]> {
+  const totalQty = Math.max(0, Number(params.total_qty_ea) || 0);
+  if (totalQty <= 0) return [];
+  const now = params.received_at || Date.now();
+
+  const splits: Array<{ expiry_month: string; qty_ea: number }> = [];
+  if (Array.isArray(params.expiry_batches) && params.expiry_batches.length > 0) {
+    let allocated = 0;
+    for (const b of params.expiry_batches) {
+      if (allocated >= totalQty) break;
+      const rawQ = Math.max(0, Number(b.qty_ea) || 0);
+      if (rawQ <= 0) continue;
+      const q = Math.min(rawQ, totalQty - allocated);
+      splits.push({ expiry_month: normalizeExpiryMonth(b.expiry_month), qty_ea: q });
+      allocated += q;
+    }
+    if (allocated < totalQty) {
+      splits.push({
+        expiry_month: normalizeExpiryMonth(params.expiry_month),
+        qty_ea: totalQty - allocated,
+      });
+    }
+  } else {
+    splits.push({
+      expiry_month: normalizeExpiryMonth(params.expiry_month),
+      qty_ea: totalQty,
+    });
+  }
+
+  // Merge duplicate expiry_month entries within the same stock-in
+  const merged = new Map<string, number>();
+  for (const s of splits) {
+    merged.set(s.expiry_month, (merged.get(s.expiry_month) || 0) + s.qty_ea);
+  }
+
+  const inserted: StockBatchRow[] = [];
+  let idx = 0;
+  for (const [expMonth, qtyEa] of merged.entries()) {
+    if (qtyEa <= 0) continue;
+    const row: StockBatchRow = {
+      id: `WHB-${now}-${idx++}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`,
+      warehouse_id: params.warehouse_id,
+      warehouse_name: params.warehouse_name,
+      sku: params.sku,
+      product_id: String(params.product_id || ""),
+      product_name: String(params.product_name || ""),
+      expiry_month: expMonth,
+      qty_in_ea: qtyEa,
+      qty_remaining_ea: qtyEa,
+      source_type: params.source_type,
+      source_doc_no: String(params.source_doc_no || ""),
+      source_tx_id: String(params.source_tx_id || ""),
+      received_at: now,
+      created_by: String(params.created_by || ""),
+      updated_at: now,
+    };
+    await supabaseQuery(env, "warehouse_stock_batches", { method: "POST", body: row });
+    inserted.push(row);
+  }
+
+  if (env.CACHE_KV) {
+    await invalidateTableCache(env, WAREHOUSE_BATCHES_KV_KEY);
+  }
+  return inserted;
+}
+
+export async function deductStockBatchesFefo(
+  env: SupabaseEnv & { CACHE_KV?: KVNamespace },
+  params: {
+    warehouse_id: string;
+    sku: string;
+    qty_ea: number;
+    now?: number;
+  }
+): Promise<Array<{ expiry_month: string; qty_ea: number }>> {
+  let remaining = Math.max(0, Number(params.qty_ea) || 0);
+  if (remaining <= 0) return [];
+  const now = params.now || Date.now();
+
+  const activeRows =
+    (await supabaseQuery<StockBatchRow[]>(env, "warehouse_stock_batches", {
+      filters: {
+        warehouse_id: params.warehouse_id,
+        sku: params.sku,
+        qty_remaining_ea: "gt.0",
+      },
+      limit: 500,
+    })) || [];
+
+  const sorted = sortBatchesFefo(activeRows);
+  const deducted: Array<{ expiry_month: string; qty_ea: number }> = [];
+
+  for (const batch of sorted) {
+    if (remaining <= 0) break;
+    const avail = Math.max(0, Number(batch.qty_remaining_ea) || 0);
+    if (avail <= 0) continue;
+    const take = Math.min(avail, remaining);
+    const nextRem = Math.max(0, avail - take);
+    await supabaseQuery(env, "warehouse_stock_batches", {
+      method: "PATCH",
+      filters: { id: batch.id },
+      body: { qty_remaining_ea: nextRem, updated_at: now },
+    });
+    deducted.push({ expiry_month: normalizeExpiryMonth(batch.expiry_month), qty_ea: take });
+    remaining -= take;
+  }
+
+  // If legacy stock existed without batch rows, preserve remaining qty under undated ""
+  if (remaining > 0) {
+    deducted.push({ expiry_month: "", qty_ea: remaining });
+  }
+
+  if (env.CACHE_KV) {
+    await invalidateTableCache(env, WAREHOUSE_BATCHES_KV_KEY);
+  }
+  return deducted;
+}
+
+export async function rebalanceSkuBatchesFromStockTake(
+  env: SupabaseEnv & { CACHE_KV?: KVNamespace },
+  params: {
+    warehouse_id: string;
+    warehouse_name: string;
+    sku: string;
+    product_id?: string;
+    product_name?: string;
+    counted_batches: ExpiryBatchInput[];
+    doc_no: string;
+    actor: string;
+    now?: number;
+  }
+): Promise<StockBatchRow[]> {
+  const now = params.now || Date.now();
+  // Zero out all existing remaining batches for (warehouse_id, sku)
+  await supabaseQuery(env, "warehouse_stock_batches", {
+    method: "PATCH",
+    filters: {
+      warehouse_id: params.warehouse_id,
+      sku: params.sku,
+      qty_remaining_ea: "gt.0",
+    },
+    body: { qty_remaining_ea: 0, updated_at: now },
+  });
+
+  const validBatches = (params.counted_batches || []).filter(
+    (b) => (Number(b.qty_ea) || 0) > 0
+  );
+  const totalCounted = validBatches.reduce((sum, b) => sum + (Number(b.qty_ea) || 0), 0);
+
+  if (totalCounted <= 0) {
+    if (env.CACHE_KV) {
+      await invalidateTableCache(env, WAREHOUSE_BATCHES_KV_KEY);
+    }
+    return [];
+  }
+
+  return addStockBatches(env, {
+    warehouse_id: params.warehouse_id,
+    warehouse_name: params.warehouse_name,
+    sku: params.sku,
+    product_id: params.product_id,
+    product_name: params.product_name,
+    total_qty_ea: totalCounted,
+    expiry_batches: validBatches,
+    source_type: "STOCK_TAKE",
+    source_doc_no: params.doc_no,
+    received_at: now,
+    created_by: params.actor,
+  });
+}
 
 export function parsePackQty(packSize: unknown, uom?: unknown): number {
   const raw = String(packSize || "").trim();
@@ -185,7 +464,11 @@ export async function getStockSnapshot(
 export async function recordStockMovement(
   env: SupabaseEnv & { CACHE_KV?: KVNamespace },
   input: StockMovementInput
-): Promise<{ snapshot: StockSnapshotRow; ledgerId: string }> {
+): Promise<{
+  snapshot: StockSnapshotRow;
+  ledgerId: string;
+  deducted_batches: Array<{ expiry_month: string; qty_ea: number }>;
+}> {
   const sku = String(input.sku || "").trim();
   if (!sku) throw new Error("SKU is required for stock movement.");
   const warehouseId = String(input.warehouse_id || "WH-MAIN").trim() || "WH-MAIN";
@@ -199,8 +482,12 @@ export async function recordStockMovement(
   const now = input.transacted_at || Date.now();
 
   const current = await getStockSnapshot(env, warehouseId, sku, input.product_id || "");
-  if (input.doc_type !== "START_QTY" && (await isBeforeStockCutoff(env, input.transacted_at))) {
-    return { snapshot: current, ledgerId: "SKIPPED_PRE_CUTOFF" };
+  if (
+    !input.bypass_cutoff &&
+    ORDER_CUTOFF_DOC_TYPES.has(input.doc_type) &&
+    (await isBeforeStockCutoff(env, input.transacted_at))
+  ) {
+    return { snapshot: current, ledgerId: "SKIPPED_PRE_CUTOFF", deducted_batches: [] };
   }
   const isNew = current.last_updated_at === 0;
 
@@ -283,11 +570,43 @@ export async function recordStockMovement(
     },
   });
 
+  let deductedBatches: Array<{ expiry_month: string; qty_ea: number }> = [];
+  if (!input.skip_batch_sync && qty > 0) {
+    if (input.direction === "IN" && input.bucket === "AVAILABLE") {
+      await addStockBatches(env, {
+        warehouse_id: warehouseId,
+        warehouse_name: warehouseName,
+        sku,
+        product_id: nextSnapshot.product_id,
+        product_name: String(input.product_name || ""),
+        total_qty_ea: qty,
+        expiry_month: input.expiry_month,
+        expiry_batches: input.expiry_batches,
+        source_type: input.doc_type,
+        source_doc_no: String(input.doc_no || ""),
+        source_tx_id: String(input.tx_id || ""),
+        received_at: now,
+        created_by: String(input.created_by || ""),
+      });
+    } else if (
+      input.direction === "OUT" &&
+      ((input.bucket === "AVAILABLE" && input.doc_type !== "DO") ||
+        (input.bucket === "ON_HOLD" && input.doc_type === "GDN"))
+    ) {
+      deductedBatches = await deductStockBatchesFefo(env, {
+        warehouse_id: warehouseId,
+        sku,
+        qty_ea: qty,
+        now,
+      });
+    }
+  }
+
   if (env.CACHE_KV) {
     await invalidateTableCache(env, WAREHOUSE_SNAPSHOT_KV_KEY);
   }
 
-  return { snapshot: nextSnapshot, ledgerId };
+  return { snapshot: nextSnapshot, ledgerId, deducted_batches: deductedBatches };
 }
 
 export async function moveBetweenBuckets(
@@ -308,10 +627,15 @@ export async function moveBetweenBuckets(
     transacted_at?: number;
     created_by?: string;
     remark?: string;
+    expiry_month?: string;
+    expiry_batches?: ExpiryBatchInput[];
   }
 ): Promise<void> {
   const qty = Math.max(0, Number(params.qty_ea) || 0);
   if (qty <= 0) return;
+
+  const isQuarantineRelease =
+    params.fromBucket === "QUARANTINE" && params.toBucket === "AVAILABLE";
 
   await recordStockMovement(env, {
     warehouse_id: params.warehouse_id,
@@ -329,6 +653,7 @@ export async function moveBetweenBuckets(
     transacted_at: params.transacted_at,
     created_by: params.created_by,
     remark: params.remark,
+    skip_batch_sync: true,
   });
 
   await recordStockMovement(env, {
@@ -347,6 +672,9 @@ export async function moveBetweenBuckets(
     transacted_at: (params.transacted_at || Date.now()) + 1,
     created_by: params.created_by,
     remark: params.remark,
+    expiry_month: params.expiry_month,
+    expiry_batches: params.expiry_batches,
+    skip_batch_sync: !isQuarantineRelease,
   });
 }
 
@@ -431,6 +759,104 @@ export async function recalculateWarehouseSnapshot(
 
   if (env.CACHE_KV) {
     await invalidateTableCache(env, WAREHOUSE_SNAPSHOT_KV_KEY);
+  }
+}
+
+/**
+ * Replays qualifying outbound ledger movements against active inbound batches (FEFO)
+ * so editing or deleting an outbound/transfer transaction never leaves batches drifted.
+ */
+export async function recalculateWarehouseBatches(
+  env: SupabaseEnv & { CACHE_KV?: KVNamespace },
+  warehouseId: string,
+  sku: string
+): Promise<void> {
+  const [batches, ledgerRows] = await Promise.all([
+    supabaseQuery<StockBatchRow[]>(env, "warehouse_stock_batches", {
+      filters: { warehouse_id: warehouseId, sku },
+      order: "received_at.asc",
+      limit: 5000,
+    }).then((r) => r || []),
+    supabaseQuery<
+      Array<{
+        doc_type: string;
+        bucket: string;
+        direction: string;
+        qty_ea: number;
+        transacted_at: number;
+      }>
+    >(env, "warehouse_stock_ledger", {
+      filters: { warehouse_id: warehouseId, sku },
+      order: "transacted_at.asc",
+      limit: 20000,
+    }).then((r) => r || []),
+  ]);
+
+  if (batches.length === 0) return;
+
+  // If a Stock Take rebalanced batches, batches received strictly before that Stock Take stay 0
+  let latestStockTakeTs = 0;
+  for (const b of batches) {
+    if (b.source_type === "STOCK_TAKE" && (Number(b.received_at) || 0) > latestStockTakeTs) {
+      latestStockTakeTs = Number(b.received_at) || 0;
+    }
+  }
+
+  const state = batches.map((b) => ({
+    row: b,
+    rem:
+      latestStockTakeTs > 0 && (Number(b.received_at) || 0) < latestStockTakeTs
+        ? 0
+        : Math.max(0, Number(b.qty_in_ea) || 0),
+  }));
+
+  const outEvents = ledgerRows.filter((r) => {
+    const isQualifyingOut =
+      r.direction === "OUT" &&
+      ((r.bucket === "AVAILABLE" && r.doc_type !== "DO") ||
+        (r.bucket === "ON_HOLD" && r.doc_type === "GDN"));
+    if (!isQualifyingOut) return false;
+    if (latestStockTakeTs > 0 && (Number(r.transacted_at) || 0) <= latestStockTakeTs) return false;
+    return true;
+  });
+
+  for (const ev of outEvents) {
+    let need = Math.max(0, Number(ev.qty_ea) || 0);
+    if (need <= 0) continue;
+    const evTs = Number(ev.transacted_at) || 0;
+    const eligible = state
+      .filter((s) => s.rem > 0 && (Number(s.row.received_at) || 0) <= evTs + 5000)
+      .sort((a, b) => {
+        const ea = normalizeExpiryMonth(a.row.expiry_month);
+        const eb = normalizeExpiryMonth(b.row.expiry_month);
+        if (ea && eb && ea !== eb) return ea.localeCompare(eb);
+        if (ea && !eb) return -1;
+        if (!ea && eb) return 1;
+        return (Number(a.row.received_at) || 0) - (Number(b.row.received_at) || 0);
+      });
+    for (const entry of eligible) {
+      if (need <= 0) break;
+      const take = Math.min(entry.rem, need);
+      entry.rem -= take;
+      need -= take;
+    }
+  }
+
+  const now = Date.now();
+  let changed = false;
+  for (const entry of state) {
+    if (entry.rem !== (Number(entry.row.qty_remaining_ea) || 0)) {
+      changed = true;
+      await supabaseQuery(env, "warehouse_stock_batches", {
+        method: "PATCH",
+        filters: { id: entry.row.id },
+        body: { qty_remaining_ea: entry.rem, updated_at: now },
+      });
+    }
+  }
+
+  if (changed && env.CACHE_KV) {
+    await invalidateTableCache(env, WAREHOUSE_BATCHES_KV_KEY);
   }
 }
 

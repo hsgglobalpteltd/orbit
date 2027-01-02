@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
+import { CompanyStampsCard } from "./CompanyStampsCard";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Card, Checkbox, Collapse, MultiSelect, NumberInput, PasswordInput, Radio, Select, SimpleGrid, Switch, TextInput } from "@mantine/core";
 import { IconChevronDown, IconChevronRight, IconPencil } from "@tabler/icons-react";
@@ -23,6 +24,7 @@ import {
   fetchOrdersSetting,
   fetchPanelSyncSettings,
   fetchTiktokSettings,
+  fetchUnderConstruction,
   updateAppVersions,
   updateB2bPortalSettings,
   updateB2bPrintSettings,
@@ -31,6 +33,7 @@ import {
   updatePanelSyncSettings,
   updateTiktokSettings,
   updateTiktokShopBuyer,
+  updateUnderConstruction,
   verifyOwnPassword,
   type B2BFlowMode,
   type B2BPrintConfig,
@@ -51,6 +54,11 @@ import {
 } from "@/lib/warehouseApi";
 import { PublicApiKeysCard } from "./PublicApiKeysCard";
 import { B2cRetailSettingsCard } from "./B2cRetailSettingsCard";
+import {
+  buildUnderConstructionGroups,
+  type UnderConstructionSection,
+} from "../../../../shared/lib/underConstruction";
+import { NAV_SECTIONS } from "@/config/navigation";
 
 function formatDateTimeDMY(ts?: number): string {
   if (!ts) return "-";
@@ -75,9 +83,9 @@ export function SystemSettingsPage() {
   const queryClient = useQueryClient();
   const currentUser = getStoredUser();
   const roleLower = String(currentUser?.role || "").trim().toLowerCase();
-  const isAdministrator = roleLower === "administrator";
-  const isManagerOrAbove =
-    roleLower === "director" || roleLower === "manager" || roleLower === "administrator";
+  const isAdministrator =
+    roleLower === "administrator" || roleLower === "director" || roleLower === "admin";
+  const isManagerOrAbove = isAdministrator || roleLower === "manager";
 
   const [systemUnlocked, setSystemUnlocked] = useState(false);
   const [gatePassword, setGatePassword] = useState("");
@@ -122,6 +130,8 @@ export function SystemSettingsPage() {
   const [openSyncCard, setOpenSyncCard] = useState(false);
   const [syncEveryMinutes, setSyncEveryMinutes] = useState<number>(5);
   const [idleSleepMinutes, setIdleSleepMinutes] = useState<number>(10);
+  const [openUnderConstructionCard, setOpenUnderConstructionCard] = useState(false);
+  const [ucKeys, setUcKeys] = useState<string[]>([]);
   const [editingShopBuyer, setEditingShopBuyer] = useState<{
     id: string;
     name: string;
@@ -404,6 +414,68 @@ export function SystemSettingsPage() {
       });
     },
   });
+
+  const statusGroups = buildUnderConstructionGroups(NAV_SECTIONS);
+
+  const underConstructionQuery = useQuery({
+    queryKey: ["under-construction"],
+    queryFn: fetchUnderConstruction,
+    enabled: isAdministrator,
+  });
+
+  useEffect(() => {
+    if (Array.isArray(underConstructionQuery.data?.live_keys)) {
+      setUcKeys(underConstructionQuery.data.live_keys);
+    }
+  }, [underConstructionQuery.data]);
+
+  const saveUnderConstructionMutation = useMutation({
+    mutationFn: () => updateUnderConstruction(ucKeys),
+    onSuccess: (res) => {
+      setUcKeys(res.live_keys);
+      queryClient.invalidateQueries({ queryKey: ["under-construction"] });
+      notifications.show({
+        color: "teal",
+        title: "Page Status Saved",
+        message: `${res.live_keys.length} app/page item(s) are set to Live. Any new page or app defaults to Under Construction.`,
+      });
+    },
+    onError: (err: Error) => {
+      notifications.show({
+        color: "red",
+        title: "Failed to Save",
+        message: err.message,
+      });
+    },
+  });
+
+  const toggleLiveKey = (key: string, isLive: boolean, parentSectionKey?: string) => {
+    setUcKeys((prev) => {
+      const next = new Set(prev);
+      if (isLive) {
+        next.add(key);
+        if (parentSectionKey) next.add(parentSectionKey);
+      } else {
+        next.delete(key);
+      }
+      return Array.from(next);
+    });
+  };
+
+  const toggleLiveSection = (section: UnderConstructionSection, isLive: boolean) => {
+    setUcKeys((prev) => {
+      const next = new Set(prev);
+      const targets = [
+        ...(section.enforceSectionKey ? [section.sectionKey] : []),
+        ...section.pages.map((p) => p.key),
+      ];
+      for (const k of targets) {
+        if (isLive) next.add(k);
+        else next.delete(k);
+      }
+      return Array.from(next);
+    });
+  };
   const [tiktokInterval, setTiktokInterval] = useState("5M");
   const [tiktokWorkingDays, setTiktokWorkingDays] = useState("Mon,Tue,Wed,Thu,Fri,Sat,Sun");
   const [tiktokTimeFrom, setTiktokTimeFrom] = useState("06:00");
@@ -1395,6 +1467,129 @@ export function SystemSettingsPage() {
           </Stack>
         </Card>
 
+        {isAdministrator && (
+          <Card withBorder radius="md" p="md" style={{ alignSelf: "start" }}>
+            <Stack gap="sm">
+              <Group
+                justify="space-between"
+                align="flex-start"
+                wrap="nowrap"
+                style={{ cursor: "pointer" }}
+                onClick={() => setOpenUnderConstructionCard((o) => !o)}
+              >
+                <Box>
+                  <Group gap={6} wrap="nowrap">
+                    {openUnderConstructionCard ? (
+                      <IconChevronDown size={15} />
+                    ) : (
+                      <IconChevronRight size={15} />
+                    )}
+                    <Text fw={600} size="sm">
+                      Page &amp; App Status (Under Construction)
+                    </Text>
+                  </Group>
+                  <Text size="xs" c="dimmed" mt={2} ml={21}>
+                    Dynamic registry — new pages and apps start Under Construction until enabled here. Only Admin can access off pages.
+                  </Text>
+                </Box>
+              </Group>
+
+              <Collapse expanded={openUnderConstructionCard}>
+                <Stack gap="md" pt="xs">
+                  {statusGroups.map((group) => {
+                    const wholeAppLive = ucKeys.includes(group.appKey);
+                    return (
+                      <Box
+                        key={group.appKey}
+                        pb="sm"
+                        style={{
+                          borderBottom: "1px solid var(--mantine-color-default-border)",
+                        }}
+                      >
+                        <Group justify="space-between" align="center" mb={group.sections.length > 0 && wholeAppLive ? 10 : 0}>
+                          <Text size="xs" fw={700}>
+                            {group.appName}
+                          </Text>
+                          <Switch
+                            size="xs"
+                            label={wholeAppLive ? "Live" : "Under Construction"}
+                            checked={wholeAppLive}
+                            onChange={(e) =>
+                              toggleLiveKey(group.appKey, e.currentTarget.checked)
+                            }
+                          />
+                        </Group>
+
+                        {group.sections.length > 0 && wholeAppLive && (
+                          <Stack gap="sm" pl="sm">
+                            {group.sections.map((section) => {
+                              const sectionLive = section.enforceSectionKey
+                                ? ucKeys.includes(section.sectionKey) &&
+                                  (section.pages.length === 0 ||
+                                    section.pages.some((p) => ucKeys.includes(p.key)))
+                                : section.pages.some((p) => ucKeys.includes(p.key));
+                              return (
+                                <Box key={section.sectionKey}>
+                                  <Group justify="space-between" align="center" mb={section.pages.length > 0 ? 6 : 0}>
+                                    <Text size="xs" fw={600} c="dimmed">
+                                      {section.label}
+                                    </Text>
+                                    <Switch
+                                      size="xs"
+                                      checked={sectionLive}
+                                      onChange={(e) =>
+                                        toggleLiveSection(section, e.currentTarget.checked)
+                                      }
+                                    />
+                                  </Group>
+                                  {section.pages.length > 0 && (
+                                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs" pl="md">
+                                      {section.pages.map((page) => {
+                                        const pageLive =
+                                          (!section.enforceSectionKey || ucKeys.includes(section.sectionKey)) &&
+                                          ucKeys.includes(page.key);
+                                        return (
+                                          <Switch
+                                            key={page.key}
+                                            size="xs"
+                                            label={page.label}
+                                            checked={pageLive}
+                                            onChange={(e) =>
+                                              toggleLiveKey(
+                                                page.key,
+                                                e.currentTarget.checked,
+                                                section.enforceSectionKey ? section.sectionKey : undefined
+                                              )
+                                            }
+                                          />
+                                        );
+                                      })}
+                                    </SimpleGrid>
+                                  )}
+                                </Box>
+                              );
+                            })}
+                          </Stack>
+                        )}
+                      </Box>
+                    );
+                  })}
+
+                  <Group justify="flex-end">
+                    <Button
+                      size="xs"
+                      loading={saveUnderConstructionMutation.isPending}
+                      onClick={() => saveUnderConstructionMutation.mutate()}
+                    >
+                      Save Status
+                    </Button>
+                  </Group>
+                </Stack>
+              </Collapse>
+            </Stack>
+          </Card>
+        )}
+
         <Card withBorder radius="md" p="md" style={{ alignSelf: "start" }}>
           <Stack gap="sm">
             <Group
@@ -1767,6 +1962,7 @@ export function SystemSettingsPage() {
           </Stack>
         </Card>
         <PublicApiKeysCard canEdit={isAdministrator} />
+        {isAdministrator && <CompanyStampsCard />}
         </SimpleGrid>
       </Box>
 

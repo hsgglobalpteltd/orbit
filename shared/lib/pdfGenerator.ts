@@ -1753,6 +1753,7 @@ export async function generatePriceSheetPdfBlobUrl(params: {
   buyerName?: string;
   items: BuyerPriceSheetItemRecord[];
   hideCost?: boolean;
+  campaignNotesByItemId?: Record<string, string[]>;
 }): Promise<string> {
   const logoDataUrl = await getOfficialLogoDataUrl();
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
@@ -1867,7 +1868,9 @@ export async function generatePriceSheetPdfBlobUrl(params: {
       const buyerMargin = formatMarginText(item.market_price, item.buyer_price);
       const buyerCostCell =
         buyerMargin !== "-" ? `${buyerPriceText}\n${buyerMargin}` : buyerPriceText;
-      const rsp = item.market_price != null ? `$${Number(item.market_price).toFixed(2)} EA` : "-";
+      const baseRsp = item.market_price != null ? `$${Number(item.market_price).toFixed(2)} EA` : "-";
+      const campaignLines = params.campaignNotesByItemId?.[item.id] || [];
+      const rsp = campaignLines.length > 0 ? `${baseRsp}\n${campaignLines.join("\n")}` : baseRsp;
 
       if (params.hideCost) {
         return [String(idx + 1), item.buyer_sku || "-", productCell, packing, buyerCostCell, rsp];
@@ -6288,7 +6291,7 @@ export function drawOrbitStandardHeader(
   logoDataUrl: string,
   company: CompanyDetails
 ): void {
-  const pageWidth = 210;
+  const pageWidth = doc.internal.pageSize.getWidth() || 210;
   const margin = 14;
 
   const logoW = 36;
@@ -6337,15 +6340,21 @@ export function drawOrbitStandardFooters(
   docNumber: string,
   footerNote: string
 ): void {
-  const pageWidth = 210;
+  const pageWidth = doc.internal.pageSize.getWidth() || 210;
+  const pageHeight = doc.internal.pageSize.getHeight() || 297;
   const margin = 14;
   const totalPages = doc.getNumberOfPages();
   const barcodeW = 54;
   const barcodeX = pageWidth - margin - barcodeW;
+  const footerLineY = pageHeight - 23;
+  const footerTextY = pageHeight - 18;
+  const barcodeY = pageHeight - 21;
+  const barcodeLabelY = pageHeight - 9;
+  const footerMaxW = Math.max(120, pageWidth - margin * 2 - barcodeW - 8);
 
   doc.setFont("courier", "normal");
   doc.setFontSize(7.5);
-  const footerLines = doc.splitTextToSize(footerNote, 120) as string[];
+  const footerLines = doc.splitTextToSize(footerNote, footerMaxW) as string[];
 
   for (let p = 1; p <= totalPages; p++) {
     doc.setPage(p);
@@ -6356,14 +6365,14 @@ export function drawOrbitStandardFooters(
 
     doc.setDrawColor(210, 210, 210);
     doc.setLineWidth(0.3);
-    doc.line(margin, 274, pageWidth - margin, 274);
+    doc.line(margin, footerLineY, pageWidth - margin, footerLineY);
 
     doc.setTextColor(90, 90, 90);
-    doc.text(footerLines, margin, 279);
+    doc.text(footerLines, margin, footerTextY);
     if (docNumber) {
-      drawCode39Barcode(doc, docNumber, barcodeX, 276, barcodeW, 9);
+      drawCode39Barcode(doc, docNumber, barcodeX, barcodeY, barcodeW, 9);
       doc.setFontSize(7);
-      doc.text(docNumber, barcodeX + barcodeW / 2, 288, { align: "center" });
+      doc.text(docNumber, barcodeX + barcodeW / 2, barcodeLabelY, { align: "center" });
     }
   }
 }

@@ -41,10 +41,27 @@ import {
   pollWhatsappLogin,
   quoteRetailCart,
 } from "./api";
+import { UnderConstructionView } from "../../shared/components/UnderConstructionView";
+import {
+  fetchLiveStatusKeys,
+  isBlockedUnderConstruction,
+  resolveOrPageKey,
+} from "../../shared/lib/underConstruction";
 
 function RetailLayout() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const ucQuery = useQuery({
+    queryKey: ["under-construction"],
+    queryFn: () =>
+      fetchLiveStatusKeys(
+        import.meta.env.DEV ? "" : "https://orbit.hsgglobalpteltd.workers.dev"
+      ),
+    staleTime: 60_000,
+  });
+  const orPageKey = resolveOrPageKey(pathname);
+  const isWholeOrBlocked = isBlockedUnderConstruction(ucQuery.data, "app:OR", null);
+  const isOrPageBlocked = isBlockedUnderConstruction(ucQuery.data, "app:OR", orPageKey);
   const [drawerOpened, { toggle: toggleDrawer, close: closeDrawer }] = useDisclosure(false);
   const {
     cart,
@@ -314,7 +331,7 @@ function RetailLayout() {
           px={{ base: "sm", sm: "md" }}
           py={{ base: "sm", sm: "lg" }}
         >
-          <Outlet />
+          {isWholeOrBlocked || isOrPageBlocked ? <UnderConstructionView /> : <Outlet />}
         </Container>
 
         <Box

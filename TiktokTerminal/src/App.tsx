@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Box,
   Button,
@@ -11,6 +12,11 @@ import { IconArrowLeft, IconLock } from "@tabler/icons-react";
 import { TerminalAuthGate, useTerminalSession } from "./components/TerminalAuthGate";
 import { MenuHubPage, type OttRoute } from "./pages/MenuHubPage";
 import { OrdersPage } from "./pages/OrdersPage";
+import { UnderConstructionView } from "../../shared/components/UnderConstructionView";
+import {
+  fetchLiveStatusKeys,
+  isBlockedUnderConstruction,
+} from "../../shared/lib/underConstruction";
 
 function TerminalWorkspace() {
   const { lockTerminal } = useTerminalSession();
@@ -114,6 +120,23 @@ function TerminalWorkspace() {
 }
 
 export function App() {
+  const ucQuery = useQuery({
+    queryKey: ["under-construction"],
+    queryFn: () =>
+      fetchLiveStatusKeys(
+        import.meta.env.DEV ? "" : "https://orbit.hsgglobalpteltd.workers.dev"
+      ),
+    staleTime: 60_000,
+  });
+
+  if (isBlockedUnderConstruction(ucQuery.data, "app:OTT", null)) {
+    return (
+      <Box h="100vh">
+        <UnderConstructionView />
+      </Box>
+    );
+  }
+
   return (
     <TerminalAuthGate>
       <TerminalWorkspace />

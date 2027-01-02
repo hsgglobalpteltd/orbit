@@ -23,6 +23,14 @@ import {
 } from "@/lib/session";
 import { useOrbitAppVersions } from "../../../shared/lib/useAppVersions";
 import { OrbitAppShell, type OrbitNavSection } from "../../../shared/components/shell/OrbitAppShell";
+import { UnderConstructionView } from "../../../shared/components/UnderConstructionView";
+import {
+  fetchLiveStatusKeys,
+  isAdminRole,
+  isBlockedUnderConstruction,
+  isMarkedUnderConstruction,
+  resolveOpPageKey,
+} from "../../../shared/lib/underConstruction";
 
 export function AuthShellLayout() {
   const navigate = useNavigate();
@@ -56,6 +64,12 @@ export function AuthShellLayout() {
     refetchInterval: 30_000,
     refetchOnWindowFocus: true,
   });
+  const underConstructionQuery = useQuery({
+    queryKey: ["under-construction"],
+    queryFn: async () => ({ live_keys: await fetchLiveStatusKeys() }),
+    staleTime: 60_000,
+  });
+  const liveKeys = underConstructionQuery.data?.live_keys;
   const managePendingCount = pendingCountsQuery.data?.manage_pending || 0;
   const b2bPendingCount = pendingCountsQuery.data?.b2b_pending || 0;
   const tiktokPendingCount = pendingCountsQuery.data?.tiktok_pending || 0;
@@ -178,8 +192,29 @@ export function AuthShellLayout() {
         </>
       }
     >
-      <Box h="calc(100vh - 56px - 32px)">
-        <Outlet />
+      <Box h="calc(100vh - 56px - 32px)" style={{ display: "flex", flexDirection: "column" }}>
+        {(() => {
+          const opPageKey = resolveOpPageKey(pathname);
+          const blocked = isBlockedUnderConstruction(liveKeys, "app:OP", opPageKey, user?.role);
+          if (blocked) {
+            return <UnderConstructionView />;
+          }
+          const isAdminPreview =
+            isAdminRole(user?.role) &&
+            isMarkedUnderConstruction(liveKeys, "app:OP", opPageKey);
+          return (
+            <>
+              {isAdminPreview && (
+                <Text size="xs" fw={600} c="orange" mb={6} style={{ flexShrink: 0 }}>
+                  Under Construction (Admin Access Only)
+                </Text>
+              )}
+              <Box flex={1} mih={0}>
+                <Outlet />
+              </Box>
+            </>
+          );
+        })()}
       </Box>
     </OrbitAppShell>
   );

@@ -65,6 +65,8 @@ export const PERMISSION_PAGES: Array<{ key: string; label: string; group: string
   { key: "/goods/tiktok-products", label: "Tiktok Products", group: "Goods" },
   { key: "/warehouse/inventory", label: "Inventory", group: "Warehouse" },
   { key: "/warehouse/manage-stock", label: "Manage Stock", group: "Warehouse" },
+  { key: "/warehouse/stock-take", label: "Stock Take", group: "Warehouse" },
+  { key: "/warehouse/fifo", label: "FIFO", group: "Warehouse" },
   { key: "/warehouse/stock-card", label: "Stock Card", group: "Warehouse" },
   { key: "/warehouse/dispose-record", label: "Dispose Record", group: "Warehouse" },
   { key: "/trade/supplier-listing", label: "Supplier Listing", group: "Trade" },

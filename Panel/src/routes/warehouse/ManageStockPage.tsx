@@ -4,9 +4,11 @@ import {
   IconAlertTriangle,
   IconArrowsExchange,
   IconBuildingWarehouse,
+  IconCheck,
   IconEdit,
   IconFileTypePdf,
   IconFileUpload,
+  IconFlag,
   IconLock,
   IconPlus,
   IconTrash,
@@ -16,6 +18,7 @@ import { TablePaginationFooter } from "../../../../shared/components/DataTable";
 import { SplitActionButton } from "../../../../shared/components/SplitActionButton";
 import { PdfModule } from "../../../../shared/components/PdfModule";
 import { ConfirmModal } from "../../../../shared/components/ConfirmModal";
+import { fileToBase64 } from "../../../../shared/lib/warehouseUtils";
 import { apiFetch } from "@/lib/api";
 import { notifyApiError } from "@/lib/notifyApiError";
 import { getStoredUser } from "@/lib/session";
@@ -31,10 +34,12 @@ import {
   formatCtnEa,
   formatEpochDate,
   postStartQuantity,
+  resolveWarehouseTransactionFlag,
   sealWarehouseTransactions,
   updateWarehouseLocation,
   updateWarehouseTransaction,
   uploadSupplierDocument,
+  type ExpiryBatchEntry,
   type SupplierOrderRecord,
   type WarehouseLocationRecord,
   type WarehouseTransactionItem,
@@ -91,15 +96,6 @@ interface SupplierAddressLite {
 
 const SELL_CHANNELS = ["B2B", "B2C", "TikTok", "Shopee"] as const;
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
-
 export function WarehouseManageStockPage() {
   const queryClient = useQueryClient();
   const currentUser = getStoredUser();
@@ -127,8 +123,10 @@ export function WarehouseManageStockPage() {
   const [startWhId, setStartWhId] = useState<string | null>("WH-MAIN");
   const [startSku, setStartSku] = useState<string | null>(null);
   const [startQtyEa, setStartQtyEa] = useState<number>(0);
+  const [startExpiryBatches, setStartExpiryBatches] = useState<ExpiryBatchEntry[]>([]);
   const [startPhotos, setStartPhotos] = useState<string[]>([]);
   const [startRemark, setStartRemark] = useState("");
+  const [txFlagFilter, setTxFlagFilter] = useState<"ALL" | "FLAGGED">("ALL");
 
   // Create Stock Movement Modal
   const [createMoveOpen, setCreateMoveOpen] = useState(false);
@@ -368,6 +366,7 @@ export function WarehouseManageStockPage() {
         throw new Error("Attach between 1 and 8 photos.");
       }
       const p = productMap.get(startSku);
+      const cleanBatches = startExpiryBatches.filter((b) => (Number(b.qty_ea) || 0) > 0);
       return postStartQuantity({
         warehouse_id: startWhId || "WH-MAIN",
         items: [
@@ -376,6 +375,7 @@ export function WarehouseManageStockPage() {
             product_id: p?.id,
             product_name: p?.product_name || startSku,
             qty_ea: startQtyEa,
+            ...(cleanBatches.length > 0 ? { expiry_batches: cleanBatches } : {}),
           },
         ],
         photos: startPhotos,
@@ -387,6 +387,7 @@ export function WarehouseManageStockPage() {
       setStartQtyOpen(false);
       setStartSku(null);
       setStartQtyEa(0);
+      setStartExpiryBatches([]);
       setStartPhotos([]);
       setStartRemark("");
       refreshAll();
@@ -479,6 +480,15 @@ export function WarehouseManageStockPage() {
       refreshAll();
     },
     onError: (e: Error) => notifyApiError(e, "Update Transaction Failed"),
+  });
+
+  const resolveFlagMut = useMutation({
+    mutationFn: (id: string) => resolveWarehouseTransactionFlag(id),
+    onSuccess: () => {
+      notifications.show({ title: "Flag Resolved", message: "Movement flag marked resolved.", color: "green" });
+      refreshAll();
+    },
+    onError: (e: Error) => notifyApiError(e, "Resolve Flag Failed"),
   });
 
   const sealMut = useMutation({
@@ -610,7 +620,14 @@ export function WarehouseManageStockPage() {
     setter([...current, ...encoded]);
   };
 
-  const txRecords = txData?.records ?? [];
+  const rawTxRecords = txData?.records ?? [];
+  const txRecords = useMemo(
+    () =>
+      txFlagFilter === "FLAGGED"
+        ? rawTxRecords.filter((t) => Boolean(t.is_flagged))
+        : rawTxRecords,
+    [rawTxRecords, txFlagFilter]
+  );
   const lockCutoffMs = txData?.lock_cutoff_ms ?? null;
   const pSize = Number(pageSize) || 15;
   const totalPages = Math.max(1, Math.ceil(txRecords.length / pSize));
@@ -665,6 +682,7 @@ export function WarehouseManageStockPage() {
     IN_SO: "Stock In (SO / GRN)",
     IN_GRTN: "Stock In (GRTN)",
     TRANSFER: "Transfer",
+    OUT_NON_SALES: "Stock Out (Non-Sales)",
     OUT_WAREHOUSE: "Dispose (Warehouse)",
     OUT_QUARANTINE: "Dispose (Quarantine)",
     ADJUST_UP: "Adjustment (+)",
@@ -700,34 +718,18 @@ export function WarehouseManageStockPage() {
         <Stack gap="sm" flex={1} mih={0}>
           <Group justify="space-between" wrap="wrap">
             <Group gap="xs">
-              <Button
-                size="xs"
+              <SplitActionButton
+                label="Create Movement"
                 leftSection={<IconPlus size={15} stroke={1.7} />}
                 onClick={() => {
                   setMoveMode("IN_SO");
                   setCreateMoveOpen(true);
                 }}
               >
-                Create Stock In / Out
-              </Button>
-              <Button
-                variant="default"
-                size="xs"
-                leftSection={<IconArrowsExchange size={15} stroke={1.7} />}
-                onClick={() => {
-                  setMoveMode("TRANSFER");
-                  setCreateMoveOpen(true);
-                }}
-              >
-                Transfer Stock
-              </Button>
-              <Button
-                variant="default"
-                size="xs"
-                onClick={() => setStartQtyOpen(true)}
-              >
-                Set Start Quantity
-              </Button>
+                <Menu.Item onClick={() => setStartQtyOpen(true)}>
+                  Set Start Quantity
+                </Menu.Item>
+              </SplitActionButton>
               <Button
                 variant="default"
                 size="xs"
@@ -738,6 +740,18 @@ export function WarehouseManageStockPage() {
                 }}
               >
                 Warehouse Locations
+              </Button>
+              <Button
+                variant={txFlagFilter === "FLAGGED" ? "filled" : "default"}
+                color={txFlagFilter === "FLAGGED" ? "orange" : undefined}
+                size="xs"
+                leftSection={<IconFlag size={14} stroke={1.7} />}
+                onClick={() => {
+                  setTxFlagFilter((prev) => (prev === "FLAGGED" ? "ALL" : "FLAGGED"));
+                  setPage(1);
+                }}
+              >
+                Flagged Only
               </Button>
               {selectedTxIds.length > 0 && (
                 <Button
@@ -753,9 +767,6 @@ export function WarehouseManageStockPage() {
                 </Button>
               )}
             </Group>
-            <Text size="xs" c="dimmed">
-              All movements & transfers in EA; Inventory displays in CTN.
-            </Text>
           </Group>
 
           <Paper
@@ -776,11 +787,11 @@ export function WarehouseManageStockPage() {
                     <Table.Tr>
                       <Table.Th w={36} />
                       <Table.Th>Date</Table.Th>
-                      <Table.Th>SMV No.</Table.Th>
+                      <Table.Th>Movement Number</Table.Th>
                       <Table.Th>Type</Table.Th>
                       <Table.Th>Warehouse</Table.Th>
                       <Table.Th>By</Table.Th>
-                      <Table.Th>SI / Million Ref</Table.Th>
+                      <Table.Th>Million Ref</Table.Th>
                       <Table.Th ta="center">Action</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
@@ -830,6 +841,18 @@ export function WarehouseManageStockPage() {
                             </Table.Td>
                             <Table.Td>
                               <Text size="xs">{TX_TYPE_LABELS[tx.tx_type] || tx.tx_type}</Text>
+                              {tx.is_flagged && (
+                                <Text
+                                  size="11px"
+                                  fw={600}
+                                  c={tx.flag_resolved ? "teal" : "red"}
+                                  lineClamp={1}
+                                  title={tx.flag_remark || "Flagged"}
+                                >
+                                  {tx.flag_resolved ? "Flag Resolved" : "Flagged"}
+                                  {tx.flag_remark ? `: ${tx.flag_remark}` : ""}
+                                </Text>
+                              )}
                             </Table.Td>
                             <Table.Td>
                               <Text size="xs" fw={500}>
@@ -859,7 +882,7 @@ export function WarehouseManageStockPage() {
                                 </Group>
                               ) : (
                                 <Text size="xs" c="dimmed">
-                                  Unsealed
+                                  Pending
                                 </Text>
                               )}
                             </Table.Td>
@@ -881,6 +904,15 @@ export function WarehouseManageStockPage() {
                                     }}
                                   >
                                     Seal (Million Ref)
+                                  </Menu.Item>
+                                )}
+                                {tx.is_flagged && !tx.flag_resolved && canAdjust && (
+                                  <Menu.Item
+                                    color="teal"
+                                    leftSection={<IconCheck size={14} />}
+                                    onClick={() => resolveFlagMut.mutate(tx.id)}
+                                  >
+                                    Resolve Flag
                                   </Menu.Item>
                                 )}
                                 <Menu.Item
@@ -1287,6 +1319,63 @@ export function WarehouseManageStockPage() {
               Carton equivalent: {formatCtnEa(startQtyEa, productMap.get(startSku)!.pack_qty)}
             </Text>
           )}
+          <Stack gap={6}>
+            <Group justify="space-between" align="center">
+              <Text size="xs" fw={500}>
+                Expiry Batches (Optional)
+              </Text>
+              <Button
+                size="compact-xs"
+                variant="subtle"
+                leftSection={<IconPlus size={12} />}
+                onClick={() => {
+                  const used = startExpiryBatches.reduce((s, b) => s + (Number(b.qty_ea) || 0), 0);
+                  const rem = Math.max(0, startQtyEa - used);
+                  setStartExpiryBatches([...startExpiryBatches, { expiry_month: "", qty_ea: rem }]);
+                }}
+              >
+                {startExpiryBatches.length === 0 ? "Add Expiry Date" : "Split Another Expiry"}
+              </Button>
+            </Group>
+            {startExpiryBatches.map((b, bIdx) => (
+              <Group key={bIdx} gap="xs" wrap="nowrap">
+                <TextInput
+                  type="month"
+                  size="xs"
+                  style={{ flex: 1 }}
+                  value={b.expiry_month}
+                  onChange={(e) => {
+                    const next = [...startExpiryBatches];
+                    next[bIdx] = { ...next[bIdx], expiry_month: e.currentTarget.value };
+                    setStartExpiryBatches(next);
+                  }}
+                />
+                <NumberInput
+                  size="xs"
+                  w={105}
+                  min={0}
+                  value={b.qty_ea}
+                  onChange={(v) => {
+                    const next = [...startExpiryBatches];
+                    next[bIdx] = { ...next[bIdx], qty_ea: Number(v) || 0 };
+                    const sumB = next.reduce((s, x) => s + (Number(x.qty_ea) || 0), 0);
+                    setStartExpiryBatches(next);
+                    if (sumB > 0) setStartQtyEa(sumB);
+                  }}
+                />
+                <Button
+                  size="compact-xs"
+                  variant="subtle"
+                  color="red"
+                  onClick={() =>
+                    setStartExpiryBatches(startExpiryBatches.filter((_, i) => i !== bIdx))
+                  }
+                >
+                  Remove
+                </Button>
+              </Group>
+            ))}
+          </Stack>
           <FileInput
             label={`Movement Photos (${startPhotos.length}/8 — Min 1, Max 8)`}
             placeholder="Select 1 to 8 photos"
@@ -1686,6 +1775,40 @@ export function WarehouseManageStockPage() {
                 Remark: {viewTx.remark}
               </Text>
             )}
+            {viewTx.is_flagged && (
+              <Paper
+                withBorder
+                p="xs"
+                style={{
+                  borderColor: viewTx.flag_resolved
+                    ? "var(--mantine-color-teal-5)"
+                    : "var(--mantine-color-red-5)",
+                }}
+              >
+                <Group justify="space-between" align="flex-start" wrap="nowrap">
+                  <Stack gap={2}>
+                    <Text size="xs" fw={700} c={viewTx.flag_resolved ? "teal" : "red"}>
+                      {viewTx.flag_resolved ? "Flag Resolved" : "Flagged by Staff"} —{" "}
+                      {viewTx.flagged_by || "User"} ({formatEpochDate(viewTx.flagged_at, true)})
+                    </Text>
+                    <Text size="xs">{viewTx.flag_remark || "-"}</Text>
+                  </Stack>
+                  {!viewTx.flag_resolved && canAdjust && (
+                    <Button
+                      size="compact-xs"
+                      color="teal"
+                      loading={resolveFlagMut.isPending}
+                      onClick={() => {
+                        resolveFlagMut.mutate(viewTx.id);
+                        setViewTx({ ...viewTx, flag_resolved: true });
+                      }}
+                    >
+                      Mark Resolved
+                    </Button>
+                  )}
+                </Group>
+              </Paper>
+            )}
             <Table withTableBorder verticalSpacing={6}>
               <Table.Thead>
                 <Table.Tr>
@@ -1880,7 +2003,7 @@ export function WarehouseManageStockPage() {
           <Table withTableBorder verticalSpacing={6}>
             <Table.Thead>
               <Table.Tr>
-                <Table.Th>SMV No.</Table.Th>
+                <Table.Th>Movement Number</Table.Th>
                 <Table.Th>Date</Table.Th>
                 <Table.Th>Type</Table.Th>
                 <Table.Th ta="right">Items</Table.Th>

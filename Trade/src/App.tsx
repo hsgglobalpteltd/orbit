@@ -18,6 +18,12 @@ import { ConsignmentPage, type OtConsignmentTab } from "./routes/ConsignmentPage
 import { IconArrowsLeftRight } from "@tabler/icons-react";
 import { buildPortalOrderPdfBlobUrl, downloadPortalOrderPdf } from "../../shared/lib/pdfGenerator";
 import { PageContainer as PageShell } from "../../shared/components/PageContainer";
+import { UnderConstructionView } from "../../shared/components/UnderConstructionView";
+import {
+  fetchLiveStatusKeys,
+  isBlockedUnderConstruction,
+  resolveOtPageKey,
+} from "../../shared/lib/underConstruction";
 
 const ROLE_PRESETS = [
   "Finance",
@@ -157,6 +163,16 @@ export function App() {
   const queryClient = useQueryClient();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const appVersions = useOrbitAppVersions();
+  const ucQuery = useQuery({
+    queryKey: ["under-construction"],
+    queryFn: () =>
+      fetchLiveStatusKeys(
+        import.meta.env.DEV ? "" : "https://orbit.hsgglobalpteltd.workers.dev"
+      ),
+    staleTime: 60_000,
+  });
+  const ucKeys = ucQuery.data;
+  const otPageKey = resolveOtPageKey(pathname);
   const initialSession = useMemo(() => loadStoredSession(), []);
   const initialSupplierSession = useMemo(() => loadStoredSupplierSession(), []);
 
@@ -1318,6 +1334,14 @@ export function App() {
       : []),
   ];
 
+  if (isBlockedUnderConstruction(ucKeys, "app:OT", null)) {
+    return (
+      <Box h="100dvh">
+        <UnderConstructionView />
+      </Box>
+    );
+  }
+
   return (
     <>
       <OrbitAppShell
@@ -1431,7 +1455,9 @@ export function App() {
           </>
         }
       >
-          {activeSection === "dash" && supplierSession ? (
+          {isBlockedUnderConstruction(ucKeys, "app:OT", otPageKey) ? (
+            <UnderConstructionView />
+          ) : activeSection === "dash" && supplierSession ? (
             supplierSession.portal_access_level !== "approved" ? (
               <PageShell
                 scrollable

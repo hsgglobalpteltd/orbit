@@ -1,6 +1,6 @@
 import React from 'react';
 import { Box, Center, SimpleGrid, Stack, Text, UnstyledButton } from '@mantine/core';
-import { IconBrandTiktok, IconPackage, IconTruck } from '@tabler/icons-react';
+import { IconBrandTiktok, IconBuildingWarehouse, IconPackage, IconTruck } from '@tabler/icons-react';
 import { APP_REGISTRY, type AppRegistryItem } from '../core/types/auth';
 import { useAuth } from '../core/context/AuthContext';
 
@@ -61,22 +61,22 @@ export const AppsGrid: React.FC<AppsGridProps> = ({ onSelectApp }) => {
           }}
         >
           <Box
-            w={64}
-            h={64}
+            w={56}
+            h={56}
             style={{
-              backgroundColor: app.themeColor,
-              borderRadius: 18,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
             }}
           >
             {app.iconName === 'Truck' ? (
-              <IconTruck size={30} stroke={1.8} color="#FFFFFF" />
+              <IconTruck size={42} stroke={1.6} color={app.themeColor} />
             ) : app.iconName === 'ShoppingBag' ? (
-              <IconBrandTiktok size={30} stroke={1.8} color="#FFFFFF" />
+              <IconBrandTiktok size={42} stroke={1.6} color={app.themeColor} />
+            ) : app.iconName === 'BuildingWarehouse' ? (
+              <IconBuildingWarehouse size={42} stroke={1.6} color={app.themeColor} />
             ) : (
-              <IconPackage size={30} stroke={1.8} color="#FFFFFF" />
+              <IconPackage size={42} stroke={1.6} color={app.themeColor} />
             )}
           </Box>
           <Text size="xs" fw={600} c="dark" ta="center" lh={1.2}>

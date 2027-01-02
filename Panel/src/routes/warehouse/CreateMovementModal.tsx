@@ -1,10 +1,12 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { IconSearch, IconTrash } from "@tabler/icons-react";
+import { IconPlus, IconSearch, IconTrash } from "@tabler/icons-react";
 import { OrderFormModal } from "../../../../shared/components/OrderFormModal";
+import { fileToBase64 } from "../../../../shared/lib/warehouseUtils";
 import {
   formatCtnEa,
   postStockMovement,
+  type ExpiryBatchEntry,
   type SupplierOrderRecord,
   type WarehouseInventoryItem,
 } from "@/lib/warehouseApi";
@@ -45,15 +47,6 @@ interface CreateMovementModalProps {
   onSubmitted: () => void;
 }
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
-
 export function CreateMovementModal({
   opened,
   onClose,
@@ -66,6 +59,12 @@ export function CreateMovementModal({
   onSubmitted,
 }: CreateMovementModalProps) {
   const [moveMode, setMoveMode] = useState<MovementMode>(initialMode);
+
+  useEffect(() => {
+    if (opened) {
+      setMoveMode(initialMode);
+    }
+  }, [opened, initialMode]);
   const [moveWhId, setMoveWhId] = useState<string | null>("WH-MAIN");
   const [fromWhId, setFromWhId] = useState<string | null>("WH-MAIN");
   const [toWhId, setToWhId] = useState<string | null>(null);
@@ -75,7 +74,9 @@ export function CreateMovementModal({
   const [moveRemark, setMoveRemark] = useState("");
   const [movePhotos, setMovePhotos] = useState<string[]>([]);
   const [search, setSearch] = useState("");
-  const [moveItems, setMoveItems] = useState<Array<{ sku: string; qty_ea: number }>>([]);
+  const [moveItems, setMoveItems] = useState<
+    Array<{ sku: string; qty_ea: number; expiry_batches?: ExpiryBatchEntry[] }>
+  >([]);
 
   const productMap = useMemo(() => {
     const m = new Map<string, WarehouseInventoryItem>();
@@ -143,11 +144,13 @@ export function CreateMovementModal({
 
       const payloadItems = valid.map((it) => {
         const p = productMap.get(it.sku);
+        const cleanBatches = (it.expiry_batches || []).filter((b) => (Number(b.qty_ea) || 0) > 0);
         return {
           sku: it.sku,
           product_id: p?.id,
           product_name: p?.product_name || it.sku,
           qty_ea: it.qty_ea,
+          ...(cleanBatches.length > 0 ? { expiry_batches: cleanBatches } : {}),
         };
       });
 
@@ -391,41 +394,120 @@ export function CreateMovementModal({
           <Stack gap="xs" pr="xs">
             {moveItems.map((row, idx) => {
               const p = productMap.get(row.sku);
+              const showExpiry = moveMode === "IN_SO" || moveMode === "IN_GRTN";
+              const batches = row.expiry_batches || [];
               return (
                 <Paper key={`${row.sku}-${idx}`} withBorder p="xs" radius="sm">
-                  <Group align="center" justify="space-between" wrap="nowrap" gap="xs">
-                    <Box style={{ flex: 1, minWidth: 0 }}>
-                      <Text size="xs" fw={600} truncate>
-                        {row.sku}
+                  <Stack gap={6}>
+                    <Group align="center" justify="space-between" wrap="nowrap" gap="xs">
+                      <Box style={{ flex: 1, minWidth: 0 }}>
+                        <Text size="xs" fw={600} truncate>
+                          {row.sku}
+                        </Text>
+                        <Text size="11px" c="dimmed" truncate>
+                          {p?.product_name || row.sku}
+                        </Text>
+                      </Box>
+                      <NumberInput
+                        size="xs"
+                        w={110}
+                        min={0}
+                        value={row.qty_ea}
+                        onChange={(v) => {
+                          const next = [...moveItems];
+                          next[idx] = { ...next[idx], qty_ea: Number(v) || 0 };
+                          setMoveItems(next);
+                        }}
+                      />
+                      <Text size="xs" c="dimmed" w={95} ta="right">
+                        {p ? formatCtnEa(row.qty_ea, p.pack_qty) : "-"}
                       </Text>
-                      <Text size="11px" c="dimmed" truncate>
-                        {p?.product_name || row.sku}
-                      </Text>
-                    </Box>
-                    <NumberInput
-                      size="xs"
-                      w={110}
-                      min={0}
-                      value={row.qty_ea}
-                      onChange={(v) => {
-                        const next = [...moveItems];
-                        next[idx] = { ...next[idx], qty_ea: Number(v) || 0 };
-                        setMoveItems(next);
-                      }}
-                    />
-                    <Text size="xs" c="dimmed" w={95} ta="right">
-                      {p ? formatCtnEa(row.qty_ea, p.pack_qty) : "-"}
-                    </Text>
-                    <Button
-                      variant="default"
-                      size="xs"
-                      c="red"
-                      onClick={() => setMoveItems(moveItems.filter((_, i) => i !== idx))}
-                      leftSection={<IconTrash size={13} />}
-                    >
-                      Del
-                    </Button>
-                  </Group>
+                      <Button
+                        variant="default"
+                        size="xs"
+                        c="red"
+                        onClick={() => setMoveItems(moveItems.filter((_, i) => i !== idx))}
+                        leftSection={<IconTrash size={13} />}
+                      >
+                        Del
+                      </Button>
+                    </Group>
+
+                    {showExpiry && (
+                      <Stack gap={4} pl={4} style={{ borderLeft: "2px solid var(--mantine-color-default-border)" }}>
+                        {batches.map((b, bIdx) => (
+                          <Group key={bIdx} gap="xs" wrap="nowrap">
+                            <TextInput
+                              type="month"
+                              size="xs"
+                              w={145}
+                              placeholder="Expiry Month"
+                              value={b.expiry_month}
+                              onChange={(e) => {
+                                const next = [...moveItems];
+                                const nextB = [...(next[idx].expiry_batches || [])];
+                                nextB[bIdx] = { ...nextB[bIdx], expiry_month: e.currentTarget.value };
+                                next[idx] = { ...next[idx], expiry_batches: nextB };
+                                setMoveItems(next);
+                              }}
+                            />
+                            <NumberInput
+                              size="xs"
+                              w={95}
+                              min={0}
+                              placeholder="Qty"
+                              value={b.qty_ea}
+                              onChange={(v) => {
+                                const next = [...moveItems];
+                                const nextB = [...(next[idx].expiry_batches || [])];
+                                nextB[bIdx] = { ...nextB[bIdx], qty_ea: Number(v) || 0 };
+                                const sumB = nextB.reduce((s, x) => s + (Number(x.qty_ea) || 0), 0);
+                                next[idx] = {
+                                  ...next[idx],
+                                  expiry_batches: nextB,
+                                  qty_ea: sumB > 0 ? sumB : next[idx].qty_ea,
+                                };
+                                setMoveItems(next);
+                              }}
+                            />
+                            <Button
+                              size="compact-xs"
+                              variant="subtle"
+                              color="red"
+                              onClick={() => {
+                                const next = [...moveItems];
+                                const nextB = (next[idx].expiry_batches || []).filter((_, i) => i !== bIdx);
+                                next[idx] = { ...next[idx], expiry_batches: nextB };
+                                setMoveItems(next);
+                              }}
+                            >
+                              Remove
+                            </Button>
+                          </Group>
+                        ))}
+                        <Box>
+                          <Button
+                            size="compact-xs"
+                            variant="subtle"
+                            leftSection={<IconPlus size={12} />}
+                            onClick={() => {
+                              const next = [...moveItems];
+                              const curB = next[idx].expiry_batches || [];
+                              const used = curB.reduce((s, x) => s + (Number(x.qty_ea) || 0), 0);
+                              const rem = Math.max(0, (Number(next[idx].qty_ea) || 0) - used);
+                              next[idx] = {
+                                ...next[idx],
+                                expiry_batches: [...curB, { expiry_month: "", qty_ea: rem }],
+                              };
+                              setMoveItems(next);
+                            }}
+                          >
+                            {batches.length === 0 ? "Add Expiry Date (Optional)" : "Split Another Expiry"}
+                          </Button>
+                        </Box>
+                      </Stack>
+                    )}
+                  </Stack>
                 </Paper>
               );
             })}

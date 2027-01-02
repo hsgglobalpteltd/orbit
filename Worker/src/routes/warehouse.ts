@@ -1,13 +1,18 @@
 import { Hono } from "hono";
 import { checkAndReserveStockForDo } from "../lib/stock-gate";
+import { assignNextMarkGroup } from "../lib/fulfillment-gate";
 import {
   cachedTableMirror,
+  invalidateKvKeys,
   invalidateTableCache,
   supabaseQuery,
 } from "../lib/supabase";
 import {
+  getActiveStockBatches,
+  getSgDatePrefix,
   getWarehouseLocations,
   moveBetweenBuckets,
+  normalizeExpiryMonth,
   parsePackQty,
   recordStockMovement,
   resolveWarehouseForChannel,
@@ -15,16 +20,19 @@ import {
   validateStockAvailability,
   WAREHOUSE_LOCATIONS_KV_KEY,
   WAREHOUSE_SNAPSHOT_KV_KEY,
+  type ExpiryBatchInput,
   type StockSnapshotRow,
   type WarehouseLocationRow,
 } from "../lib/warehouse-ledger";
 import type { AppEnv } from "./users";
 import { resolveSessionAccount } from "./auth";
 import { warehouseTxRoutes } from "./warehouse-tx";
+import { warehouseStockTakeRoutes } from "./warehouse-stock-take";
 import { createUnifiedInvoice, generateOrbitInvNumber } from "../lib/invoice-helpers";
 
 export const warehouseRoutes = new Hono<AppEnv>();
 warehouseRoutes.route("/", warehouseTxRoutes);
+warehouseRoutes.route("/stock-takes", warehouseStockTakeRoutes);
 
 const VALID_CHANNELS = ["B2B", "B2C", "TikTok", "Shopee"] as const;
 
@@ -135,14 +143,6 @@ function getSgTodayStr(nowMs = Date.now()): string {
   }).format(new Date(nowMs));
 }
 
-function getSgDatePrefix(prefix: string, nowMs = Date.now()): string {
-  const d = new Date(nowMs + 8 * 3600 * 1000);
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(d.getUTCDate()).padStart(2, "0");
-  return `${prefix}${y}${m}${day}`;
-}
-
 async function generateRunningNo(
   env: AppEnv["Bindings"],
   table: string,
@@ -195,13 +195,15 @@ async function getActorName(c: {
 async function uploadTxPhotos(
   env: AppEnv["Bindings"],
   rawPhotos: unknown,
-  docNo: string
+  docNo: string,
+  minPhotos = 1,
+  maxPhotos = 8
 ): Promise<string[]> {
   const arr = Array.isArray(rawPhotos)
     ? rawPhotos.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
     : [];
-  if (arr.length < 1 || arr.length > 8) {
-    throw new Error("Please attach between 1 and 8 photos.");
+  if (arr.length < minPhotos || arr.length > maxPhotos) {
+    throw new Error(`Please attach between ${minPhotos} and ${maxPhotos} photos.`);
   }
   const urls: string[] = [];
   for (let i = 0; i < arr.length; i++) {
@@ -498,9 +500,27 @@ warehouseRoutes.get("/inventory", async (c) => {
     }
   }
 
+  // Fetch active expiry batches for inventory remarks & filtering
+  const activeBatches = await getActiveStockBatches(c.env, warehouseId);
+  const batchesBySku = new Map<string, Map<string, number>>();
+  for (const b of activeBatches) {
+    const exp = normalizeExpiryMonth(b.expiry_month);
+    if (!exp) continue;
+    const skuMap = batchesBySku.get(b.sku) || new Map<string, number>();
+    skuMap.set(exp, (skuMap.get(exp) || 0) + (Number(b.qty_remaining_ea) || 0));
+    batchesBySku.set(b.sku, skuMap);
+  }
+
   const items = activeProducts.map((p) => {
     const snap = aggMap.get(p.sku);
     const packQty = parsePackQty(p.pack_size, p.uom);
+    const expMap = batchesBySku.get(p.sku);
+    const expiryBatches = expMap
+      ? Array.from(expMap.entries())
+          .filter(([, q]) => q > 0)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([expiry_month, qty_remaining_ea]) => ({ expiry_month, qty_remaining_ea }))
+      : [];
     return {
       id: p.id,
       sku: p.sku,
@@ -517,6 +537,8 @@ warehouseRoutes.get("/inventory", async (c) => {
       available_qty_ea: snap ? snap.available_qty_ea : 0,
       on_hold_qty_ea: snap ? snap.on_hold_qty_ea : 0,
       quarantine_qty_ea: snap ? snap.quarantine_qty_ea : 0,
+      earliest_expiry: expiryBatches[0]?.expiry_month || "",
+      expiry_batches: expiryBatches,
       last_updated_at: snap ? snap.last_updated_at : 0,
     };
   });
@@ -530,11 +552,95 @@ warehouseRoutes.get("/inventory", async (c) => {
   });
 });
 
+// ==================== FIFO / EXPIRY BATCHES ====================
+warehouseRoutes.get("/fifo", async (c) => {
+  const warehouseId = (c.req.query("warehouse_id") || "ALL").trim();
+  const windowParam = (c.req.query("window") || "ALL").trim().toUpperCase();
+  const search = (c.req.query("search") || "").trim().toLowerCase();
+
+  const [batches, products, locations] = await Promise.all([
+    getActiveStockBatches(c.env, warehouseId),
+    cachedTableMirror<CatalogProductLite[]>(c.env, "catalog_products", async () => {
+      return (
+        (await supabaseQuery<CatalogProductLite[]>(c.env, "catalog_products", {
+          order: "brand.asc,product_name.asc",
+          limit: 5000,
+        })) || []
+      );
+    }),
+    getWarehouseLocations(c.env),
+  ]);
+
+  const prodMap = new Map<string, CatalogProductLite>();
+  for (const p of products) {
+    if (p.sku) prodMap.set(p.sku, p);
+  }
+  const locMap = new Map<string, string>();
+  for (const l of locations) {
+    locMap.set(l.id, l.name);
+  }
+
+  const now = Date.now();
+  const windowMaxDays =
+    windowParam === "1M"
+      ? 31
+      : windowParam === "3M"
+        ? 92
+        : windowParam === "6M"
+          ? 184
+          : windowParam === "12M"
+            ? 366
+            : null;
+
+  const records = batches
+    .map((b) => {
+      const prod = prodMap.get(b.sku);
+      const exp = normalizeExpiryMonth(b.expiry_month);
+      let daysLeft: number | null = null;
+      if (exp) {
+        const [yr, mo] = exp.split("-").map(Number);
+        const endOfMonthMs = Date.UTC(yr, mo, 1, -8, 0, 0) - 1;
+        daysLeft = Math.ceil((endOfMonthMs - now) / 86_400_000);
+      }
+      const packQty = prod ? parsePackQty(prod.pack_size, prod.uom) : 1;
+      return {
+        ...b,
+        expiry_month: exp,
+        warehouse_name: locMap.get(b.warehouse_id) || b.warehouse_name || b.warehouse_id,
+        product_name: prod?.product_name || b.product_name || b.sku,
+        brand: prod?.brand || "Unbranded",
+        uom: prod?.uom || "EA",
+        pack_size: prod?.pack_size || "",
+        pack_qty: packQty,
+        days_left: daysLeft,
+      };
+    })
+    .filter((r) => {
+      if (windowMaxDays !== null) {
+        if (r.days_left === null || r.days_left > windowMaxDays) return false;
+      }
+      if (search) {
+        const hay = `${r.sku} ${r.product_name} ${r.brand} ${r.source_doc_no} ${r.warehouse_name} ${r.expiry_month}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+  return c.json({ records });
+});
+
 // ==================== MANAGE STOCK ====================
 warehouseRoutes.post("/start-qty", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     warehouse_id?: string;
-    items?: Array<{ sku: string; product_id?: string; product_name?: string; qty_ea: number }>;
+    items?: Array<{
+      sku: string;
+      product_id?: string;
+      product_name?: string;
+      qty_ea: number;
+      expiry_month?: string;
+      expiry_batches?: ExpiryBatchInput[];
+    }>;
     photos?: string[];
     remark?: string;
   };
@@ -564,7 +670,7 @@ warehouseRoutes.post("/start-qty", async (c) => {
     }
   }
 
-  const docNo = await generateRunningNo(c.env, "warehouse_transactions", "doc_no", "SMV-OPEN");
+  const docNo = await generateRunningNo(c.env, "warehouse_transactions", "doc_no", "OPEN");
   let photoUrls: string[];
   try {
     photoUrls = await uploadTxPhotos(c.env, body.photos, docNo);
@@ -618,6 +724,8 @@ warehouseRoutes.post("/start-qty", async (c) => {
       transacted_at: now,
       created_by: actor,
       remark: body.remark || "Start Quantity set",
+      expiry_month: it.expiry_month,
+      expiry_batches: it.expiry_batches,
     });
     results.push(res.snapshot);
   }
@@ -631,13 +739,32 @@ warehouseRoutes.post("/stock-movement", async (c) => {
     from_warehouse_id?: string;
     to_warehouse_id?: string;
     movement_type: "IN" | "OUT" | "ADJUST_UP" | "ADJUST_DOWN" | "TRANSFER";
-    source?: "GRTN" | "SO" | "WAREHOUSE" | "QUARANTINE" | "ADJUSTMENT" | "TRANSFER";
+    source?: "GRTN" | "SO" | "WAREHOUSE" | "QUARANTINE" | "ADJUSTMENT" | "TRANSFER" | "NON_SALES";
     so_id?: string;
     grtn_number?: string;
     reason?: string;
     remark?: string;
     photos?: string[];
-    items: Array<{ sku: string; product_id?: string; product_name?: string; qty_ea: number; unit_price_ea?: number }>;
+    nso_details?: {
+      purpose?: string;
+      recipient_name?: string;
+      recipient_phone?: string;
+      delivery_address?: string;
+      postal_code?: string;
+      delivery_instruction?: string;
+      is_chargeable?: boolean;
+      bill_to?: string;
+      sov_number?: string;
+    };
+    items: Array<{
+      sku: string;
+      product_id?: string;
+      product_name?: string;
+      qty_ea: number;
+      unit_price_ea?: number;
+      expiry_month?: string;
+      expiry_batches?: ExpiryBatchInput[];
+    }>;
   };
 
   const items = Array.isArray(body.items)
@@ -665,9 +792,13 @@ warehouseRoutes.post("/stock-movement", async (c) => {
   const locs = await getWarehouseLocations(c.env);
   const whName = locs.find((l) => l.id === whId)?.name || whId;
 
+  const isNonSalesOut = body.movement_type === "OUT" && body.source === "NON_SALES";
+  const minPhotos = isNonSalesOut ? 2 : 1;
+  const maxPhotos = isNonSalesOut ? 4 : 8;
+
   let photoUrls: string[];
   try {
-    photoUrls = await uploadTxPhotos(c.env, body.photos, `SMV-${now}`);
+    photoUrls = await uploadTxPhotos(c.env, body.photos, `SMV-${now}`, minPhotos, maxPhotos);
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Invalid photos." }, 400);
   }
@@ -720,7 +851,7 @@ warehouseRoutes.post("/stock-movement", async (c) => {
 
     for (const it of items) {
       const qty = Number(it.qty_ea) || 0;
-      await recordStockMovement(c.env, {
+      const outRes = await recordStockMovement(c.env, {
         warehouse_id: fromId,
         warehouse_name: fromName,
         tx_id: txId,
@@ -736,6 +867,7 @@ warehouseRoutes.post("/stock-movement", async (c) => {
         created_by: actor,
         remark: body.remark || `Transfer to ${toName}`,
       });
+      // Carry deducted FEFO batch expiry dates over to the destination warehouse
       await recordStockMovement(c.env, {
         warehouse_id: toId,
         warehouse_name: toName,
@@ -751,9 +883,239 @@ warehouseRoutes.post("/stock-movement", async (c) => {
         transacted_at: now + 1,
         created_by: actor,
         remark: body.remark || `Transfer from ${fromName}`,
+        expiry_batches: outRes.deducted_batches,
       });
     }
     return c.json({ ok: true, type: "TRANSFER", tx_id: txId, doc_no: trfNo });
+  }
+
+  // Stock Out — Marketing / Sample / Internal Use (Auto Non-Sales Order with Delivered status)
+  if (isNonSalesOut) {
+    const nso = body.nso_details || {};
+    const recipientName = String(nso.recipient_name || "").trim();
+    if (!recipientName) {
+      return c.json({ error: "Recipient name is required for Non-Sales Stock Out." }, 400);
+    }
+    const purpose = String(nso.purpose || body.reason || "Marketing").trim() || "Marketing";
+    const deliveryAddress =
+      String(nso.delivery_address || "").trim() || "Warehouse Pickup";
+    const recipientPhone = String(nso.recipient_phone || "").trim();
+    const postalCode = String(nso.postal_code || "").trim();
+    const deliveryInstruction = String(nso.delivery_instruction || "").trim();
+    const isChargeable = nso.is_chargeable === true;
+    const billTo = isChargeable ? String(nso.bill_to || recipientName).trim() : "";
+    const sovNumber = String(nso.sov_number || "").trim();
+
+    const check = await validateStockAvailability(c.env, {
+      warehouse_id: whId,
+      bucket: "AVAILABLE",
+      requiredBySku: sumQtyEaBySku(items),
+      actionLabel: `Non-Sales Stock Out (${purpose})`,
+    });
+    if (!check.ok) {
+      return c.json({ error: check.error, insufficient_items: check.insufficient }, 400);
+    }
+
+    const nsoPrefix = getSgDatePrefix("NSO", now);
+    const existingNso =
+      (await supabaseQuery<Array<{ doc_number: string }>>(c.env, "orders_delivery", {
+        select: "doc_number",
+        rawParams: [`doc_number=like.${nsoPrefix}*`],
+        limit: 500,
+      })) || [];
+    let maxSeq = 0;
+    for (const r of existingNso) {
+      const tail = String(r.doc_number || "").slice(nsoPrefix.length);
+      const m = tail.match(/^(\d+)$/);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+      }
+    }
+    const nsoNo = `${nsoPrefix}${String(maxSeq + 1).padStart(3, "0")}`;
+    const gdnNo = `GDN-${nsoNo}`;
+    const txId = `WHX-${now}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    const totalQtyEa = items.reduce((s, it) => s + (Number(it.qty_ea) || 0), 0);
+
+    const nsoItems = items.map((it) => ({
+      sku: String(it.sku || "").trim().toUpperCase(),
+      product_name: String(it.product_name || it.sku || "").trim(),
+      qty: Number(it.qty_ea) || 0,
+      delivered_qty: Number(it.qty_ea) || 0,
+      returned_qty: 0,
+      uom: "EA",
+      unit_price: Number(it.unit_price_ea) || 0,
+      total_price: Math.round((Number(it.qty_ea) || 0) * (Number(it.unit_price_ea) || 0) * 100) / 100,
+      tax_type: "SR9" as const,
+    }));
+
+    const podDetails = {
+      picker_name: actor,
+      picked_at: now,
+      picking_proof_url: photoUrls[0] || "",
+      driver_name: actor,
+      completed_at: now,
+      delivery_proof_url: photoUrls[1] || photoUrls[0] || "",
+      proof_photos: photoUrls,
+      warehouse_id: whId,
+      warehouse_name: whName,
+    };
+
+    const orderLogs = [
+      {
+        action: "Non-Sales Order Created (Warehouse App)",
+        actionBy: actor,
+        remark: `Purpose: ${purpose} · ${deliveryAddress}`,
+        timestamp: now,
+      },
+      {
+        action: `Delivered (${gdnNo})`,
+        actionBy: actor,
+        remark: body.remark || `Auto-delivered via Warehouse Pickup (${photoUrls.length} photos)`,
+        photoUrl: photoUrls[0] || "",
+        timestamp: now,
+      },
+    ];
+
+    await supabaseQuery(c.env, "orders_delivery", {
+      method: "POST",
+      body: {
+        doc_number: nsoNo,
+        channel: "Non-Sales",
+        source: "warehouse-app",
+        status: "Complete",
+        po_number: purpose,
+        create_date: now,
+        delivery_date: now,
+        buyer_details: {
+          buyer_name: recipientName,
+          recipient_name: recipientName,
+          contact_phone: recipientPhone,
+          delivery_address: deliveryAddress,
+          postal_code: postalCode,
+          chargeable: isChargeable ? "C" : "NC",
+          bill_to: billTo,
+        },
+        order_items: {
+          po_items: nsoItems,
+          do_items: nsoItems,
+          gdn_items: nsoItems,
+        },
+        ref_document: {
+          do_number: nsoNo,
+          do_date: now,
+          gdn_number: gdnNo,
+          gdn_date: now,
+          sov_number: sovNumber,
+        },
+        final_invoice: {},
+        channel_meta: {
+          purpose,
+          sov_number: sovNumber,
+          fulfillment_type: "Normal",
+          appointment_at: null,
+          delivery_instruction: deliveryInstruction,
+          remark: String(body.remark || "").trim(),
+          is_chargeable: isChargeable,
+          charge_split_mode: "single",
+          bill_particulars: [],
+          do_snapshot_url: "",
+        },
+        created_by: actor,
+        logs: orderLogs,
+        created_at: now,
+        updated_at: now,
+      },
+    });
+
+    const markGroup = await assignNextMarkGroup(c.env, "Deliver");
+    await supabaseQuery(c.env, "orders_fulfillment", {
+      method: "POST",
+      body: {
+        id: `MF-DEL-${nsoNo}`,
+        type: "Deliver",
+        delivery_order_id: nsoNo,
+        return_order_id: null,
+        consignment_order_id: null,
+        receiver_name: recipientName,
+        delivery_address: deliveryAddress,
+        postal_code: postalCode,
+        lat_lng: "",
+        mark_group: markGroup,
+        fulfillment_status: "Delivered",
+        fulfillment_type: "Normal",
+        deliver_method: "Warehouse Pickup",
+        appointment_at: null,
+        last_hand: actor,
+        pod_details: podDetails,
+        logs: orderLogs,
+        created_at: now,
+        updated_at: now,
+      },
+    });
+
+    await supabaseQuery(c.env, "warehouse_transactions", {
+      method: "POST",
+      body: {
+        id: txId,
+        doc_no: nsoNo,
+        tx_type: "OUT_NON_SALES",
+        warehouse_id: whId,
+        warehouse_name: whName,
+        to_warehouse_id: "",
+        to_warehouse_name: "",
+        so_id: "",
+        grtn_number: "",
+        reason: purpose,
+        remark: String(body.remark || `${purpose} — ${recipientName} (${deliveryAddress})`),
+        items,
+        photos: photoUrls,
+        million_ref: "",
+        is_sealed: false,
+        nso_doc_no: nsoNo,
+        total_qty_ea: totalQtyEa,
+        tx_date: now,
+        created_by: actor,
+        created_at: now,
+        updated_at: now,
+      },
+    });
+
+    for (const it of items) {
+      await recordStockMovement(c.env, {
+        warehouse_id: whId,
+        warehouse_name: whName,
+        tx_id: txId,
+        sku: it.sku,
+        product_id: it.product_id,
+        product_name: it.product_name,
+        bucket: "AVAILABLE",
+        direction: "OUT",
+        doc_type: "NON_SALES",
+        doc_id: nsoNo,
+        doc_no: gdnNo,
+        qty_ea: Number(it.qty_ea),
+        transacted_at: now,
+        created_by: actor,
+        remark: body.remark || `Non-Sales (${purpose}) — ${recipientName}`,
+      });
+    }
+
+    await invalidateTableCache(
+      c.env,
+      "orders_fulfillment_hydrated",
+      "orders_delivery_300"
+    );
+    await invalidateKvKeys(c.env, ["orders_pending_counts_v1"]);
+
+    return c.json({
+      ok: true,
+      type: "NON_SALES",
+      tx_id: txId,
+      doc_no: nsoNo,
+      gdn_no: gdnNo,
+      nso_doc_no: nsoNo,
+    });
   }
 
   if (body.movement_type === "IN" && body.source === "GRTN") {
@@ -815,6 +1177,8 @@ warehouseRoutes.post("/stock-movement", async (c) => {
         transacted_at: now,
         created_by: actor,
         remark: body.remark || `Stock In from GRTN ${grtnNo}`,
+        expiry_month: it.expiry_month,
+        expiry_batches: it.expiry_batches,
       });
     }
     return c.json({ ok: true, type: "GRTN_IN", tx_id: txId, doc_no: grtnNo });
@@ -892,6 +1256,8 @@ warehouseRoutes.post("/stock-movement", async (c) => {
         transacted_at: now,
         created_by: actor,
         remark: body.remark || `GRN${nextSeq} for ${so.so_number}`,
+        expiry_month: it.expiry_month,
+        expiry_batches: it.expiry_batches,
       });
     }
 
@@ -1218,13 +1584,88 @@ warehouseRoutes.get("/dispose-records", async (c) => {
   const filters: Record<string, string> = {};
   if (warehouseId && warehouseId !== "ALL") filters.warehouse_id = warehouseId;
 
-  const rows =
-    (await supabaseQuery<Array<Record<string, unknown>>>(c.env, "warehouse_dispose_records", {
+  const [rows, txRows] = await Promise.all([
+    supabaseQuery<Array<Record<string, unknown>>>(c.env, "warehouse_dispose_records", {
       filters: Object.keys(filters).length > 0 ? filters : undefined,
       order: "disposed_at.desc",
+      limit: 1000,
+    }),
+    supabaseQuery<Array<Record<string, unknown>>>(c.env, "warehouse_transactions", {
+      select: "doc_no,million_ref,is_sealed,photos",
+      rawParams: ["tx_type=in.(OUT_WAREHOUSE,OUT_QUARANTINE)"],
+      order: "tx_date.desc",
       limit: 500,
-    })) || [];
-  return c.json({ records: rows });
+    }),
+  ]);
+
+  const txByDoc = new Map<string, { million_ref: string; is_sealed: boolean; photos: string[] }>();
+  for (const tx of txRows || []) {
+    const docNo = String(tx.doc_no || "").trim();
+    if (!docNo) continue;
+    txByDoc.set(docNo, {
+      million_ref: String(tx.million_ref || ""),
+      is_sealed: Boolean(tx.is_sealed),
+      photos: Array.isArray(tx.photos) ? (tx.photos as string[]) : [],
+    });
+  }
+
+  const grouped = new Map<
+    string,
+    {
+      id: string;
+      dispose_no: string;
+      warehouse_id: string;
+      warehouse_name: string;
+      source_bucket: string;
+      source_doc_no: string;
+      reason: string;
+      remark: string;
+      disposed_at: number;
+      created_by: string;
+      million_ref: string;
+      is_sealed: boolean;
+      photos: string[];
+      total_qty_ea: number;
+      items: Array<{ sku: string; product_name: string; qty_ea: number }>;
+    }
+  >();
+
+  for (const r of rows || []) {
+    const disposeNo = String(r.dispose_no || r.id || "").trim();
+    if (!disposeNo) continue;
+    const qtyEa = Number(r.qty_ea) || 0;
+    const item = {
+      sku: String(r.sku || ""),
+      product_name: String(r.product_name || r.sku || ""),
+      qty_ea: qtyEa,
+    };
+    const existing = grouped.get(disposeNo);
+    if (existing) {
+      existing.items.push(item);
+      existing.total_qty_ea += qtyEa;
+    } else {
+      const txMeta = txByDoc.get(disposeNo);
+      grouped.set(disposeNo, {
+        id: disposeNo,
+        dispose_no: disposeNo,
+        warehouse_id: String(r.warehouse_id || ""),
+        warehouse_name: String(r.warehouse_name || ""),
+        source_bucket: String(r.source_bucket || "AVAILABLE"),
+        source_doc_no: String(r.source_doc_no || ""),
+        reason: String(r.reason || ""),
+        remark: String(r.remark || ""),
+        disposed_at: Number(r.disposed_at) || 0,
+        created_by: String(r.created_by || ""),
+        million_ref: txMeta?.million_ref || "",
+        is_sealed: Boolean(txMeta?.is_sealed),
+        photos: txMeta?.photos || [],
+        total_qty_ea: qtyEa,
+        items: [item],
+      });
+    }
+  }
+
+  return c.json({ records: Array.from(grouped.values()) });
 });
 
 // ==================== SUPPLIER ORDERS ====================

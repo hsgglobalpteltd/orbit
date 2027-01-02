@@ -43,7 +43,15 @@ invoicesRoutes.get("/", async (c) => {
         .filter(Boolean)
     )
   );
-  const orderIds = refIds.filter((id) => !id.startsWith("TT") && !id.startsWith("TKO-") && !id.startsWith("RET") && !id.startsWith("B2C") && !id.startsWith("SS"));
+  const orderIds = refIds.filter(
+    (id) =>
+      !id.startsWith("TT") &&
+      !id.startsWith("TKO-") &&
+      !id.startsWith("RET") &&
+      !id.startsWith("B2C") &&
+      !id.startsWith("SS") &&
+      !id.startsWith("TC-")
+  );
   const ttIds = refIds.filter((id) => id.startsWith("TKO-"));
   const ordersMap = new Map<string, Record<string, unknown>>();
   const ttMap = new Map<string, Record<string, unknown>>();
@@ -127,7 +135,16 @@ invoicesRoutes.get("/", async (c) => {
           refDocs.push({ kind: "DO", label: "DO", doc_number: doNo, ref_id: refId, doc_type: "DO" });
         } else if (refId) {
           const tt = ttMap.get(refId);
-          const k = r.source === "Consignment" ? "CO" : r.source === "TikTok" ? "TO" : r.source === "Retail" ? "RET" : "REF";
+          const k =
+            r.source === "Trade Campaign"
+              ? "TC"
+              : r.source === "Consignment"
+                ? "CO"
+                : r.source === "TikTok"
+                  ? "TO"
+                  : r.source === "Retail"
+                    ? "RET"
+                    : "REF";
           refDocs.push({
             kind: k,
             label: k,

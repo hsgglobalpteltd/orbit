@@ -3,6 +3,13 @@ import { useQuery } from "@tanstack/react-query";
 import { IconSearch } from "@tabler/icons-react";
 import { PageContainer } from "../../../../shared/components/PageContainer";
 import {
+  EXPIRY_WINDOW_OPTIONS,
+  formatExpiryMonth,
+  getExpiryDaysLeft,
+  matchesExpiryWindow,
+  type ExpiryWindowFilter,
+} from "../../../../shared/lib/warehouseUtils";
+import {
   fetchWarehouseInventory,
   fetchWarehouseLocations,
   formatCtnEa,
@@ -17,7 +24,6 @@ import {
   Loader,
   Paper,
   ScrollArea,
-  SegmentedControl,
   Select,
   SimpleGrid,
   Stack,
@@ -31,6 +37,7 @@ export function WarehouseInventoryPage() {
   const [warehouseId, setWarehouseId] = useState<string>("ALL");
   const [brandFilter, setBrandFilter] = useState<string>("ALL");
   const [qtyFilter, setQtyFilter] = useState<string>("ALL");
+  const [expiryFilter, setExpiryFilter] = useState<ExpiryWindowFilter>("ALL");
   const [search, setSearch] = useState<string>("");
 
   const { data: locData } = useQuery({
@@ -83,13 +90,20 @@ export function WarehouseInventoryPage() {
         const ctn = item.available_qty_ea / Math.max(1, item.pack_qty || 1);
         if (ctn >= threshold) return false;
       }
+      if (expiryFilter !== "ALL") {
+        const batches = item.expiry_batches || [];
+        const hasMatch = batches.some(
+          (b) => b.qty_remaining_ea > 0 && matchesExpiryWindow(b.expiry_month, expiryFilter)
+        );
+        if (!hasMatch) return false;
+      }
       if (q) {
         const hay = `${item.sku} ${item.product_name} ${item.brand} ${item.single_barcode} ${item.carton_barcode}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [items, brandFilter, qtyFilter, search]);
+  }, [items, brandFilter, qtyFilter, expiryFilter, search]);
 
   const groupedByBrand = useMemo(() => {
     const map = new Map<string, WarehouseInventoryItem[]>();
@@ -140,22 +154,27 @@ export function WarehouseInventoryPage() {
             onChange={(v) => setBrandFilter(v || "ALL")}
             searchable
           />
-          <Box>
-            <Text size="xs" fw={500} mb={4}>
-              Low Stock Filter
-            </Text>
-            <SegmentedControl
-              size="xs"
-              value={qtyFilter}
-              onChange={setQtyFilter}
-              data={[
-                { label: "All", value: "ALL" },
-                { label: "< 30 CTN", value: "30" },
-                { label: "< 50 CTN", value: "50" },
-                { label: "< 100 CTN", value: "100" },
-              ]}
-            />
-          </Box>
+          <Select
+            label="Low Stock Filter"
+            size="xs"
+            w={135}
+            value={qtyFilter}
+            onChange={(v) => setQtyFilter(v || "ALL")}
+            data={[
+              { label: "All", value: "ALL" },
+              { label: "< 30 CTN", value: "30" },
+              { label: "< 50 CTN", value: "50" },
+              { label: "< 100 CTN", value: "100" },
+            ]}
+          />
+          <Select
+            label="Expiry Filter"
+            size="xs"
+            w={125}
+            value={expiryFilter}
+            onChange={(v) => setExpiryFilter((v as ExpiryWindowFilter) || "ALL")}
+            data={EXPIRY_WINDOW_OPTIONS}
+          />
           <TextInput
             label="Search Product"
             placeholder="SKU, product name, barcode..."
@@ -238,6 +257,21 @@ export function WarehouseInventoryPage() {
                             ? `Q: ${formatCtnEa(item.quarantine_qty_ea, item.pack_qty)}`
                             : "";
                         const extraText = [holdText, quarText].filter(Boolean).join(" · ") || "-";
+                        const visibleBatches = (item.expiry_batches || []).filter(
+                          (b) =>
+                            b.qty_remaining_ea > 0 &&
+                            (expiryFilter === "ALL" ||
+                              matchesExpiryWindow(b.expiry_month, expiryFilter))
+                        );
+                        const earliestDays = visibleBatches[0]
+                          ? getExpiryDaysLeft(visibleBatches[0].expiry_month)
+                          : null;
+                        const expiryColor =
+                          earliestDays !== null && earliestDays <= 31
+                            ? "red"
+                            : earliestDays !== null && earliestDays <= 92
+                              ? "orange"
+                              : "dimmed";
 
                         return (
                           <Table.Tr key={item.sku}>
@@ -250,6 +284,18 @@ export function WarehouseInventoryPage() {
                               <Text size="xs" fw={500} lineClamp={1} title={item.product_name}>
                                 {item.product_name}
                               </Text>
+                              {visibleBatches.length > 0 && (
+                                <Text size="11px" c={expiryColor} lineClamp={1}>
+                                  {visibleBatches
+                                    .slice(0, 3)
+                                    .map(
+                                      (b) =>
+                                        `Exp ${formatExpiryMonth(b.expiry_month, true)} · ${b.qty_remaining_ea} EA`
+                                    )
+                                    .join("  |  ")}
+                                  {visibleBatches.length > 3 ? ` +${visibleBatches.length - 3} more` : ""}
+                                </Text>
+                              )}
                             </Table.Td>
                             <Table.Td ta="right">
                               <Text

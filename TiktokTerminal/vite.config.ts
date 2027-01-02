@@ -9,5 +9,12 @@ export default defineConfig({
     host: true,
     port: 5176,
     strictPort: true,
+    proxy: {
+      "/api": {
+        target: "https://orbit.hsgglobalpteltd.workers.dev",
+        changeOrigin: true,
+        secure: true,
+      },
+    },
   },
 });

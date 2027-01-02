@@ -12,6 +12,12 @@ import { PinAuthOverlay } from './portal/PinAuthOverlay';
 import { AppsGrid } from './portal/AppsGrid';
 import { APP_REGISTRY, type AppRegistryItem } from './core/types/auth';
 import { flushOaOutbox, syncOaFulfillmentVersions } from './core/lib/offlineQueue';
+import { UnderConstructionView } from '../../shared/components/UnderConstructionView';
+import { WORKER_URL } from './core/api/client';
+import {
+  fetchLiveStatusKeys,
+  isBlockedUnderConstruction,
+} from '../../shared/lib/underConstruction';
 
 const App2Picker = lazy(() =>
   import('./apps/Picker-App').then((m) => ({ default: m.App2Picker }))
@@ -21,6 +27,9 @@ const App3Driver = lazy(() =>
 );
 const TiktokApp = lazy(() =>
   import('./apps/Tiktok-App').then((m) => ({ default: m.TiktokApp }))
+);
+const WarehouseApp = lazy(() =>
+  import('./apps/Warehouse-App').then((m) => ({ default: m.WarehouseApp }))
 );
 
 const PageLoader: React.FC = () => (
@@ -51,6 +60,9 @@ export const App: React.FC = () => {
       if (path.startsWith('/tiktok')) {
         return APP_REGISTRY.find((a) => a.moduleCode === 'Tiktok-App') || null;
       }
+      if (path.startsWith('/warehouse')) {
+        return APP_REGISTRY.find((a) => a.moduleCode === 'Warehouse-App') || null;
+      }
       const saved = sessionStorage.getItem('ib_active_app_code');
       if (saved) {
         return APP_REGISTRY.find((a) => a.moduleCode === saved) || null;
@@ -59,6 +71,11 @@ export const App: React.FC = () => {
     return null;
   });
   const { currentUser, isAuthenticated, isLoading, refreshAuth, logout } = useAuth();
+  const [liveKeys, setLiveKeys] = useState<string[] | undefined>(undefined);
+
+  useEffect(() => {
+    void fetchLiveStatusKeys(WORKER_URL).then(setLiveKeys);
+  }, [isAuthenticated]);
 
   useEffect(() => {
     if (isDesktop) {
@@ -141,7 +158,26 @@ export const App: React.FC = () => {
     return <PinAuthOverlay />;
   }
 
+  if (isBlockedUnderConstruction(liveKeys, 'app:OA', null, currentUser?.roles)) {
+    return <UnderConstructionView />;
+  }
+
   if (effectiveApp) {
+    if (
+      isBlockedUnderConstruction(
+        liveKeys,
+        'app:OA',
+        `oa:${effectiveApp.moduleCode}`,
+        currentUser?.roles
+      )
+    ) {
+      return (
+        <UnderConstructionView
+          onBack={handleBackToHub}
+          backLabel="Back to Orbit Apps"
+        />
+      );
+    }
     if (effectiveApp.moduleCode === 'Picker-App') {
       return (
         <Suspense fallback={<PageLoader />}>
@@ -160,6 +196,13 @@ export const App: React.FC = () => {
       return (
         <Suspense fallback={<PageLoader />}>
           <TiktokApp onBack={handleBackToHub} />
+        </Suspense>
+      );
+    }
+    if (effectiveApp.moduleCode === 'Warehouse-App') {
+      return (
+        <Suspense fallback={<PageLoader />}>
+          <WarehouseApp onBack={handleBackToHub} liveKeys={liveKeys} />
         </Suspense>
       );
     }

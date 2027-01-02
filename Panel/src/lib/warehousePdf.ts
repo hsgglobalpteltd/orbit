@@ -8,10 +8,13 @@ import {
 import {
   formatCtnEa,
   formatEpochDate,
+  type DisposeRecord,
   type SupplierOrderRecord,
   type WarehouseGrnRecord,
+  type WarehouseStockTakeRecord,
   type WarehouseTransactionRecord,
 } from "./warehouseApi";
+import { formatExpiryMonth } from "../../../shared/lib/warehouseUtils";
 
 const API_BASE =
   import.meta.env.VITE_API_BASE_URL ||
@@ -22,6 +25,7 @@ const TX_LABELS: Record<string, string> = {
   IN_SO: "Stock In — Supplier Order (GRN)",
   IN_GRTN: "Stock In — GRTN Quarantine Release",
   TRANSFER: "Inter-Warehouse Stock Transfer",
+  OUT_NON_SALES: "Stock Out — Non-Sales Order",
   OUT_WAREHOUSE: "Stock Out — Warehouse Dispose",
   OUT_QUARANTINE: "Stock Out — Quarantine Dispose",
   ADJUST_UP: "Stock Adjustment — Up (+)",
@@ -44,6 +48,41 @@ async function fetchImageAsDataUrl(url: string): Promise<{ dataUrl: string; form
     return { dataUrl, format };
   } catch {
     return null;
+  }
+}
+
+async function appendProofPhotoPages(
+  doc: jsPDF,
+  photos: string[],
+  docNo: string,
+  headerTitle: string,
+  sectionSubtitle: string,
+  logoDataUrl: string,
+  company: Awaited<ReturnType<typeof getOrbitPdfBrandAssets>>["company"]
+): Promise<void> {
+  if (!Array.isArray(photos) || photos.length === 0) return;
+  const margin = 14;
+  const loaded = await Promise.all(photos.map((u) => fetchImageAsDataUrl(u)));
+  const valid = loaded.filter((x): x is { dataUrl: string; format: "JPEG" | "PNG" } => Boolean(x));
+
+  for (let i = 0; i < valid.length; i += 4) {
+    doc.addPage();
+    drawOrbitStandardHeader(doc, headerTitle, logoDataUrl, company);
+    doc.setFont("courier", "bold");
+    doc.setFontSize(9);
+    doc.text(`${docNo} — ${sectionSubtitle}`, margin, 41);
+
+    const slice = valid.slice(i, i + 4);
+    slice.forEach((img, idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const x = col === 0 ? margin : 108;
+      const y = row === 0 ? 46 : 160;
+      doc.setFont("courier", "normal");
+      doc.setFontSize(8);
+      doc.text(`Photo ${i + idx + 1}`, x, y);
+      doc.addImage(img.dataUrl, img.format, x, y + 2.5, 86, 106, undefined, "FAST");
+    });
   }
 }
 
@@ -74,7 +113,7 @@ async function generateSmvPdfDoc(
 
   doc.text(`BY       : ${tx.created_by || "Admin"}`, 124, 41);
   doc.text(
-    `SI REF   : ${tx.is_sealed && tx.million_ref ? tx.million_ref : "Unsealed"}`,
+    `MILLION  : ${tx.is_sealed && tx.million_ref ? tx.million_ref : "Pending"}`,
     124,
     46
   );
@@ -117,31 +156,15 @@ async function generateSmvPdfDoc(
   );
 
   // Page 2+: Attached movement photos (4 per page in 2x2 grid)
-  const photos = Array.isArray(tx.photos) ? tx.photos : [];
-  if (photos.length > 0) {
-    const loaded = await Promise.all(photos.map((u) => fetchImageAsDataUrl(u)));
-    const valid = loaded.filter((x): x is { dataUrl: string; format: "JPEG" | "PNG" } => Boolean(x));
-
-    for (let i = 0; i < valid.length; i += 4) {
-      doc.addPage();
-      drawOrbitStandardHeader(doc, "SMV PHOTOS", logoDataUrl, company);
-      doc.setFont("courier", "bold");
-      doc.setFontSize(9);
-      doc.text(`${tx.doc_no} — Attached Movement Photos`, margin, 41);
-
-      const slice = valid.slice(i, i + 4);
-      slice.forEach((img, idx) => {
-        const col = idx % 2;
-        const row = Math.floor(idx / 2);
-        const x = col === 0 ? margin : 108;
-        const y = row === 0 ? 46 : 160;
-        doc.setFont("courier", "normal");
-        doc.setFontSize(8);
-        doc.text(`Photo ${i + idx + 1}`, x, y);
-        doc.addImage(img.dataUrl, img.format, x, y + 2.5, 86, 106, undefined, "FAST");
-      });
-    }
-  }
+  await appendProofPhotoPages(
+    doc,
+    Array.isArray(tx.photos) ? tx.photos : [],
+    tx.doc_no,
+    "MOVEMENT PHOTOS",
+    "Attached Movement Photos",
+    logoDataUrl,
+    company
+  );
 
   drawOrbitStandardFooters(
     doc,
@@ -327,6 +350,217 @@ export async function buildGrnPdfBlobUrl(
     doc,
     grn.grn_number,
     `This Goods Received Note (${grn.grn_number}) is a system-generated warehouse receiving record by HSG Global Pte Ltd.`
+  );
+
+  return URL.createObjectURL(doc.output("blob"));
+}
+
+export async function buildDisposeRecordPdfBlobUrl(
+  record: DisposeRecord,
+  packMap: Map<string, number>
+): Promise<string> {
+  const { logoDataUrl, company } = await getOrbitPdfBrandAssets();
+  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+  const margin = 14;
+
+  drawOrbitStandardHeader(doc, "DISPOSE RECORD", logoDataUrl, company);
+
+  const sourceLabel =
+    record.source_bucket === "QUARANTINE"
+      ? `GRTN Quarantine${record.source_doc_no ? ` (${record.source_doc_no})` : ""}`
+      : "Warehouse Stock";
+
+  doc.setFont("courier", "bold");
+  doc.setFontSize(8.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text(`DISPOSE NO: ${record.dispose_no}`, margin, 41);
+  doc.setFont("courier", "normal");
+  doc.setFontSize(8);
+  doc.text(`DATE      : ${formatEpochDate(record.disposed_at, true)}`, margin, 46);
+  doc.text(`WAREHOUSE : ${record.warehouse_name || record.warehouse_id || "Main"}`, margin, 51);
+  doc.text(`SOURCE    : ${sourceLabel}`, margin, 56);
+
+  doc.text(`BY        : ${record.created_by || "Admin"}`, 124, 41);
+  doc.text(
+    `MILLION   : ${record.is_sealed && record.million_ref ? record.million_ref : "Pending"}`,
+    124,
+    46
+  );
+  doc.text(`REASON    : ${record.reason || "-"}`, 124, 51);
+  if (record.remark) doc.text(`REMARK    : ${record.remark}`, margin, 61);
+
+  const rows = (record.items || []).map((it, idx) => {
+    const pack = packMap.get(it.sku) || 1;
+    return [
+      String(idx + 1),
+      it.sku,
+      it.product_name || it.sku,
+      `${it.qty_ea} EA`,
+      formatCtnEa(it.qty_ea, pack),
+    ];
+  });
+
+  autoTable(doc, {
+    startY: record.remark ? 66 : 61,
+    margin: { left: margin, right: margin, bottom: 26 },
+    head: [["#", "SKU", "Product Name", "Qty", "Carton Equiv."]],
+    body: rows,
+    styles: { font: "courier", fontSize: 8, cellPadding: 2.2 },
+    headStyles: { fillColor: [28, 43, 27], font: "courier", fontStyle: "bold" },
+    columnStyles: {
+      0: { cellWidth: 10, halign: "center" },
+      1: { cellWidth: 32 },
+      3: { cellWidth: 24, halign: "right" },
+      4: { cellWidth: 32, halign: "right" },
+    },
+  });
+
+  const finalY = (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY || 100;
+  doc.setFont("courier", "bold");
+  doc.setFontSize(8.5);
+  doc.text(
+    `TOTAL ITEMS: ${(record.items || []).length}   |   TOTAL QTY: ${record.total_qty_ea} EA   |   PHOTOS: ${(record.photos || []).length}`,
+    margin,
+    Math.min(266, finalY + 8)
+  );
+
+  await appendProofPhotoPages(
+    doc,
+    Array.isArray(record.photos) ? record.photos : [],
+    record.dispose_no,
+    "DISPOSE PHOTO PROOF",
+    "Attached Photo Proof",
+    logoDataUrl,
+    company
+  );
+
+  drawOrbitStandardFooters(
+    doc,
+    record.dispose_no,
+    `This Dispose Record (${record.dispose_no}) is a system-generated internal warehouse record by HSG Global Pte Ltd.`
+  );
+  return URL.createObjectURL(doc.output("blob"));
+}
+
+export async function buildStockTakePdfBlobUrl(
+  stockTake: WarehouseStockTakeRecord
+): Promise<string> {
+  const { logoDataUrl, company } = await getOrbitPdfBrandAssets();
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+  const margin = 14;
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  drawOrbitStandardHeader(doc, "STOCK TAKE REPORT", logoDataUrl, company);
+
+  const countedItems = (stockTake.items || []).filter((it) => it.counted_qty_ea !== null);
+  const totalSys = countedItems.reduce((s, it) => s + (Number(it.system_qty_ea) || 0), 0);
+  const totalCnt = countedItems.reduce((s, it) => s + (Number(it.counted_qty_ea) || 0), 0);
+  const totalAbsDiff = countedItems.reduce((s, it) => s + Math.abs(Number(it.discrepancy_ea) || 0), 0);
+  const overallNotTallyPct =
+    totalSys > 0
+      ? Math.round((totalAbsDiff / totalSys) * 10000) / 100
+      : totalAbsDiff > 0
+        ? 100
+        : 0;
+  const tallyCount = countedItems.filter((it) => (Number(it.discrepancy_ea) || 0) === 0).length;
+  const participantNames = (stockTake.participants || []).map((p) => p.name).filter(Boolean).join(", ");
+
+  doc.setFont("courier", "bold");
+  doc.setFontSize(8.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text(`DOC NO      : ${stockTake.doc_no}`, margin, 40);
+  doc.setFont("courier", "normal");
+  doc.setFontSize(8);
+  doc.text(`WAREHOUSE   : ${stockTake.warehouse_name || stockTake.warehouse_id}`, margin, 45);
+  doc.text(`SCOPE       : ${stockTake.scope} STOCK TAKE`, margin, 50);
+  doc.text(`STATUS      : ${stockTake.status}`, margin, 55);
+
+  const midX = 115;
+  doc.text(`HOST        : ${stockTake.host_user_name || stockTake.created_by || "-"}`, midX, 40);
+  doc.text(`COUNTERS    : ${participantNames || "-"}`, midX, 45);
+  doc.text(`SUBMITTED   : ${stockTake.submitted_at ? `${formatEpochDate(stockTake.submitted_at, true)} (${stockTake.submitted_by})` : "-"}`, midX, 50);
+  doc.text(`APPROVED    : ${stockTake.approved_at ? `${formatEpochDate(stockTake.approved_at, true)} (${stockTake.approved_by})` : "-"}`, midX, 55);
+
+  const rightX = pageWidth - margin;
+  doc.setFont("courier", "bold");
+  doc.setFontSize(8.5);
+  doc.text(`OVERALL % NOT TALLY: ${overallNotTallyPct.toFixed(2)}%`, rightX, 40, { align: "right" });
+  doc.setFont("courier", "normal");
+  doc.setFontSize(8);
+  doc.text(`COUNTED SKUs: ${countedItems.length} (${tallyCount} Tallied)`, rightX, 45, { align: "right" });
+  doc.text(`SYSTEM / COUNTED: ${totalSys} / ${totalCnt} EA`, rightX, 50, { align: "right" });
+  if (stockTake.remark) {
+    doc.text(`REMARK: ${stockTake.remark}`, margin, 60);
+  }
+
+  const rows = countedItems.map((it, idx) => {
+    const batchText =
+      Array.isArray(it.counted_batches) && it.counted_batches.length > 0
+        ? it.counted_batches
+            .map((b) => `${formatExpiryMonth(b.expiry_month, true)}: ${b.qty_ea} EA`)
+            .join("\n")
+        : "-";
+    const diff = Number(it.discrepancy_ea) || 0;
+    const diffText = diff > 0 ? `+${diff}` : String(diff);
+    const pct = Number(it.discrepancy_pct) || 0;
+    const reasonPlan = [
+      it.reason ? `Reason: ${it.reason}` : "",
+      it.next_plan ? `Next Plan: ${it.next_plan}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n") || "-";
+
+    return [
+      String(idx + 1),
+      it.sku,
+      it.product_name || it.sku,
+      String(it.system_qty_ea),
+      `${it.counted_qty_ea ?? 0} EA\n${batchText}`,
+      diffText,
+      `${pct.toFixed(2)}%`,
+      reasonPlan,
+    ];
+  });
+
+  autoTable(doc, {
+    startY: stockTake.remark ? 64 : 60,
+    margin: { top: 38, left: margin, right: margin, bottom: 26 },
+    head: [
+      [
+        "#",
+        "SKU",
+        "Product Name",
+        "System",
+        "Counted & Expiry",
+        "Diff",
+        "% Not Tally",
+        "Reason & Next Plan",
+      ],
+    ],
+    body: rows,
+    styles: { font: "courier", fontSize: 7.5, cellPadding: 2, valign: "top" },
+    headStyles: { fillColor: [28, 43, 27], font: "courier", fontStyle: "bold" },
+    columnStyles: {
+      0: { cellWidth: 9, halign: "center" },
+      1: { cellWidth: 28 },
+      2: { cellWidth: 52 },
+      3: { cellWidth: 18, halign: "right" },
+      4: { cellWidth: 48 },
+      5: { cellWidth: 16, halign: "right" },
+      6: { cellWidth: 22, halign: "right" },
+      7: { cellWidth: "auto" },
+    },
+    didDrawPage: (data) => {
+      if (data.pageNumber > 1) {
+        drawOrbitStandardHeader(doc, "STOCK TAKE REPORT", logoDataUrl, company);
+      }
+    },
+  });
+
+  drawOrbitStandardFooters(
+    doc,
+    stockTake.doc_no,
+    `This Stock Take Report (${stockTake.doc_no}) is a system-generated inventory audit record by HSG Global Pte Ltd.`
   );
 
   return URL.createObjectURL(doc.output("blob"));

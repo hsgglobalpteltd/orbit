@@ -71,6 +71,8 @@ export const NAV_SECTIONS: NavSection[] = [
     links: [
       { label: "Inventory", to: "/warehouse/inventory" },
       { label: "Manage Stock", to: "/warehouse/manage-stock" },
+      { label: "Stock Take", to: "/warehouse/stock-take" },
+      { label: "FIFO", to: "/warehouse/fifo" },
       { label: "Stock Card", to: "/warehouse/stock-card" },
       { label: "Dispose Record", to: "/warehouse/dispose-record" },
     ],
@@ -83,6 +85,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { label: "Company Registry", to: "/trade/registry/buyers" },
       { label: "Supplier Listing", to: "/trade/supplier-listing" },
       { label: "Buyer Listing", to: "/trade/listing" },
+      { label: "Trade Campaign", to: "/trade/campaigns" },
     ],
   },
   {
@@ -95,6 +98,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { label: "Debit Note", to: "/documents/debit-note" },
       { label: "Files Directory", to: "/document/file-directory" },
       { label: "Generate Letter", to: "/document/generate-letter" },
+      { label: "Sign & Stamp", to: "/document/sign-stamp" },
     ],
   },
   {

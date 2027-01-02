@@ -50,11 +50,13 @@ import {
   fetchBuyers,
   fetchCatalogProducts,
   fetchPagedBuyerListingItems,
+  fetchTradeCampaigns,
   moveBuyerListingItems,
   updateBuyerListingItem,
   updateBuyerPriceSheet,
   type BuyerPriceSheetItemRecord,
   type BuyerPriceSheetRecord,
+  type TradeCampaignRecord,
 } from "@/lib/api";
 import { formatDateDMY, generatePriceSheetPdfBlobUrl } from "../../../../shared/lib/pdfGenerator";
 import { getStoredUser } from "@/lib/session";
@@ -285,6 +287,11 @@ export function BuyerListingPage() {
   const sheetsQuery = useQuery({
     queryKey: ["buyer-listing-sheets"],
     queryFn: fetchBuyerPriceSheets,
+  });
+
+  const activeCampaignsQuery = useQuery({
+    queryKey: ["trade-campaigns", "active"],
+    queryFn: () => fetchTradeCampaigns({ active_only: true }),
   });
 
   const catalogQuery = useQuery({
@@ -796,16 +803,125 @@ export function BuyerListingPage() {
     bulkUpdateMutation.mutate({ updates, remark: "Inline Price Edit" });
   };
 
+  const todaySgYmd = useMemo(() => {
+    return (
+      activeCampaignsQuery.data?.today_sg ||
+      new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Singapore",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date())
+    );
+  }, [activeCampaignsQuery.data?.today_sg]);
+
+  const activeCampaignsByItemId = useMemo(() => {
+    type ItemCampaignTag = {
+      campaignId: string;
+      campaignName: string;
+      startDate: string;
+      endDate: string;
+      isActiveNow: boolean;
+      promoRsp: number | null;
+      placement: string;
+      shortDateRange: string;
+    };
+    const map = new Map<string, ItemCampaignTag[]>();
+    const campaigns: TradeCampaignRecord[] = activeCampaignsQuery.data?.campaigns || [];
+    if (campaigns.length === 0 || !activeSheet) return map;
+
+    const sheetBuyerIds = new Set<string>([
+      ...(activeSheet.buyer_id ? [activeSheet.buyer_id] : []),
+      ...(Array.isArray(activeSheet.buyer_ids) ? activeSheet.buyer_ids : []),
+    ]);
+
+    const fmtDm = (ymd: string) => {
+      if (!ymd || ymd.length < 10) return ymd;
+      const [, m, d] = ymd.split("-");
+      return `${d}/${m}`;
+    };
+
+    const validCampaigns = campaigns
+      .filter((c) => c.end_date >= todaySgYmd)
+      .sort((a, b) => a.start_date.localeCompare(b.start_date));
+
+    for (const item of filteredItems) {
+      const matches: ItemCampaignTag[] = [];
+      const itemBuyerSku = (item.buyer_sku || "").trim().toUpperCase();
+      const itemProdSku = (item.product_sku || "").trim().toUpperCase();
+
+      for (const camp of validCampaigns) {
+        const campBuyerMatch =
+          sheetBuyerIds.size > 0 &&
+          (camp.buyer_ids || []).some((bid) => sheetBuyerIds.has(bid));
+        const campItems = camp.items || [];
+
+        // 1. Exact buyer_sheet_item_id match takes highest priority (prevents cross-sheet bleed)
+        let matchedCi = campItems.find(
+          (ci) => ci.buyer_sheet_item_id && ci.buyer_sheet_item_id === item.id
+        );
+
+        // 2. Fallback to SKU match ONLY within the same sheet (or legacy un-sheeted item for matching buyer)
+        if (!matchedCi) {
+          matchedCi = campItems.find((ci) => {
+            const sameSheet = ci.sheet_id
+              ? ci.sheet_id === activeSheet.id
+              : campBuyerMatch;
+            if (!sameSheet) return false;
+            const buyerSkuMatch =
+              Boolean(itemBuyerSku) &&
+              Boolean(ci.buyer_sku) &&
+              ci.buyer_sku.trim().toUpperCase() === itemBuyerSku;
+            const prodSkuMatch =
+              Boolean(itemProdSku) &&
+              Boolean(ci.product_sku) &&
+              ci.product_sku.trim().toUpperCase() === itemProdSku;
+            return buyerSkuMatch || prodSkuMatch;
+          });
+        }
+
+        if (matchedCi) {
+          matches.push({
+            campaignId: camp.id,
+            campaignName: camp.name,
+            startDate: camp.start_date,
+            endDate: camp.end_date,
+            isActiveNow: camp.start_date <= todaySgYmd && camp.end_date >= todaySgYmd,
+            promoRsp: matchedCi.promo_rsp ?? null,
+            placement: (matchedCi.placement || "").trim(),
+            shortDateRange: `${fmtDm(camp.start_date)}–${fmtDm(camp.end_date)}`,
+          });
+        }
+      }
+      if (matches.length > 0) {
+        map.set(item.id, matches);
+      }
+    }
+    return map;
+  }, [activeCampaignsQuery.data?.campaigns, activeSheet, filteredItems, todaySgYmd]);
+
   const handlePrintPdfBlob = async (hideCost: boolean) => {
     if (!activeSheet) return;
     try {
       if (pdfViewer?.url) URL.revokeObjectURL(pdfViewer.url);
       const buyerNameLabel = getSheetBuyerNamesLabel(activeSheet);
+      const campaignNotesByItemId: Record<string, string[]> = {};
+      activeCampaignsByItemId.forEach((tags, itemId) => {
+        campaignNotesByItemId[itemId] = tags.map((t) => {
+          const parts: string[] = [];
+          if (t.promoRsp != null) parts.push(`$${Number(t.promoRsp).toFixed(2)}`);
+          if (t.placement) parts.push(t.placement);
+          const detail = parts.length > 0 ? parts.join(" / ") : t.campaignName;
+          const asciiRange = t.shortDateRange.replace(/–/g, "-");
+          return `${asciiRange}: ${detail}`;
+        });
+      });
       const url = await generatePriceSheetPdfBlobUrl({
         sheetName: activeSheet.name,
         buyerName: buyerNameLabel,
         items: filteredItems,
         hideCost,
+        campaignNotesByItemId,
       });
       setPdfViewer({
         url,
@@ -1576,7 +1692,34 @@ export function BuyerListingPage() {
                                               }
                                             />
                                           ) : (
-                                            <Text size="xs">{formatPrice(item.market_price)}</Text>
+                                            <Stack gap={2} align="flex-end">
+                                              <Text size="xs">{formatPrice(item.market_price)}</Text>
+                                              {(activeCampaignsByItemId.get(item.id) || []).map((tag) => {
+                                                const detailParts: string[] = [];
+                                                if (tag.promoRsp != null) {
+                                                  detailParts.push(formatPrice(tag.promoRsp));
+                                                }
+                                                if (tag.placement) {
+                                                  detailParts.push(tag.placement);
+                                                }
+                                                const detailText =
+                                                  detailParts.length > 0
+                                                    ? detailParts.join(" · ")
+                                                    : tag.campaignName;
+                                                return (
+                                                  <Text
+                                                    key={tag.campaignId}
+                                                    fz={10}
+                                                    lh={1.25}
+                                                    fw={500}
+                                                    c={tag.isActiveNow ? "green" : "blue"}
+                                                    style={{ fontVariantNumeric: "tabular-nums" }}
+                                                  >
+                                                    {tag.shortDateRange}: {detailText}
+                                                  </Text>
+                                                );
+                                              })}
+                                            </Stack>
                                           )}
                                         </Table.Td>
                                         <Table.Td>
@@ -2039,6 +2182,38 @@ export function BuyerListingPage() {
                 <Text size="sm">{formatPrice(previewItem.market_price)}</Text>
               </Box>
             </Group>
+            {(activeCampaignsByItemId.get(previewItem.id) || []).length > 0 && (
+              <>
+                <Divider />
+                <Box>
+                  <Text size="xs" c="dimmed" mb={4}>
+                    Active & Upcoming Trade Campaigns
+                  </Text>
+                  <Stack gap={4}>
+                    {(activeCampaignsByItemId.get(previewItem.id) || []).map((tag) => (
+                      <Group key={tag.campaignId} justify="space-between" gap="xs">
+                        <Text
+                          size="xs"
+                          fw={600}
+                          c={tag.isActiveNow ? "green" : "blue"}
+                          style={{ fontVariantNumeric: "tabular-nums" }}
+                        >
+                          {tag.shortDateRange} · {tag.campaignName}
+                        </Text>
+                        <Text size="xs" fw={500} style={{ fontVariantNumeric: "tabular-nums" }}>
+                          {[
+                            tag.promoRsp != null ? `RSP ${formatPrice(tag.promoRsp)}` : null,
+                            tag.placement || null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || "Normal RSP"}
+                        </Text>
+                      </Group>
+                    ))}
+                  </Stack>
+                </Box>
+              </>
+            )}
           </Stack>
         )}
       </Modal>

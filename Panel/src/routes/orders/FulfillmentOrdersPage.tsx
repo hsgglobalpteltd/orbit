@@ -1196,7 +1196,7 @@ export function ManageFulfillmentPage() {
                       <Table.Th w={145}>Type / Deliver By</Table.Th>
                       <Table.Th w={165}>Order Reference</Table.Th>
                       <Table.Th>Deliver To</Table.Th>
-                      <Table.Th w={135} style={{ whiteSpace: "nowrap" }}>
+                      <Table.Th w={135} ta="center" style={{ whiteSpace: "nowrap" }}>
                         Delivery Date
                       </Table.Th>
                       <Table.Th w={150}>Status</Table.Th>
@@ -1416,7 +1416,7 @@ export function ManageFulfillmentPage() {
                                 </Group>
                               </Stack>
                             </Table.Td>
-                            <Table.Td>
+                            <Table.Td ta="center">
                               {orderType === "Appointment" && order.ref_document?.appointment_at ? (
                                 <Text size="xs" fw={600} c="blue">
                                   {formatDateTimeDMY(order.ref_document.appointment_at)}
@@ -1440,11 +1440,11 @@ export function ManageFulfillmentPage() {
                                   Number(order.delivery_date) < todayStartMs;
                                 if (isPastDue) {
                                   return (
-                                    <Stack gap={1}>
+                                    <Stack gap={1} align="center">
                                       <Text size="xs">{formatDateDMY(Date.now())}</Text>
                                       <Text
                                         c="red"
-                                        style={{ fontSize: 6, lineHeight: 1.2 }}
+                                        style={{ fontSize: 9.5, lineHeight: 1.2 }}
                                       >
                                         Due : {formatDateDMY(order.delivery_date)}
                                       </Text>

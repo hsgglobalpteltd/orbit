@@ -1,15 +1,18 @@
 import { Hono } from "hono";
-import { supabaseQuery } from "../lib/supabase";
+import { invalidateTableCache, supabaseQuery } from "../lib/supabase";
 import {
   getLockCutoffMs,
   getWarehouseLocations,
   getWarehouseLockSettings,
   isTimestampLocked,
   moveBetweenBuckets,
+  recalculateWarehouseBatches,
   recalculateWarehouseSnapshot,
   recordStockMovement,
   sumQtyEaBySku,
   validateStockAvailability,
+  WAREHOUSE_BATCHES_KV_KEY,
+  type ExpiryBatchInput,
   type WarehouseLockSettings,
 } from "../lib/warehouse-ledger";
 import type { AppEnv } from "./users";
@@ -23,6 +26,8 @@ export interface WarehouseTxItem {
   product_name?: string;
   qty_ea: number;
   unit_price_ea?: number;
+  expiry_month?: string;
+  expiry_batches?: ExpiryBatchInput[];
 }
 
 export interface WarehouseTransactionRow {
@@ -43,6 +48,14 @@ export interface WarehouseTransactionRow {
   is_sealed: boolean;
   sealed_at: number | null;
   sealed_by: string;
+  is_flagged?: boolean;
+  flag_remark?: string;
+  flagged_by?: string;
+  flagged_at?: number | null;
+  flag_resolved?: boolean;
+  flag_resolved_by?: string;
+  flag_resolved_at?: number | null;
+  nso_doc_no?: string;
   total_qty_ea: number;
   tx_date: number;
   created_by: string;
@@ -409,23 +422,101 @@ warehouseTxRoutes.post("/stock-cutoff/approve", async (c) => {
 // ==================== MANAGE STOCK TRANSACTIONS ====================
 warehouseTxRoutes.get("/transactions", async (c) => {
   const warehouseId = (c.req.query("warehouse_id") || "").trim();
+  const mineOnly = c.req.query("mine") === "1" || c.req.query("mine") === "true";
+  const flaggedOnly = c.req.query("flagged") === "1" || c.req.query("flagged") === "true";
   const filters: Record<string, string> = {};
   if (warehouseId && warehouseId !== "ALL") filters.warehouse_id = warehouseId;
+  if (flaggedOnly) filters.is_flagged = "eq.true";
 
-  const [rows, settings] = await Promise.all([
+  const [rows, settings, actorName] = await Promise.all([
     supabaseQuery<WarehouseTransactionRow[]>(c.env, "warehouse_transactions", {
       filters: Object.keys(filters).length > 0 ? filters : undefined,
       order: "tx_date.desc,created_at.desc",
       limit: 500,
     }),
     getWarehouseLockSettings(c.env),
+    mineOnly ? getActorName(c) : Promise.resolve(""),
   ]);
 
+  let records = rows || [];
+  if (mineOnly && actorName) {
+    const actorLower = actorName.trim().toLowerCase();
+    records = records.filter(
+      (r) => String(r.created_by || "").trim().toLowerCase() === actorLower
+    );
+  }
+
   return c.json({
-    records: rows || [],
+    records,
     lock_settings: settings,
     lock_cutoff_ms: getLockCutoffMs(settings),
   });
+});
+
+// POST /api/warehouse/transactions/:id/flag (OA / OP user flags a movement for Admin review)
+warehouseTxRoutes.post("/transactions/:id/flag", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as { flag_remark?: string };
+  const flagRemark = String(body.flag_remark || "").trim();
+  if (!flagRemark) {
+    return c.json({ error: "Please enter a Flag Remark." }, 400);
+  }
+
+  const existing = await supabaseQuery<WarehouseTransactionRow>(c.env, "warehouse_transactions", {
+    filters: { id },
+    single: true,
+    limit: 1,
+  });
+  if (!existing) return c.json({ error: "Transaction not found." }, 404);
+
+  const actor = await getActorName(c);
+  const now = Date.now();
+  const updated = await supabaseQuery<WarehouseTransactionRow>(c.env, "warehouse_transactions", {
+    method: "PATCH",
+    filters: { id },
+    body: {
+      is_flagged: true,
+      flag_remark: flagRemark,
+      flagged_by: actor,
+      flagged_at: now,
+      flag_resolved: false,
+      updated_at: now,
+    },
+    single: true,
+  });
+
+  return c.json({ ok: true, transaction: updated });
+});
+
+// POST /api/warehouse/transactions/:id/resolve-flag (Admin/Manager resolves a flagged movement)
+warehouseTxRoutes.post("/transactions/:id/resolve-flag", async (c) => {
+  const id = c.req.param("id");
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization")).catch(
+    () => null
+  );
+  if (!account) {
+    return c.json({ error: "Unauthorized." }, 401);
+  }
+  if (!isAdminOrManagerRole(account.role)) {
+    return c.json({ error: "Only Admin or Manager can resolve flagged movements." }, 403);
+  }
+  const actor = account.name || "Admin";
+  const now = Date.now();
+
+  const updated = await supabaseQuery<WarehouseTransactionRow>(c.env, "warehouse_transactions", {
+    method: "PATCH",
+    filters: { id },
+    body: {
+      flag_resolved: true,
+      flag_resolved_by: actor,
+      flag_resolved_at: now,
+      updated_at: now,
+    },
+    single: true,
+  });
+  if (!updated) return c.json({ error: "Transaction not found." }, 404);
+
+  return c.json({ ok: true, transaction: updated });
 });
 
 async function clearTransactionLedgerAndRecalc(
@@ -441,11 +532,20 @@ async function clearTransactionLedgerAndRecalc(
     }
   }
 
-  // Delete ledger entries tied to this transaction
-  await supabaseQuery(env, "warehouse_stock_ledger", {
-    method: "DELETE",
-    filters: { tx_id: tx.id },
-  });
+  // Delete ledger entries & batches tied to this transaction
+  await Promise.all([
+    supabaseQuery(env, "warehouse_stock_ledger", {
+      method: "DELETE",
+      filters: { tx_id: tx.id },
+    }),
+    supabaseQuery(env, "warehouse_stock_batches", {
+      method: "DELETE",
+      filters: { source_tx_id: tx.id },
+    }),
+  ]);
+  if (env.CACHE_KV) {
+    await invalidateTableCache(env, WAREHOUSE_BATCHES_KV_KEY);
+  }
 
   // Delete linked dispose records if this was a Dispose transaction
   if (tx.tx_type === "OUT_WAREHOUSE" || tx.tx_type === "OUT_QUARANTINE") {
@@ -458,6 +558,7 @@ async function clearTransactionLedgerAndRecalc(
   for (const pair of affectedPairs) {
     const [whId, sku] = pair.split("::");
     await recalculateWarehouseSnapshot(env, whId, sku);
+    await recalculateWarehouseBatches(env, whId, sku);
   }
 }
 
@@ -506,6 +607,7 @@ warehouseTxRoutes.patch("/transactions/:id", async (c) => {
   if (
     existing.tx_type === "TRANSFER" ||
     existing.tx_type === "OUT_WAREHOUSE" ||
+    existing.tx_type === "OUT_NON_SALES" ||
     existing.tx_type === "ADJUST_DOWN" ||
     existing.tx_type === "IN_GRTN" ||
     existing.tx_type === "OUT_QUARANTINE"
@@ -552,9 +654,11 @@ warehouseTxRoutes.patch("/transactions/:id", async (c) => {
         transacted_at: ts,
         created_by: actor,
         remark: remark || "Start Quantity updated",
+        expiry_month: it.expiry_month,
+        expiry_batches: it.expiry_batches,
       });
     } else if (existing.tx_type === "TRANSFER") {
-      await recordStockMovement(c.env, {
+      const outRes = await recordStockMovement(c.env, {
         warehouse_id: existing.warehouse_id,
         warehouse_name: whName,
         tx_id: existing.id,
@@ -585,6 +689,26 @@ warehouseTxRoutes.patch("/transactions/:id", async (c) => {
         transacted_at: ts + 1,
         created_by: actor,
         remark: remark || `Transfer from ${whName}`,
+        expiry_batches: outRes.deducted_batches,
+      });
+    } else if (existing.tx_type === "OUT_NON_SALES") {
+      const nsoNo = existing.nso_doc_no || existing.doc_no;
+      await recordStockMovement(c.env, {
+        warehouse_id: existing.warehouse_id,
+        warehouse_name: whName,
+        tx_id: existing.id,
+        sku: it.sku,
+        product_id: it.product_id,
+        product_name: it.product_name,
+        bucket: "AVAILABLE",
+        direction: "OUT",
+        doc_type: "NON_SALES",
+        doc_id: nsoNo,
+        doc_no: nsoNo.startsWith("GDN-") ? nsoNo : `GDN-${nsoNo}`,
+        qty_ea: qty,
+        transacted_at: ts,
+        created_by: actor,
+        remark: remark || `Non-Sales (${reason || "Marketing"})`,
       });
     } else if (existing.tx_type === "IN_GRTN") {
       await moveBetweenBuckets(c.env, {
@@ -602,6 +726,8 @@ warehouseTxRoutes.patch("/transactions/:id", async (c) => {
         transacted_at: ts,
         created_by: actor,
         remark: remark || `Stock In from GRTN ${existing.doc_no}`,
+        expiry_month: it.expiry_month,
+        expiry_batches: it.expiry_batches,
       });
     } else if (existing.tx_type === "OUT_WAREHOUSE" || existing.tx_type === "OUT_QUARANTINE") {
       const bucket = existing.tx_type === "OUT_QUARANTINE" ? "QUARANTINE" : "AVAILABLE";
@@ -676,6 +802,8 @@ warehouseTxRoutes.patch("/transactions/:id", async (c) => {
         transacted_at: ts,
         created_by: actor,
         remark,
+        expiry_month: it.expiry_month,
+        expiry_batches: it.expiry_batches,
       });
     }
   }

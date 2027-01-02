@@ -145,6 +145,7 @@ function normalizeInvoiceSource(raw?: string): string {
   const s = String(raw || "").trim();
   const u = s.toUpperCase();
   if (u === "B2B" || u === "TRADE") return "Trade";
+  if (u === "TRADE CAMPAIGN" || u === "CAMPAIGN") return "Trade Campaign";
   if (u === "B2C" || u === "RETAIL" || u === "DIRECT CONSUMER") return "Retail";
   if (u === "TIKTOK") return "TikTok";
   if (u === "NSO" || u === "NON-SALES" || u === "NON SALES") return "NSO";

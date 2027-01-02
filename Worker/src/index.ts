@@ -10,11 +10,13 @@ import { driverRoutes } from "./routes/driver";
 import { buyersRoutes } from "./routes/buyers";
 import { suppliersRoutes } from "./routes/suppliers";
 import { buyerListingRoutes } from "./routes/buyer-listing";
+import { tradeCampaignsRoutes } from "./routes/trade-campaigns";
 import { catalogProductsRoutes } from "./routes/catalog-products";
 import { supplierListingRoutes } from "./routes/supplier-listing";
 import { ordersNonSalesRoutes } from "./routes/orders-non-sales";
 import { b2bPortalRoutes } from "./routes/b2b-portal";
 import { documentsRoutes } from "./routes/documents";
+import { signStampRoutes } from "./routes/sign-stamp";
 import { tiktokRoutes, syncTiktokFromIb } from "./routes/tiktok";
 import { warehouseRoutes } from "./routes/warehouse";
 import { consignmentRoutes } from "./routes/consignment";
@@ -201,6 +203,58 @@ app.patch("/api/panel-sync-settings", async (c) => {
   });
 });
 
+app.get("/api/under-construction", async (c) => {
+  const rows = await cachedTableMirror<Array<Record<string, unknown>>>(
+    c.env,
+    "orders_setting_live_keys",
+    async () =>
+      (await supabaseQuery<Array<Record<string, unknown>>>(c.env, "orders_setting", {
+        select: "id,live_keys,updated_at",
+        filters: { id: "default" },
+        limit: 1,
+      })) || []
+  );
+  const row = rows[0] || {};
+  const liveKeys = Array.isArray(row.live_keys)
+    ? row.live_keys.map((k) => String(k || "").trim()).filter(Boolean)
+    : [];
+  return c.json({
+    live_keys: liveKeys,
+    updated_at: row.updated_at ? Number(row.updated_at) : null,
+  });
+});
+
+app.patch("/api/under-construction", async (c) => {
+  const account = await resolveSessionAccount(c.env, c.req.header("Authorization"));
+  if (!account) return c.json({ error: "Unauthorized." }, 401);
+  const roleLower = String(account.role || "").trim().toLowerCase();
+  if (roleLower !== "administrator" && roleLower !== "director" && roleLower !== "admin") {
+    return c.json({ error: "Only Administrator can update Under Construction settings." }, 403);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const liveKeys = Array.isArray(body.live_keys)
+    ? Array.from(new Set(body.live_keys.map((k) => String(k || "").trim()).filter(Boolean)))
+    : [];
+
+  const updated = await supabaseQuery<Record<string, unknown>>(c.env, "orders_setting", {
+    method: "PATCH",
+    filters: { id: "default" },
+    body: {
+      live_keys: liveKeys,
+      updated_at: Date.now(),
+    },
+    single: true,
+  });
+  await invalidateTableCache(c.env, "orders_setting_live_keys");
+
+  const savedKeys = Array.isArray(updated?.live_keys)
+    ? updated.live_keys.map((k) => String(k || "").trim()).filter(Boolean)
+    : liveKeys;
+
+  return c.json({ ok: true, live_keys: savedKeys });
+});
+
 app.get("/api/company-details", async (c) => {
   const rows = await cachedTableMirror<Array<Record<string, unknown>>>(
     c.env,
@@ -312,10 +366,12 @@ app.route("/api/driver", driverRoutes);
 app.route("/api/buyers", buyersRoutes);
 app.route("/api/suppliers", suppliersRoutes);
 app.route("/api/buyer-listing", buyerListingRoutes);
+app.route("/api/trade-campaigns", tradeCampaignsRoutes);
 app.route("/api/catalog-products", catalogProductsRoutes);
 app.route("/api/supplier-listing", supplierListingRoutes);
 app.route("/api/b2b-portal", b2bPortalRoutes);
 app.route("/api/documents", documentsRoutes);
+app.route("/api/sign-stamp", signStampRoutes);
 app.route("/api/warehouse", warehouseRoutes);
 app.route("/api/public-keys", publicKeyAdminRoutes);
 app.route("/api/public", publicApiRoutes);

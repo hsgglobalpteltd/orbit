@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { IconCircleCheckFilled, IconSearch } from "@tabler/icons-react";
 import { PageContainer } from "../../../../shared/components/PageContainer";
@@ -141,6 +142,7 @@ function buildOrderFromInvoice(inv: TaxInvoiceRecord): OrderRecord {
 }
 
 export function TaxInvoicesPage() {
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const user = getStoredUser();
   const canEdit = getPagePermission(user, "/documents/tax-invoice") === "edit";
@@ -283,7 +285,13 @@ export function TaxInvoicesPage() {
         return;
       }
       const firstOrderRef = (inv.ref_docs || []).find(
-        (r) => r.ref_id && !r.ref_id.startsWith("TT") && !r.ref_id.startsWith("TKO-") && !r.ref_id.startsWith("RET") && !r.ref_id.startsWith("SS")
+        (r) =>
+          r.ref_id &&
+          !r.ref_id.startsWith("TT") &&
+          !r.ref_id.startsWith("TKO-") &&
+          !r.ref_id.startsWith("RET") &&
+          !r.ref_id.startsWith("SS") &&
+          !r.ref_id.startsWith("TC-")
       );
       let ord: OrderRecord | null = null;
       if (firstOrderRef?.ref_id) {
@@ -300,6 +308,10 @@ export function TaxInvoicesPage() {
 
   const handleOpenRefDocPdf = async (ref: TaxInvoiceRefDoc) => {
     if (!ref.ref_id) return;
+    if (ref.kind === "TC" || ref.ref_id.startsWith("TC-")) {
+      void navigate({ to: "/trade/campaigns", search: { id: ref.ref_id } as never });
+      return;
+    }
     try {
       setPdfViewer({ title: `${ref.kind} — ${ref.doc_number || ref.label}`, blobUrl: null, loading: true });
       if (ref.file_url) {
@@ -353,7 +365,7 @@ export function TaxInvoicesPage() {
   return (
     <PageContainer
       title="Tax Invoice"
-      subtitle="Unified tax invoices across Trade, Retail, TikTok, NSO, and Consignment."
+      subtitle="Unified tax invoices across Trade, Trade Campaign, Retail, TikTok, NSO, and Consignment."
       headerRight={
         <Tabs
           value={tab}
@@ -385,7 +397,7 @@ export function TaxInvoicesPage() {
           />
           <Select
             aria-label="Source"
-            data={["All", "Trade", "Retail", "TikTok", "NSO", "Consignment"]}
+            data={["All", "Trade", "Trade Campaign", "Retail", "TikTok", "NSO", "Consignment"]}
             value={sourceFilter}
             onChange={(v) => {
               setSourceFilter(v || "All");

@@ -1,4 +1,22 @@
 import { apiFetch } from "./api";
+import {
+  formatCtnEa,
+  formatGmt8Date as formatEpochDate,
+  getSgTodayIso,
+  type ExpiryWindowFilter,
+} from "../../../shared/lib/warehouseUtils";
+
+export { formatCtnEa, formatEpochDate, getSgTodayIso, type ExpiryWindowFilter };
+
+export interface ExpiryBatchEntry {
+  expiry_month: string;
+  qty_ea: number;
+}
+
+export interface InventoryExpiryBatchSummary {
+  expiry_month: string;
+  qty_remaining_ea: number;
+}
 
 export interface WarehouseLocationRecord {
   id: string;
@@ -26,6 +44,8 @@ export interface WarehouseInventoryItem {
   available_qty_ea: number;
   on_hold_qty_ea: number;
   quarantine_qty_ea: number;
+  earliest_expiry?: string;
+  expiry_batches?: InventoryExpiryBatchSummary[];
   last_updated_at: number;
 }
 
@@ -58,20 +78,28 @@ export interface StockLedgerRecord {
   remark: string;
 }
 
+export interface DisposeRecordItem {
+  sku: string;
+  product_name: string;
+  qty_ea: number;
+}
+
 export interface DisposeRecord {
   id: string;
   dispose_no: string;
   warehouse_id: string;
   warehouse_name: string;
-  sku: string;
-  product_name: string;
   source_bucket: "AVAILABLE" | "QUARANTINE" | string;
   source_doc_no: string;
-  qty_ea: number;
   reason: string;
   remark: string;
   disposed_at: number;
   created_by: string;
+  million_ref: string;
+  is_sealed: boolean;
+  photos: string[];
+  total_qty_ea: number;
+  items: DisposeRecordItem[];
 }
 
 export interface SupplierOrderItem {
@@ -233,44 +261,10 @@ export interface TiktokOutputPreview {
   unmapped_orders?: TiktokOutputUnmappedOrder[];
 }
 
-export function getSgTodayIso(): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Singapore",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
-}
-
 export function getLastMonthIso(): string {
   const now = new Date();
   const d = new Date(now.getFullYear(), now.getMonth() - 1, 1);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-}
-
-export function formatCtnEa(qtyEa: number, packQty: number): string {
-  const ea = Math.trunc(Number(qtyEa) || 0);
-  if (ea === 0) return "0";
-  const pack = Math.max(1, Math.trunc(Number(packQty) || 1));
-  const sign = ea < 0 ? "-" : "";
-  const abs = Math.abs(ea);
-  const ctn = Math.floor(abs / pack);
-  const rem = abs % pack;
-  if (ctn > 0 && rem > 0) return `${sign}${ctn} CTN ${rem} EA`;
-  if (ctn > 0) return `${sign}${ctn} CTN`;
-  return `${sign}${rem} EA`;
-}
-
-export function formatEpochDate(epochMs: number | null | undefined, withTime = false): string {
-  if (!epochMs) return "-";
-  const d = new Date(epochMs);
-  const dd = String(d.getDate()).padStart(2, "0");
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const yyyy = d.getFullYear();
-  if (!withTime) return `${dd}/${mm}/${yyyy}`;
-  const hh = String(d.getHours()).padStart(2, "0");
-  const min = String(d.getMinutes()).padStart(2, "0");
-  return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
 }
 
 export function fetchWarehouseLocations() {
@@ -311,7 +305,14 @@ export function fetchWarehouseInventory(date?: string, warehouseId = "ALL") {
 
 export function postStartQuantity(payload: {
   warehouse_id?: string;
-  items: Array<{ sku: string; product_id?: string; product_name?: string; qty_ea: number }>;
+  items: Array<{
+    sku: string;
+    product_id?: string;
+    product_name?: string;
+    qty_ea: number;
+    expiry_month?: string;
+    expiry_batches?: ExpiryBatchEntry[];
+  }>;
   photos?: string[];
   remark?: string;
 }) {
@@ -326,13 +327,21 @@ export function postStockMovement(payload: {
   from_warehouse_id?: string;
   to_warehouse_id?: string;
   movement_type: "IN" | "OUT" | "ADJUST_UP" | "ADJUST_DOWN" | "TRANSFER";
-  source?: "GRTN" | "SO" | "WAREHOUSE" | "QUARANTINE" | "ADJUSTMENT" | "TRANSFER";
+  source?: "GRTN" | "SO" | "WAREHOUSE" | "QUARANTINE" | "ADJUSTMENT" | "TRANSFER" | "NON_SALES";
   so_id?: string;
   grtn_number?: string;
   reason?: string;
   remark?: string;
   photos?: string[];
-  items: Array<{ sku: string; product_id?: string; product_name?: string; qty_ea: number; unit_price_ea?: number }>;
+  items: Array<{
+    sku: string;
+    product_id?: string;
+    product_name?: string;
+    qty_ea: number;
+    unit_price_ea?: number;
+    expiry_month?: string;
+    expiry_batches?: ExpiryBatchEntry[];
+  }>;
 }) {
   return apiFetch<{ ok: boolean; type: string; grn?: WarehouseGrnRecord; so_status?: string; doc_no?: string }>(
     "/api/warehouse/stock-movement",
@@ -359,6 +368,8 @@ export interface WarehouseTransactionItem {
   product_name?: string;
   qty_ea: number;
   unit_price_ea?: number;
+  expiry_month?: string;
+  expiry_batches?: ExpiryBatchEntry[];
 }
 
 export interface WarehouseTransactionRecord {
@@ -379,6 +390,14 @@ export interface WarehouseTransactionRecord {
   is_sealed: boolean;
   sealed_at: number | null;
   sealed_by: string;
+  is_flagged?: boolean;
+  flag_remark?: string;
+  flagged_by?: string;
+  flagged_at?: number | null;
+  flag_resolved?: boolean;
+  flag_resolved_by?: string;
+  flag_resolved_at?: number | null;
+  nso_doc_no?: string;
   total_qty_ea: number;
   tx_date: number;
   created_by: string;
@@ -944,4 +963,191 @@ export function deleteRetailPriceRule(id: string) {
   return apiFetch<{ ok: boolean }>(`/api/orders/retail/price-rules/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
+}
+
+// ==================== FIFO / EXPIRY BATCHES ====================
+export interface WarehouseFifoBatchRecord {
+  id: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  sku: string;
+  product_id: string;
+  product_name: string;
+  brand: string;
+  uom: string;
+  pack_size: string;
+  pack_qty: number;
+  expiry_month: string;
+  days_left: number | null;
+  qty_in_ea: number;
+  qty_remaining_ea: number;
+  source_type: string;
+  source_doc_no: string;
+  source_tx_id: string;
+  received_at: number;
+  created_by: string;
+  updated_at: number;
+}
+
+export function fetchWarehouseFifo(
+  params: { warehouse_id?: string; window?: ExpiryWindowFilter; search?: string } = {}
+) {
+  const qs = new URLSearchParams();
+  if (params.warehouse_id && params.warehouse_id !== "ALL") qs.set("warehouse_id", params.warehouse_id);
+  if (params.window && params.window !== "ALL") qs.set("window", params.window);
+  if (params.search?.trim()) qs.set("search", params.search.trim());
+  const s = qs.toString();
+  return apiFetch<{ records: WarehouseFifoBatchRecord[] }>(`/api/warehouse/fifo${s ? `?${s}` : ""}`);
+}
+
+export function flagWarehouseTransaction(id: string, flagRemark: string) {
+  return apiFetch<{ ok: boolean; transaction: WarehouseTransactionRecord }>(
+    `/api/warehouse/transactions/${encodeURIComponent(id)}/flag`,
+    {
+      method: "POST",
+      body: JSON.stringify({ flag_remark: flagRemark }),
+    }
+  );
+}
+
+export function resolveWarehouseTransactionFlag(id: string) {
+  return apiFetch<{ ok: boolean; transaction: WarehouseTransactionRecord }>(
+    `/api/warehouse/transactions/${encodeURIComponent(id)}/resolve-flag`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    }
+  );
+}
+
+// ==================== COLLABORATIVE STOCK TAKE ====================
+export interface StockTakeItemRecord {
+  sku: string;
+  product_id: string;
+  product_name: string;
+  brand: string;
+  pack_qty: number;
+  image_url?: string;
+  single_barcode?: string;
+  carton_barcode?: string;
+  system_qty_ea: number;
+  system_batches: ExpiryBatchEntry[];
+  counted_qty_ea: number | null;
+  counted_batches: ExpiryBatchEntry[];
+  discrepancy_ea: number;
+  discrepancy_pct: number;
+  reason: string;
+  next_plan: string;
+  counted_by: string;
+  counted_at: number | null;
+}
+
+export interface StockTakeParticipant {
+  user_id: string;
+  name: string;
+  joined_at: number;
+}
+
+export interface StockTakeLockInfo {
+  user_id: string;
+  user_name: string;
+  locked_at: number;
+}
+
+export interface WarehouseStockTakeRecord {
+  id: string;
+  doc_no: string;
+  warehouse_id: string;
+  warehouse_name: string;
+  scope: "FULL" | "PARTIAL";
+  status: "Counting" | "Draft" | "Submitted" | "Approved";
+  host_user_id: string;
+  host_user_name: string;
+  participants: StockTakeParticipant[];
+  active_locks: Record<string, StockTakeLockInfo>;
+  items: StockTakeItemRecord[];
+  remark: string;
+  submitted_by: string;
+  submitted_at: number | null;
+  approved_by: string;
+  approved_at: number | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function fetchStockTakes(params: { warehouse_id?: string; status?: string } = {}) {
+  const qs = new URLSearchParams();
+  if (params.warehouse_id && params.warehouse_id !== "ALL") qs.set("warehouse_id", params.warehouse_id);
+  if (params.status && params.status !== "ALL") qs.set("status", params.status);
+  const s = qs.toString();
+  return apiFetch<{ records: WarehouseStockTakeRecord[] }>(
+    `/api/warehouse/stock-takes${s ? `?${s}` : ""}`
+  );
+}
+
+export function fetchStockTakeDetail(id: string) {
+  return apiFetch<{ record: WarehouseStockTakeRecord }>(
+    `/api/warehouse/stock-takes/${encodeURIComponent(id)}`
+  );
+}
+
+export function createStockTake(payload: {
+  warehouse_id: string;
+  scope: "FULL" | "PARTIAL";
+  remark?: string;
+  status?: "Counting" | "Draft";
+}) {
+  return apiFetch<{ ok: boolean; record: WarehouseStockTakeRecord }>("/api/warehouse/stock-takes", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateStockTake(
+  id: string,
+  payload: {
+    remark?: string;
+    items?: Array<{
+      sku: string;
+      counted_qty_ea?: number | null;
+      counted_batches?: ExpiryBatchEntry[];
+      reason?: string;
+      next_plan?: string;
+    }>;
+  }
+) {
+  return apiFetch<{ ok: boolean; record: WarehouseStockTakeRecord }>(
+    `/api/warehouse/stock-takes/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function submitStockTake(id: string) {
+  return apiFetch<{ ok: boolean; record: WarehouseStockTakeRecord }>(
+    `/api/warehouse/stock-takes/${encodeURIComponent(id)}/submit`,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+}
+
+export function approveStockTake(id: string) {
+  return apiFetch<{
+    ok: boolean;
+    record: WarehouseStockTakeRecord;
+    rebalanced_skus: number;
+    adjusted_skus: number;
+  }>(`/api/warehouse/stock-takes/${encodeURIComponent(id)}/approve`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export function deleteStockTake(id: string) {
+  return apiFetch<{ ok: boolean; deleted_id: string }>(
+    `/api/warehouse/stock-takes/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
 }

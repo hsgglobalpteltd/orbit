@@ -31,8 +31,9 @@ export async function apiFetch<T = unknown>(
   const token = tokenOverride ?? getAuthToken();
   const sessionId = getOrCreateSessionId();
 
+  const isFormData = typeof FormData !== "undefined" && rest.body instanceof FormData;
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     "X-Session-ID": sessionId,
     ...(customHeaders as Record<string, string> | undefined),
   };
@@ -3267,6 +3268,17 @@ export function updatePanelSyncSettings(payload: {
   });
 }
 
+export function fetchUnderConstruction() {
+  return apiFetch<{ live_keys: string[]; updated_at: number | null }>("/api/under-construction");
+}
+
+export function updateUnderConstruction(live_keys: string[]) {
+  return apiFetch<{ ok: boolean; live_keys: string[] }>("/api/under-construction", {
+    method: "PATCH",
+    body: JSON.stringify({ live_keys }),
+  });
+}
+
 export interface CompanyDetailsRecord {
   company_name: string;
   reg_no: string;
@@ -4023,4 +4035,344 @@ export function fetchTiktokOutputById(id: string) {
   return apiFetch<{ record: Record<string, unknown> }>(
     `/api/invoices/ref-tiktok-output/${encodeURIComponent(id)}`
   );
+}
+
+// ─── Sign & Stamp ────────────────────────────────────────────────────────────
+
+export interface PersonalSignatureRecord {
+  id: string;
+  owner_user_id: string;
+  owner_name: string;
+  label: string;
+  image_url: string;
+  r2_key: string;
+  created_at: number;
+  updated_at: number;
+  grants?: SignatureGrantRecord[];
+}
+
+export interface SignatureGrantRecord {
+  id: string;
+  signature_id: string;
+  owner_user_id: string;
+  grantee_user_id: string;
+  grantee_name: string;
+  max_uses: number;
+  used_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DelegatedSignatureOption {
+  grant_id: string;
+  signature_id: string;
+  owner_user_id: string;
+  owner_name: string;
+  label: string;
+  image_url: string;
+  max_uses: number;
+  used_count: number;
+  remaining_uses: number;
+}
+
+export interface CompanyStampRecord {
+  id: string;
+  label: string;
+  image_url: string;
+  r2_key: string;
+  uploaded_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SignStampLogRecord {
+  id: string;
+  kind: "signature" | "stamp";
+  asset_id: string;
+  asset_label: string;
+  owner_user_id: string;
+  used_by_user_id: string;
+  used_by_name: string;
+  document_title: string;
+  file_url: string;
+  r2_key: string;
+  created_at: number;
+}
+
+export function fetchSignStampAvailable() {
+  return apiFetch<{
+    own_signatures: PersonalSignatureRecord[];
+    delegated_signatures: DelegatedSignatureOption[];
+    company_stamps: CompanyStampRecord[];
+    can_use_stamps: boolean;
+    is_admin: boolean;
+  }>("/api/sign-stamp/available");
+}
+
+export function fetchMySignatures() {
+  return apiFetch<{
+    signatures: PersonalSignatureRecord[];
+    logs: SignStampLogRecord[];
+    users: Array<{ id: string; name: string; email: string; role: string }>;
+  }>("/api/sign-stamp/my-signatures");
+}
+
+export function uploadMySignature(formData: FormData) {
+  return apiFetch<{ signature: PersonalSignatureRecord }>("/api/sign-stamp/my-signatures", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export function deleteMySignature(id: string) {
+  return apiFetch<{ ok: boolean }>(`/api/sign-stamp/my-signatures/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function upsertSignatureGrant(payload: {
+  signature_id: string;
+  grantee_user_id: string;
+  max_uses: number;
+}) {
+  return apiFetch<{ grant: SignatureGrantRecord }>("/api/sign-stamp/grants", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function revokeSignatureGrant(id: string) {
+  return apiFetch<{ ok: boolean }>(`/api/sign-stamp/grants/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchCompanyStamps() {
+  return apiFetch<{
+    stamps: CompanyStampRecord[];
+    logs: SignStampLogRecord[];
+  }>("/api/sign-stamp/company-stamps");
+}
+
+export function uploadCompanyStamp(formData: FormData) {
+  return apiFetch<{ stamp: CompanyStampRecord }>("/api/sign-stamp/company-stamps", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export function deleteCompanyStamp(id: string) {
+  return apiFetch<{ ok: boolean }>(`/api/sign-stamp/company-stamps/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function submitSignedDocument(formData: FormData) {
+  return apiFetch<{
+    ok: boolean;
+    document: Record<string, unknown>;
+    file_url: string;
+    file_name: string;
+  }>("/api/sign-stamp/submit", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+// ============================================================================
+// Trade Campaigns
+// ============================================================================
+
+export interface TradeCampaignItem {
+  buyer_sheet_item_id: string;
+  sheet_id: string;
+  sheet_name?: string;
+  buyer_id: string;
+  buyer_sku: string;
+  product_sku: string;
+  product_name: string;
+  normal_rsp: number | null;
+  promo_rsp: number | null;
+  placement: string;
+  notes?: string;
+}
+
+export interface TradeCampaignDocument {
+  document_id: string;
+  file_name: string;
+  doc_label: string;
+  buyer_id: string | null;
+  file_size: number;
+  uploaded_by: string;
+  uploaded_at: number;
+}
+
+export interface TradeCampaignInvoice {
+  invoice_id: string;
+  inv_number: string;
+  million_inv_number?: string;
+  invoice_status?: string;
+  recipient_type: "Buyer" | "Supplier" | "Custom";
+  recipient_id: string;
+  company_code: string;
+  bill_to: string;
+  amount: number;
+  tax_type: string;
+  grand_total: number;
+  description: string;
+  created_by: string;
+  created_at: number;
+}
+
+export interface TradeCampaignLogEntry {
+  action: string;
+  actor: string;
+  detail?: string;
+  timestamp: number;
+}
+
+export interface TradeCampaignRecord {
+  id: string;
+  name: string;
+  description: string;
+  campaign_type: string;
+  buyer_ids: string[];
+  supplier_ids: string[];
+  start_date: string;
+  end_date: string;
+  fee_type: string;
+  fee_amount: number;
+  items: TradeCampaignItem[];
+  documents: TradeCampaignDocument[];
+  invoices: TradeCampaignInvoice[];
+  logs?: TradeCampaignLogEntry[];
+  created_by: string;
+  updated_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface EligibleCampaignItem {
+  buyer_sheet_item_id: string;
+  sheet_id: string;
+  sheet_name: string;
+  buyer_id: string;
+  buyer_name: string;
+  buyer_sku: string;
+  product_sku: string;
+  product_name: string;
+  normal_rsp: number | null;
+  buyer_price: number | null;
+  uom: string;
+  pack_size: string;
+}
+
+export function fetchTradeCampaigns(params?: { active_only?: boolean; buyer_id?: string }) {
+  const qs = new URLSearchParams();
+  if (params?.active_only) qs.set("active_only", "true");
+  if (params?.buyer_id) qs.set("buyer_id", params.buyer_id);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiFetch<{ campaigns: TradeCampaignRecord[]; today_sg: string }>(
+    `/api/trade-campaigns${suffix}`
+  );
+}
+
+export function fetchEligibleCampaignItems(buyerIds: string[], supplierIds: string[]) {
+  const qs = new URLSearchParams();
+  if (buyerIds.length > 0) qs.set("buyer_ids", buyerIds.join(","));
+  if (supplierIds.length > 0) qs.set("supplier_ids", supplierIds.join(","));
+  return apiFetch<{ items: EligibleCampaignItem[] }>(
+    `/api/trade-campaigns/eligible-items?${qs.toString()}`
+  );
+}
+
+export function createTradeCampaign(payload: {
+  name: string;
+  description?: string;
+  campaign_type: string;
+  buyer_ids: string[];
+  supplier_ids?: string[];
+  start_date: string;
+  end_date: string;
+  fee_type: string;
+  fee_amount?: number;
+  items: TradeCampaignItem[];
+}) {
+  return apiFetch<{ campaign: TradeCampaignRecord }>("/api/trade-campaigns", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateTradeCampaign(
+  id: string,
+  payload: Partial<{
+    name: string;
+    description: string;
+    campaign_type: string;
+    buyer_ids: string[];
+    supplier_ids: string[];
+    start_date: string;
+    end_date: string;
+    fee_type: string;
+    fee_amount: number;
+    items: TradeCampaignItem[];
+  }>
+) {
+  return apiFetch<{ campaign: TradeCampaignRecord }>(
+    `/api/trade-campaigns/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteTradeCampaign(id: string) {
+  return apiFetch<{ ok: boolean }>(`/api/trade-campaigns/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function uploadTradeCampaignDocument(id: string, formData: FormData) {
+  return apiFetch<{ document: TradeCampaignDocument; campaign: TradeCampaignRecord }>(
+    `/api/trade-campaigns/${encodeURIComponent(id)}/documents`,
+    {
+      method: "POST",
+      body: formData,
+    }
+  );
+}
+
+export function deleteTradeCampaignDocument(id: string, docId: string) {
+  return apiFetch<{ ok: boolean; campaign: TradeCampaignRecord }>(
+    `/api/trade-campaigns/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}`,
+    {
+      method: "DELETE",
+    }
+  );
+}
+
+export function createTradeCampaignInvoice(
+  id: string,
+  payload: {
+    recipient_type: "Buyer" | "Supplier" | "Custom";
+    recipient_id?: string;
+    company_code?: string;
+    bill_to?: string;
+    billing_address?: string;
+    amount: number;
+    tax_type?: string;
+    description?: string;
+    inv_date?: number;
+  }
+) {
+  return apiFetch<{
+    invoice: TradeCampaignInvoice;
+    tax_invoice: TaxInvoiceRecord;
+    campaign: TradeCampaignRecord;
+  }>(`/api/trade-campaigns/${encodeURIComponent(id)}/invoices`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
